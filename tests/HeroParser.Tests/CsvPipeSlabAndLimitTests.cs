@@ -140,7 +140,7 @@ public class CsvPipeSlabAndLimitTests
         }
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task ReadFromPipeReader_PreCanceledAndAsyncCanceled_ThrowsOperationCanceledException()
     {
@@ -176,7 +176,8 @@ public class CsvPipeSlabAndLimitTests
             Assert.False(pendingNext.IsCompleted);
             await linkedCts.CancelAsync();
 
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await pendingNext);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await pendingNext.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         }
         finally
         {

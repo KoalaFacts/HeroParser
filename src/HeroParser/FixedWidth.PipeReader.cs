@@ -234,6 +234,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
         private FixedWidthPipeSequenceReader? sequenceReader;
         private byte[]? rentedRowBuffer;
         private bool completed;
+        private bool completeReaderOnDispose;
 
         public Enumerator(
             PipeReader reader,
@@ -275,10 +276,19 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
             if (cancellationToken.IsCancellationRequested)
             {
+                if (sequenceReader is null)
+                {
+                    completeReaderOnDispose = true;
+                }
+
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
-            sequenceReader ??= new FixedWidthPipeSequenceReader(reader, options);
+            if (sequenceReader is null)
+            {
+                completeReaderOnDispose = false;
+                sequenceReader = new FixedWidthPipeSequenceReader(reader, options);
+            }
 
             ValueTask<bool> moveNextTask = sequenceReader.MoveNextAsync(cancellationToken);
             if (moveNextTask.IsCompletedSuccessfully)
@@ -335,6 +345,22 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 }
 
                 return DisposeSlowAsync(disposeTask, ctsToDispose);
+            }
+
+            if (completeReaderOnDispose)
+            {
+                completeReaderOnDispose = false;
+                ValueTask completeTask = reader.CompleteAsync();
+                if (completeTask.IsCompletedSuccessfully)
+                {
+                    completeTask.GetAwaiter().GetResult();
+                    using (ctsToDispose)
+                    {
+                        return default;
+                    }
+                }
+
+                return DisposeSlowAsync(completeTask, ctsToDispose);
             }
 
             using (ctsToDispose)

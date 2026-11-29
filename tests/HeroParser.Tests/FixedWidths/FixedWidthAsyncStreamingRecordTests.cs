@@ -161,6 +161,73 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         Assert.True(utf16Stream.CanRead);
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task DeserializeRecordsAsync_LiveStream_YieldsCompleteRecordWithoutWaitingAfter16KiBMultibyteUtf8()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] firstLine = Encoding.UTF8.GetBytes("00001Alice     \n");
+        byte[] fillerChars = Encoding.UTF8.GetBytes(new string('é', (16 * 1024 - firstLine.Length) / 2));
+        byte[] firstChunk = [.. firstLine, .. fillerChars];
+        Assert.Equal(16 * 1024, firstChunk.Length);
+
+        var allowSecondRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var liveStream = new LiveChunkStream(firstChunk, allowSecondRead.Task);
+        await using var enumerator = FixedWidth.DeserializeRecordsAsync<StreamedRecord>(
+            liveStream,
+            leaveOpen: true,
+            cancellationToken: ct).GetAsyncEnumerator(ct);
+
+        try
+        {
+            bool moved = await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.True(moved);
+            Assert.Equal(1, enumerator.Current.Id);
+            Assert.Equal("Alice", enumerator.Current.Name);
+            Assert.Equal(1, liveStream.ReadCount);
+        }
+        finally
+        {
+            allowSecondRead.TrySetResult();
+        }
+    }
+
+    private sealed class LiveChunkStream(byte[] firstChunk, Task secondReadGate) : Stream
+    {
+        private int readCount;
+
+        public int ReadCount => Volatile.Read(ref readCount);
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int attempt = Interlocked.Increment(ref readCount);
+            if (attempt == 1)
+            {
+                int toCopy = Math.Min(buffer.Length, firstChunk.Length);
+                firstChunk.AsMemory(0, toCopy).CopyTo(buffer);
+                return toCopy;
+            }
+
+            await secondReadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            return 0;
+        }
+    }
+
     private sealed class NonSeekableStream(byte[] data) : Stream
     {
         private int position;

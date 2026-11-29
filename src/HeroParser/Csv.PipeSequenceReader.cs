@@ -302,8 +302,9 @@ public static partial class Csv
 /// </summary>
 /// <remarks>
 /// The <see cref="Current"/> row is only valid until the next <see cref="MoveNextAsync"/> call.
-/// Use <see cref="Csv.ReadFromPipeReaderAsync(PipeReader, CsvReadOptions?, CancellationToken)"/> if you need
-/// an owning row object that remains valid after advancing.
+/// If you need an owning row object that remains valid after advancing, call <see cref="CsvPipeRow.Clone"/>
+/// on rows yielded by <see cref="Csv.ReadFromPipeReaderAsync(PipeReader, CsvReadOptions?, CancellationToken)"/>
+/// or copy the field values before advancing.
 /// </remarks>
 public sealed class CsvPipeSequenceReader : IAsyncDisposable
 {

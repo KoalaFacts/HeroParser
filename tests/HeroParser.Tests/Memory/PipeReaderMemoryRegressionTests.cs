@@ -28,7 +28,7 @@ public sealed class PipeReaderMemoryRegressionTests
     private const int LARGE_ROWS = 10_000;
     private const int DELTA_ROWS = LARGE_ROWS - SMALL_ROWS;
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task Csv_ReadFromPipeReader_ZeroPerRowGrowth()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -56,7 +56,7 @@ public sealed class PipeReaderMemoryRegressionTests
             scenario: "Csv.ReadFromPipeReaderAsync");
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task FixedWidth_ReadFromPipeReader_ZeroPerRowGrowth()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -84,7 +84,7 @@ public sealed class PipeReaderMemoryRegressionTests
             scenario: "FixedWidth.ReadFromPipeReaderAsync");
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task Jsonl_ReadLinesAsync_ZeroPerRowGrowth()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -115,7 +115,7 @@ public sealed class PipeReaderMemoryRegressionTests
             scenario: "Jsonl.ReadLinesAsync");
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task FixedWidth_TypedStreamAndBuilder_ZeroPerRowGrowth()
     {
         var ct = TestContext.Current.CancellationToken;

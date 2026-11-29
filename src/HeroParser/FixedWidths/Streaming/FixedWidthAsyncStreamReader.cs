@@ -18,6 +18,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private readonly CountingReadStream countingStream;
     private readonly FixedWidthReadOptions options;
     private readonly bool trackLineNumbers;
+    private readonly int readChunkSize;
+    private readonly int maxBufferSize;
     private readonly byte[] configuredPreamble;
     private Encoding activeEncoding;
     private Decoder decoder;
@@ -67,7 +69,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     /// <summary>Gets the number of raw bytes consumed from the underlying stream.</summary>
     public long BytesRead => countingStream.BytesRead;
 
-    internal FixedWidthAsyncStreamReader(Stream stream, FixedWidthReadOptions options, Encoding encoding, bool leaveOpen, int initialBufferSize)
+    internal FixedWidthAsyncStreamReader(
+        Stream stream,
+        FixedWidthReadOptions options,
+        Encoding encoding,
+        bool leaveOpen,
+        int initialBufferSize,
+        int maxBufferSize = ABSOLUTE_MAX_BUFFER_SIZE)
     {
         if (!stream.CanRead)
         {
@@ -76,6 +84,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         this.options = options;
         trackLineNumbers = options.TrackSourceLineNumbers;
+        this.maxBufferSize = maxBufferSize;
+        int logicalReadSize = initialBufferSize > 0 ? Math.Max(initialBufferSize, 128) : 1024;
+        readChunkSize = Math.Min(logicalReadSize, maxBufferSize);
         // Resolve the decoder and snapshot any configured preamble once before renting pooled arrays
         // so constructor failures never leak pooled buffers and fragmented reads avoid per-chunk allocations.
         activeEncoding = encoding;
@@ -86,10 +97,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         charPool = ArrayPool<char>.Shared;
         bytePool = ArrayPool<byte>.Shared;
         countingStream = new CountingReadStream(stream, options, leaveOpen);
-        buffer = RentBuffer(Math.Max(initialBufferSize, 4096) + 256);
+        long minCharCapacity = Math.Max(
+            (long)Math.Max(initialBufferSize, 4096) + 256,
+            activeEncoding.GetMaxCharCount(readChunkSize));
+        buffer = RentBuffer((int)Math.Min(minCharCapacity, maxBufferSize));
         try
         {
-            byteBuffer = bytePool.Rent(initialBufferSize > 0 ? Math.Max(initialBufferSize, 1024) : 4096);
+            byteBuffer = bytePool.Rent(readChunkSize);
         }
         catch
         {
@@ -504,11 +518,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             offset = 0;
         }
 
-        if (length == buffer.Length)
-        {
-            GrowCharBuffer();
-        }
-
         while (true)
         {
             if (!configuredPreambleSettled)
@@ -517,7 +526,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 {
                     byteOffset = 0;
                     byteLength = 0;
-                    int firstRead = await countingStream.ReadAsync(byteBuffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                    int firstRead = await countingStream.ReadAsync(byteBuffer.AsMemory(0, readChunkSize), cancellationToken).ConfigureAwait(false);
                     if (firstRead == 0)
                     {
                         streamEof = true;
@@ -546,7 +555,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     }
 
                     int bomRead = await countingStream.ReadAsync(
-                        byteBuffer.AsMemory(byteLength, byteBuffer.Length - byteLength),
+                        byteBuffer.AsMemory(byteLength, Math.Min(readChunkSize, byteBuffer.Length - byteLength)),
                         cancellationToken).ConfigureAwait(false);
                     if (bomRead == 0)
                     {
@@ -578,70 +587,52 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             if (byteOffset < byteLength)
             {
                 int availableBytes = byteLength - byteOffset;
-                int availableChars = buffer.Length - length;
-                if (availableChars == 0)
+                int charCapacity = Math.Min(buffer.Length, maxBufferSize);
+                int availableChars = charCapacity - length;
+
+                // Keep each stream read's byte chunk intact for stateless DefaultDecoder implementations by
+                // growing buffer before decoding until GetMaxCharCount(availableBytes) fits. At maxBufferSize,
+                // fall back to Decoder.Convert to fill any remaining character slots before throwing.
+                if (activeEncoding.GetMaxCharCount(availableBytes) > availableChars)
                 {
-                    GrowCharBuffer();
-                    continue;
-                }
-
-                int bytesToDecode = availableBytes;
-
-                // Prefer fitting activeEncoding.GetMaxCharCount(bytesToDecode) inside availableChars so
-                // DecoderNLS never allocates a lazy 72 B fallback state. When already at ABSOLUTE_MAX_BUFFER_SIZE,
-                // fall back to Decoder.Convert so the remaining char slots can still be filled.
-                if (activeEncoding.GetMaxCharCount(bytesToDecode) > availableChars)
-                {
-                    int safeBytes = availableChars >= 8 ? Math.Min(bytesToDecode, availableChars - 2) : 0;
-                    while (safeBytes > 1 && activeEncoding.GetMaxCharCount(safeBytes) > availableChars)
-                    {
-                        safeBytes >>= 1;
-                    }
-
-                    if (safeBytes >= 1 && activeEncoding.GetMaxCharCount(safeBytes) <= availableChars)
-                    {
-                        bytesToDecode = safeBytes;
-                    }
-                    else if (buffer.Length < ABSOLUTE_MAX_BUFFER_SIZE)
+                    if (charCapacity < maxBufferSize)
                     {
                         GrowCharBuffer();
                         continue;
                     }
-                    else
+
+                    bool isFinalSliceAtCap = streamEof;
+                    decoder.Convert(
+                        byteBuffer.AsSpan(byteOffset, availableBytes),
+                        buffer.AsSpan(length, availableChars),
+                        flush: isFinalSliceAtCap,
+                        out int bytesUsed,
+                        out int convertedChars,
+                        out bool convertCompleted);
+
+                    byteOffset += bytesUsed;
+                    length += convertedChars;
+                    if (isFinalSliceAtCap && byteOffset == byteLength && convertCompleted)
                     {
-                        bool isFinalSliceAtCap = streamEof;
-                        decoder.Convert(
-                            byteBuffer.AsSpan(byteOffset, availableBytes),
-                            buffer.AsSpan(length),
-                            flush: isFinalSliceAtCap,
-                            out int bytesUsed,
-                            out int convertedChars,
-                            out bool convertCompleted);
-
-                        byteOffset += bytesUsed;
-                        length += convertedChars;
-                        if (isFinalSliceAtCap && byteOffset == byteLength && convertCompleted)
-                        {
-                            decoderFlushed = true;
-                        }
-
-                        if (convertedChars > 0)
-                        {
-                            return;
-                        }
-
-                        if (!convertCompleted && bytesUsed == 0)
-                        {
-                            GrowCharBuffer();
-                        }
-
-                        continue;
+                        decoderFlushed = true;
                     }
+
+                    if (convertedChars > 0)
+                    {
+                        return;
+                    }
+
+                    if (!convertCompleted && bytesUsed == 0)
+                    {
+                        GrowCharBuffer();
+                    }
+
+                    continue;
                 }
 
-                bool isFinalSlice = streamEof && bytesToDecode == availableBytes;
-                int charsUsed = decoder.GetChars(byteBuffer, byteOffset, bytesToDecode, buffer, length, flush: isFinalSlice);
-                byteOffset += bytesToDecode;
+                bool isFinalSlice = streamEof;
+                int charsUsed = decoder.GetChars(byteBuffer, byteOffset, availableBytes, buffer, length, flush: isFinalSlice);
+                byteOffset += availableBytes;
                 length += charsUsed;
                 if (isFinalSlice)
                 {
@@ -665,15 +656,42 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
 
                 // Avoid GetCharCount(..., flush: true) + GetChars(..., flush: true) so custom DecoderFallbacks
-                // execute only once at EOF; reserve up to GetMaxCharCount(0) and flush once directly.
+                // execute only once at EOF; when remaining capacity is below the worst-case flush bound, flush
+                // into scratch first so records at/near the cap are only rejected when actual output overflows.
                 int maxFlushChars = activeEncoding.GetMaxCharCount(0);
-                while (buffer.Length - length < maxFlushChars)
+                int charCapacity = Math.Min(buffer.Length, maxBufferSize);
+                int flushedChars;
+                if (charCapacity - length >= maxFlushChars)
                 {
-                    GrowCharBuffer();
+                    flushedChars = decoder.GetChars(byteBuffer, 0, 0, buffer, length, flush: true);
+                    length += flushedChars;
+                }
+                else
+                {
+                    char[] scratch = maxFlushChars > 0 ? charPool.Rent(maxFlushChars) : [];
+                    try
+                    {
+                        flushedChars = decoder.GetChars(byteBuffer, 0, 0, scratch, 0, flush: true);
+                        while (Math.Min(buffer.Length, maxBufferSize) - length < flushedChars)
+                        {
+                            GrowCharBuffer();
+                        }
+
+                        if (flushedChars > 0)
+                        {
+                            scratch.AsSpan(0, flushedChars).CopyTo(buffer.AsSpan(length));
+                            length += flushedChars;
+                        }
+                    }
+                    finally
+                    {
+                        if (scratch.Length > 0)
+                        {
+                            charPool.Return(scratch, clearArray: true);
+                        }
+                    }
                 }
 
-                int flushedChars = decoder.GetChars(byteBuffer, 0, 0, buffer, length, flush: true);
-                length += flushedChars;
                 decoderFlushed = true;
                 if (flushedChars == 0)
                 {
@@ -685,7 +703,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
             byteOffset = 0;
             byteLength = 0;
-            int read = await countingStream.ReadAsync(byteBuffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+            int read = await countingStream.ReadAsync(byteBuffer.AsMemory(0, readChunkSize), cancellationToken).ConfigureAwait(false);
             if (read == 0)
             {
                 streamEof = true;
@@ -703,15 +721,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private void GrowCharBuffer()
     {
         // Check to prevent unbounded buffer growth (DoS protection)
-        if (buffer.Length >= ABSOLUTE_MAX_BUFFER_SIZE)
+        if (buffer.Length >= maxBufferSize)
         {
             throw new FixedWidthException(
                 FixedWidthErrorCode.ParseError,
-                string.Create(CultureInfo.InvariantCulture, $"Record exceeds maximum size of {ABSOLUTE_MAX_BUFFER_SIZE:N0} characters. ") +
+                string.Create(CultureInfo.InvariantCulture, $"Record exceeds maximum size of {maxBufferSize:N0} characters. ") +
                 "Ensure records have proper line endings.");
         }
 
-        int nextSize = (int)Math.Min((long)buffer.Length * 2, ABSOLUTE_MAX_BUFFER_SIZE);
+        int nextSize = (int)Math.Min((long)buffer.Length * 2, maxBufferSize);
         var newBuffer = RentBuffer(nextSize);
         buffer.AsSpan(0, length).CopyTo(newBuffer);
         ReturnBuffer(buffer);
@@ -802,15 +820,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private void GrowByteBuffer()
     {
-        if (byteBuffer.Length >= ABSOLUTE_MAX_BUFFER_SIZE)
+        if (byteBuffer.Length >= maxBufferSize)
         {
             throw new FixedWidthException(
                 FixedWidthErrorCode.ParseError,
-                string.Create(CultureInfo.InvariantCulture, $"Record exceeds maximum size of {ABSOLUTE_MAX_BUFFER_SIZE:N0} characters. ") +
+                string.Create(CultureInfo.InvariantCulture, $"Record exceeds maximum size of {maxBufferSize:N0} characters. ") +
                 "Ensure records have proper line endings.");
         }
 
-        int nextSize = (int)Math.Min((long)byteBuffer.Length * 2, ABSOLUTE_MAX_BUFFER_SIZE);
+        int nextSize = (int)Math.Min((long)byteBuffer.Length * 2, maxBufferSize);
         var newBuffer = bytePool.Rent(nextSize);
         byteBuffer.AsSpan(0, byteLength).CopyTo(newBuffer);
         bytePool.Return(byteBuffer, clearArray: true);

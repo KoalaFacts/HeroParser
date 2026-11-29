@@ -2,6 +2,7 @@ using System.IO.Compression;
 using System.Text;
 using HeroParser.FixedWidths;
 using HeroParser.FixedWidths.Records;
+using HeroParser.FixedWidths.Streaming;
 using Xunit;
 
 namespace HeroParser.Tests.FixedWidths;
@@ -25,7 +26,7 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         public int Age { get; set; }
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task Builder_FromStreamAsync_EnforcesMaxInputSize_OnNonSeekableStream()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -44,7 +45,7 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         Assert.Equal(FixedWidthErrorCode.InvalidOptions, ex.ErrorCode);
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task Builder_FromStreamAsync_And_FromFileAsync_ValidateHeaderNames_WithSkipRowsAndBlankLines()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -101,7 +102,7 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         }
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task Static_DeserializeRecordsAsync_SupportsGzipFile_OnError_And_Utf16Bom()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -430,6 +431,93 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         Assert.Equal([1], reported);
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_SmallBufferSize_RespectsLogicalReadSizeForMaxInputSize()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = Encoding.UTF8.GetBytes("A\r\n" + new string('B', 2000));
+        using var stream = new NonSeekableStream(payload);
+        var options = new FixedWidthReadOptions { MaxInputSize = 1026 };
+
+        await using var reader = FixedWidth.CreateAsyncStreamReader(
+            stream,
+            options,
+            Encoding.UTF8,
+            leaveOpen: true,
+            bufferSize: 0);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("A", reader.Current.RawRecord.ToString());
+        Assert.Equal(1024, reader.BytesRead);
+
+        var ex = await Assert.ThrowsAsync<FixedWidthException>(async () => await reader.MoveNextAsync(ct));
+        Assert.Equal(FixedWidthErrorCode.InvalidOptions, ex.ErrorCode);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_StatelessDefaultDecoder_PreservesReadBoundariesForMultibyteChars()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] firstChunk = new byte[16 * 1024];
+        Array.Fill(firstChunk, (byte)'a');
+        byte[] secondChunk = new byte[16 * 1024];
+        Array.Fill(secondChunk, (byte)'a', 0, secondChunk.Length - 2);
+        secondChunk[^2] = 0xC3;
+        secondChunk[^1] = 0xA9; // UTF-8 'é'
+
+        await using var multiChunk = new MultiChunkReadStream(firstChunk, secondChunk);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(
+            multiChunk,
+            FixedWidthReadOptions.Default,
+            new DefaultDecoderUtf8Encoding(),
+            leaveOpen: true);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal(new string('a', 32766) + "é", reader.Current.RawRecord.ToString());
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_NearBufferCapWithTwoCharFallback_ChecksActualEofOutput()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var encoding = Encoding.GetEncoding(
+            Encoding.UTF8.CodePage,
+            EncoderFallback.ReplacementFallback,
+            new DecoderReplacementFallback("??"));
+
+        byte[] belowCapPayload = new byte[4095];
+        Array.Fill(belowCapPayload, (byte)'a');
+        using (var ms = new MemoryStream(belowCapPayload, writable: false))
+        await using (var reader = new FixedWidthAsyncStreamReader(
+            ms, FixedWidthReadOptions.Default, encoding, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal(4095, reader.Current.RawRecord.Length);
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        byte[] exactCapPayload = new byte[4096];
+        Array.Fill(exactCapPayload, (byte)'a');
+        using (var ms = new MemoryStream(exactCapPayload, writable: false))
+        await using (var reader = new FixedWidthAsyncStreamReader(
+            ms, FixedWidthReadOptions.Default, encoding, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal(4096, reader.Current.RawRecord.Length);
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        byte[] overflowPayload = [.. belowCapPayload, 0xC3];
+        using (var ms = new MemoryStream(overflowPayload, writable: false))
+        await using (var reader = new FixedWidthAsyncStreamReader(
+            ms, FixedWidthReadOptions.Default, encoding, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096))
+        {
+            var ex = await Assert.ThrowsAsync<FixedWidthException>(async () => await reader.MoveNextAsync(ct));
+            Assert.Equal(FixedWidthErrorCode.ParseError, ex.ErrorCode);
+        }
+    }
+
     [GenerateBinder]
     public sealed class LongLineRecord
     {
@@ -443,6 +531,18 @@ public sealed class FixedWidthAsyncStreamingRecordTests
     private sealed class ImmediateProgress(Action<int> callback) : IProgress<FixedWidthProgress>
     {
         public void Report(FixedWidthProgress value) => callback(value.RecordsProcessed);
+    }
+
+    private sealed class DefaultDecoderUtf8Encoding : Encoding
+    {
+        public override int GetByteCount(char[] chars, int index, int count) => UTF8.GetByteCount(chars, index, count);
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+            => UTF8.GetBytes(chars, charIndex, charCount, bytes, byteIndex);
+        public override int GetCharCount(byte[] bytes, int index, int count) => UTF8.GetCharCount(bytes, index, count);
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+            => UTF8.GetChars(bytes, byteIndex, byteCount, chars, charIndex);
+        public override int GetMaxByteCount(int charCount) => UTF8.GetMaxByteCount(charCount);
+        public override int GetMaxCharCount(int byteCount) => UTF8.GetMaxCharCount(byteCount);
     }
 
     private sealed class DefaultDecoderAsciiEncoding : Encoding

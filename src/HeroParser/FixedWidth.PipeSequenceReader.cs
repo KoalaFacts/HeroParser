@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 
 namespace HeroParser;
@@ -10,6 +11,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
     private readonly PipeReader reader;
     private readonly FixedWidthReadOptions options;
     private readonly bool trackSourceLineNumbers;
+    private PendingRead? pendingRead;
 
     private bool disposed;
     private bool bomProcessed;
@@ -91,52 +93,174 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             }
         }
 
-        return MoveNextSlowAsync(cancellationToken);
+        return MoveNextSlow(cancellationToken);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<bool> MoveNextSlowAsync(CancellationToken cancellationToken)
+    private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken)
     {
-        while (true)
+        try
         {
-            if (!hasBufferedRead)
+            while (true)
             {
-                var result = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-                if (result.IsCanceled)
+                if (!hasBufferedRead)
                 {
-                    // CancelPendingRead can cancel a read without canceling the caller's token.
-                    // Keep any buffered data unconsumed and unexamined so a retry can resume.
-                    reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
-                    throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
+                    ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
+                    if (!readTask.IsCompleted)
+                    {
+                        return (pendingRead ??= new PendingRead(this)).Start(
+                            readTask.ConfigureAwait(false).GetAwaiter(),
+                            cancellationToken);
+                    }
+
+                    ProcessReadResult(readTask.Result, cancellationToken);
+                    if (!hasBufferedRead)
+                    {
+                        continue;
+                    }
                 }
 
-                var originalBuffer = result.Buffer;
-                var newBytes = originalBuffer.Length - previousUnreadBytes;
-                if (newBytes > 0)
+                if (TryAdvanceBuffered(cancellationToken, out bool hasMore))
                 {
-                    totalBytesRead += newBytes;
-                    options.ValidateInputSize(totalBytesRead);
+                    return ValueTask.FromResult(hasMore);
                 }
+            }
+        }
+        catch (OperationCanceledException oce) when (oce.CancellationToken.IsCancellationRequested)
+        {
+            return ValueTask.FromCanceled<bool>(oce.CancellationToken);
+        }
+        catch (Exception ex)
+        {
+            return ValueTask.FromException<bool>(ex);
+        }
+    }
 
-                var buffer = originalBuffer;
-                if (!FixedWidth.TryProcessUtf8Bom(ref buffer, result.IsCompleted, ref bomProcessed))
+    private void ProcessReadResult(ReadResult result, CancellationToken cancellationToken)
+    {
+        if (result.IsCanceled)
+        {
+            // CancelPendingRead can cancel a read without canceling the caller's token.
+            // Keep any buffered data unconsumed and unexamined so a retry can resume.
+            reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+            throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
+        }
+
+        var originalBuffer = result.Buffer;
+        var newBytes = originalBuffer.Length - previousUnreadBytes;
+        if (newBytes > 0)
+        {
+            totalBytesRead += newBytes;
+            options.ValidateInputSize(totalBytesRead);
+        }
+
+        var buffer = originalBuffer;
+        if (!FixedWidth.TryProcessUtf8Bom(ref buffer, result.IsCompleted, ref bomProcessed))
+        {
+            reader.AdvanceTo(buffer.Start, buffer.End);
+            previousUnreadBytes = buffer.Length;
+            return;
+        }
+
+        bufferedData = buffer;
+        bufferedExamined = buffer.End;
+        bufferedIsCompleted = result.IsCompleted;
+        hasBufferedRead = true;
+    }
+
+    private sealed class PendingRead : IValueTaskSource<bool>
+    {
+        private readonly FixedWidthPipeSequenceReader owner;
+        private readonly Action onReadCompleted;
+        private ManualResetValueTaskSourceCore<bool> core;
+        private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
+        private CancellationToken cancellationToken;
+        private bool inContinuation;
+        private bool resumedSynchronously;
+
+        public PendingRead(FixedWidthPipeSequenceReader owner)
+        {
+            this.owner = owner;
+            onReadCompleted = OnReadCompleted;
+        }
+
+        public ValueTask<bool> Start(
+            ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter awaiter,
+            CancellationToken cancellationToken)
+        {
+            core.Reset();
+            this.cancellationToken = cancellationToken;
+            readAwaiter = awaiter;
+            short token = core.Version;
+
+            while (true)
+            {
+                resumedSynchronously = false;
+                inContinuation = true;
+                readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                if (!inContinuation)
                 {
-                    reader.AdvanceTo(buffer.Start, buffer.End);
-                    previousUnreadBytes = buffer.Length;
+                    if (!resumedSynchronously)
+                    {
+                        return new ValueTask<bool>(this, token);
+                    }
+
                     continue;
                 }
 
-                bufferedData = buffer;
-                bufferedExamined = buffer.End;
-                bufferedIsCompleted = result.IsCompleted;
-                hasBufferedRead = true;
-            }
-
-            if (TryAdvanceBuffered(cancellationToken, out bool hasMore))
-            {
-                return hasMore;
+                inContinuation = false;
+                return new ValueTask<bool>(this, token);
             }
         }
+
+        private void OnReadCompleted()
+        {
+            try
+            {
+                ReadResult result = readAwaiter.GetResult();
+                readAwaiter = default;
+                owner.ProcessReadResult(result, cancellationToken);
+
+                while (true)
+                {
+                    if (owner.hasBufferedRead && owner.TryAdvanceBuffered(cancellationToken, out bool hasMore))
+                    {
+                        inContinuation = false;
+                        cancellationToken = default;
+                        core.SetResult(hasMore);
+                        return;
+                    }
+
+                    ValueTask<ReadResult> nextRead = owner.reader.ReadAsync(cancellationToken);
+                    if (!nextRead.IsCompleted)
+                    {
+                        readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
+                        if (inContinuation)
+                        {
+                            resumedSynchronously = true;
+                            inContinuation = false;
+                            return;
+                        }
+
+                        readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                        return;
+                    }
+
+                    owner.ProcessReadResult(nextRead.Result, cancellationToken);
+                }
+            }
+            catch (Exception ex)
+            {
+                readAwaiter = default;
+                cancellationToken = default;
+                inContinuation = false;
+                core.SetException(ex);
+            }
+        }
+
+        public bool GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => core.OnCompleted(continuation, state, token, flags);
     }
 
     private bool TryAdvanceBuffered(CancellationToken cancellationToken, out bool hasMore)

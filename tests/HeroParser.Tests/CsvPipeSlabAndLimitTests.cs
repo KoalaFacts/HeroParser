@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Pipelines;
 using System.Text;
 using HeroParser.SeparatedValues.Core;
@@ -63,7 +64,7 @@ public class CsvPipeSlabAndLimitTests
         Assert.Equal(0, default(CsvPipeRow).Clone().ColumnCount);
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task PipeSequenceReader_MaxInputSize_ExactAndExceeded_EnforcedCorrectly()
     {
@@ -114,9 +115,10 @@ public class CsvPipeSlabAndLimitTests
             MaxInputSize = limit
         };
 
-        // Feed small chunks so BOM, comments, partial rows, and multiple refills are exercised
-        var pipe = CreateChunkedPipe(payload, chunkSize: 11, ct);
-        await using var reader = Csv.CreatePipeSequenceReader(pipe.Reader, options);
+        // Feed scripted 11-byte chunks deterministically so BOM, comments, partial rows,
+        // and cumulative byte accounting across multiple refills are always exercised.
+        var scriptedReader = new ScriptedChunkPipeReader(payload, chunkSize: 11);
+        await using var reader = Csv.CreatePipeSequenceReader(scriptedReader, options);
 
         if (exceedByOneByte)
         {
@@ -127,6 +129,7 @@ public class CsvPipeSlabAndLimitTests
                 }
             });
             Assert.Equal(CsvErrorCode.InvalidOptions, ex.ErrorCode);
+            Assert.True(scriptedReader.ReadCount > 1);
         }
         else
         {
@@ -137,6 +140,7 @@ public class CsvPipeSlabAndLimitTests
             }
 
             Assert.Equal([("alpha", "beta"), ("gamma", "delta"), ("epsilon", "zeta")], rows);
+            Assert.True(scriptedReader.ReadCount > 1);
         }
     }
 
@@ -209,5 +213,100 @@ public class CsvPipeSlabAndLimitTests
         }, ct);
 
         return pipe;
+    }
+
+    private sealed class ScriptedChunkPipeReader : PipeReader
+    {
+        private readonly byte[] payload;
+        private readonly int chunkSize;
+        private int nextOffset;
+        private ChunkSegment? head;
+        private ChunkSegment? tail;
+        private int headOffset;
+
+        public ScriptedChunkPipeReader(byte[] payload, int chunkSize)
+        {
+            this.payload = payload;
+            this.chunkSize = chunkSize;
+        }
+
+        public int ReadCount { get; private set; }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReadCount++;
+
+            if (nextOffset < payload.Length)
+            {
+                int len = Math.Min(chunkSize, payload.Length - nextOffset);
+                var mem = payload.AsMemory(nextOffset, len);
+                nextOffset += len;
+
+                var segment = new ChunkSegment(mem, tail);
+                head ??= segment;
+                tail = segment;
+            }
+
+            bool isCompleted = nextOffset >= payload.Length;
+            ReadOnlySequence<byte> sequence = head is null || tail is null
+                ? ReadOnlySequence<byte>.Empty
+                : new ReadOnlySequence<byte>(head, headOffset, tail, tail.Memory.Length);
+            return ValueTask.FromResult(new ReadResult(sequence, isCanceled: false, isCompleted));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed)
+            => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            var consumedSeg = consumed.GetObject() as ChunkSegment;
+            if (consumedSeg is null)
+            {
+                head = null;
+                tail = null;
+                headOffset = 0;
+                return;
+            }
+
+            int offset = consumed.GetInteger();
+            while (consumedSeg is not null && offset >= consumedSeg.Memory.Length)
+            {
+                offset -= consumedSeg.Memory.Length;
+                consumedSeg = consumedSeg.NextSegment;
+            }
+
+            head = consumedSeg;
+            headOffset = offset;
+            if (head is null)
+            {
+                tail = null;
+            }
+        }
+
+        public override void CancelPendingRead() { }
+
+        public override void Complete(Exception? exception = null) { }
+
+        private sealed class ChunkSegment : ReadOnlySequenceSegment<byte>
+        {
+            public ChunkSegment(ReadOnlyMemory<byte> memory, ChunkSegment? previous)
+            {
+                Memory = memory;
+                if (previous is not null)
+                {
+                    RunningIndex = previous.RunningIndex + previous.Memory.Length;
+                    previous.Next = this;
+                }
+            }
+
+            public ChunkSegment? NextSegment => Next as ChunkSegment;
+        }
     }
 }

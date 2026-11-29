@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 
 namespace HeroParser;
@@ -232,6 +233,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
         private readonly CancellationToken cancellationToken;
 
         private FixedWidthPipeSequenceReader? sequenceReader;
+        private PendingMoveNext? pendingMoveNext;
         private byte[]? rentedRowBuffer;
         private bool completed;
         private bool completeReaderOnDispose;
@@ -303,21 +305,64 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 return ValueTask.FromResult(true);
             }
 
-            return MoveNextSlowAsync(moveNextTask);
-        }
-
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        private async ValueTask<bool> MoveNextSlowAsync(ValueTask<bool> pendingMoveNext)
-        {
-            if (!await pendingMoveNext.ConfigureAwait(false))
+            if (moveNextTask.IsCompleted)
             {
-                completed = true;
-                return false;
+                return moveNextTask;
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
-            Current = sequenceReader!.CreateBorrowedCurrentRow(ref rentedRowBuffer);
-            return true;
+            return (pendingMoveNext ??= new PendingMoveNext(this)).Start(moveNextTask);
+        }
+
+        private sealed class PendingMoveNext : IValueTaskSource<bool>
+        {
+            private readonly Enumerator owner;
+            private readonly Action onMoveNextCompleted;
+            private ManualResetValueTaskSourceCore<bool> core;
+            private ConfiguredValueTaskAwaitable<bool>.ConfiguredValueTaskAwaiter moveNextAwaiter;
+
+            public PendingMoveNext(Enumerator owner)
+            {
+                this.owner = owner;
+                onMoveNextCompleted = OnMoveNextCompleted;
+            }
+
+            public ValueTask<bool> Start(ValueTask<bool> pending)
+            {
+                core.Reset();
+                moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
+                short token = core.Version;
+                moveNextAwaiter.UnsafeOnCompleted(onMoveNextCompleted);
+                return new ValueTask<bool>(this, token);
+            }
+
+            private void OnMoveNextCompleted()
+            {
+                try
+                {
+                    bool hasRow = moveNextAwaiter.GetResult();
+                    moveNextAwaiter = default;
+                    if (!hasRow)
+                    {
+                        owner.completed = true;
+                        core.SetResult(false);
+                        return;
+                    }
+
+                    owner.cancellationToken.ThrowIfCancellationRequested();
+                    owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
+                    core.SetResult(true);
+                }
+                catch (Exception ex)
+                {
+                    moveNextAwaiter = default;
+                    core.SetException(ex);
+                }
+            }
+
+            public bool GetResult(short token) => core.GetResult(token);
+            public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+            public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+                => core.OnCompleted(continuation, state, token, flags);
         }
 
         public ValueTask DisposeAsync()

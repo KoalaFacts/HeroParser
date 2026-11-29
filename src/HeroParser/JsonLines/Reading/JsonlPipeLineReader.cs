@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks.Sources;
 
 namespace HeroParser.JsonLines.Reading;
 
@@ -42,6 +43,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         private CancellationTokenSource? linkedCancellationSource;
         private readonly CancellationToken cancellationToken;
 
+        private PendingRead? pendingRead;
         private byte[]? rentedLineBuffer;
         private ReadOnlySequence<byte> bufferedData;
         private SequencePosition bufferedExamined;
@@ -92,7 +94,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             if (!validated)
             {
-                return MoveNextSlowAsync();
+                return MoveNextSlow();
             }
 
             if (cancellationToken.IsCancellationRequested)
@@ -122,53 +124,172 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 }
             }
 
-            return MoveNextSlowAsync();
+            return MoveNextSlow();
         }
 
-        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-        private async ValueTask<bool> MoveNextSlowAsync()
+        private ValueTask<bool> MoveNextSlow()
         {
-            if (!validated)
+            try
             {
-                completed = true;
-                ArgumentNullException.ThrowIfNull(reader);
-                ArgumentNullException.ThrowIfNull(options);
-                options.Validate();
-                completed = false;
-                validated = true;
-            }
-
-            cancellationToken.ThrowIfCancellationRequested();
-
-            while (true)
-            {
-                if (!hasBufferedRead)
+                if (!validated)
                 {
-                    ReadResult result = await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-                    if (result.IsCanceled)
+                    completed = true;
+                    ArgumentNullException.ThrowIfNull(reader);
+                    ArgumentNullException.ThrowIfNull(options);
+                    options.Validate();
+                    completed = false;
+                    validated = true;
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                while (true)
+                {
+                    if (!hasBufferedRead)
                     {
-                        reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
-                        throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
+                        ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
+                        if (!readTask.IsCompleted)
+                        {
+                            return (pendingRead ??= new PendingRead(this)).Start(readTask.ConfigureAwait(false).GetAwaiter());
+                        }
+
+                        ProcessReadResult(readTask.Result);
                     }
 
-                    bufferedData = result.Buffer;
-                    bufferedExamined = result.Buffer.End;
-                    bufferedIsCompleted = result.IsCompleted;
-                    hasBufferedRead = true;
-                }
+                    BufferedStep step = TryAdvanceBuffered(out JsonlLine next);
+                    if (step == BufferedStep.Produced)
+                    {
+                        Current = next;
+                        return ValueTask.FromResult(true);
+                    }
 
-                BufferedStep step = TryAdvanceBuffered(out JsonlLine next);
-                if (step == BufferedStep.Produced)
-                {
-                    Current = next;
-                    return true;
-                }
-
-                if (step == BufferedStep.Completed)
-                {
-                    return false;
+                    if (step == BufferedStep.Completed)
+                    {
+                        return ValueTask.FromResult(false);
+                    }
                 }
             }
+            catch (OperationCanceledException oce) when (oce.CancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled<bool>(oce.CancellationToken);
+            }
+            catch (Exception ex)
+            {
+                return ValueTask.FromException<bool>(ex);
+            }
+        }
+
+        private void ProcessReadResult(ReadResult result)
+        {
+            if (result.IsCanceled)
+            {
+                reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+                throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
+            }
+
+            bufferedData = result.Buffer;
+            bufferedExamined = result.Buffer.End;
+            bufferedIsCompleted = result.IsCompleted;
+            hasBufferedRead = true;
+        }
+
+        private sealed class PendingRead : IValueTaskSource<bool>
+        {
+            private readonly Enumerator owner;
+            private readonly Action onReadCompleted;
+            private ManualResetValueTaskSourceCore<bool> core;
+            private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
+            private bool inContinuation;
+            private bool resumedSynchronously;
+
+            public PendingRead(Enumerator owner)
+            {
+                this.owner = owner;
+                onReadCompleted = OnReadCompleted;
+            }
+
+            public ValueTask<bool> Start(ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter awaiter)
+            {
+                core.Reset();
+                readAwaiter = awaiter;
+                short token = core.Version;
+
+                while (true)
+                {
+                    resumedSynchronously = false;
+                    inContinuation = true;
+                    readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                    if (!inContinuation)
+                    {
+                        if (!resumedSynchronously)
+                        {
+                            return new ValueTask<bool>(this, token);
+                        }
+
+                        continue;
+                    }
+
+                    inContinuation = false;
+                    return new ValueTask<bool>(this, token);
+                }
+            }
+
+            private void OnReadCompleted()
+            {
+                try
+                {
+                    ReadResult result = readAwaiter.GetResult();
+                    readAwaiter = default;
+                    owner.ProcessReadResult(result);
+
+                    while (true)
+                    {
+                        BufferedStep step = owner.TryAdvanceBuffered(out JsonlLine next);
+                        if (step == BufferedStep.Produced)
+                        {
+                            inContinuation = false;
+                            owner.Current = next;
+                            core.SetResult(true);
+                            return;
+                        }
+
+                        if (step == BufferedStep.Completed)
+                        {
+                            inContinuation = false;
+                            core.SetResult(false);
+                            return;
+                        }
+
+                        ValueTask<ReadResult> nextRead = owner.reader.ReadAsync(owner.cancellationToken);
+                        if (!nextRead.IsCompleted)
+                        {
+                            readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
+                            if (inContinuation)
+                            {
+                                resumedSynchronously = true;
+                                inContinuation = false;
+                                return;
+                            }
+
+                            readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                            return;
+                        }
+
+                        owner.ProcessReadResult(nextRead.Result);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    readAwaiter = default;
+                    inContinuation = false;
+                    core.SetException(ex);
+                }
+            }
+
+            public bool GetResult(short token) => core.GetResult(token);
+            public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+            public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+                => core.OnCompleted(continuation, state, token, flags);
         }
 
         private BufferedStep TryAdvanceBuffered(out JsonlLine nextLine)

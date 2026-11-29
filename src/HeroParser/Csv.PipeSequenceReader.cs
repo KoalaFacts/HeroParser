@@ -908,11 +908,22 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
             pendingExecutionContext = null;
             pendingFlowSuppressed = false;
             short token = core.Version;
-            RegisterAwaiterLoop();
+            if (TryRegisterAwaiterLoop(out bool result, out Exception? exception))
+            {
+                if (exception is not null)
+                {
+                    CompleteException(exception);
+                }
+                else
+                {
+                    CompleteResult(result);
+                }
+            }
+
             return new ValueTask<bool>(this, token);
         }
 
-        private void RegisterAwaiterLoop()
+        private bool TryRegisterAwaiterLoop(out bool result, out Exception? exception)
         {
             while (true)
             {
@@ -921,20 +932,47 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 pendingExecutionContext = null;
                 pendingFlowSuppressed = false;
                 Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
-                if (context is not null)
+                try
                 {
-                    ExecutionContext.Run(context, registerInContext, this);
-                }
-                else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
-                {
-                    using (ExecutionContext.SuppressFlow())
+                    if (context is not null)
+                    {
+                        ExecutionContext.Run(context, registerInContext, this);
+                    }
+                    else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
+                    {
+                        using (ExecutionContext.SuppressFlow())
+                        {
+                            readAwaiter.OnCompleted(onReadCompleted);
+                        }
+                    }
+                    else
                     {
                         readAwaiter.OnCompleted(onReadCompleted);
                     }
                 }
-                else
+                catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    readAwaiter.OnCompleted(onReadCompleted);
+                    readAwaiter = default;
+                    cancellationToken = default;
+                    int failedState = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
+                    if (failedState == HANDOFF_DONE_RESULT)
+                    {
+                        result = pendingResult;
+                        exception = null;
+                        return true;
+                    }
+
+                    if (failedState == HANDOFF_DONE_EXCEPTION)
+                    {
+                        exception = pendingException;
+                        pendingException = null;
+                        result = false;
+                        return true;
+                    }
+
+                    result = false;
+                    exception = ex;
+                    return true;
                 }
 
                 int state = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
@@ -945,19 +983,22 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
                 if (state == HANDOFF_DONE_RESULT)
                 {
-                    CompleteResult(pendingResult);
-                    return;
+                    result = pendingResult;
+                    exception = null;
+                    return true;
                 }
 
                 if (state == HANDOFF_DONE_EXCEPTION)
                 {
-                    Exception ex = pendingException!;
+                    exception = pendingException;
                     pendingException = null;
-                    CompleteException(ex);
-                    return;
+                    result = false;
+                    return true;
                 }
 
-                return;
+                result = false;
+                exception = null;
+                return false;
             }
         }
 
@@ -1030,9 +1071,16 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 failure = ex;
             }
 
-            if (continueLoop)
+            if (continueLoop && TryRegisterAwaiterLoop(out bool loopResult, out Exception? loopFailure))
             {
-                RegisterAwaiterLoop();
+                if (loopFailure is not null)
+                {
+                    CompleteException(loopFailure);
+                }
+                else
+                {
+                    CompleteResult(loopResult);
+                }
             }
             else if (failure is not null)
             {

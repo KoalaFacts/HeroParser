@@ -3,6 +3,7 @@ using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 
@@ -26,6 +27,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
     private ReadOnlySequence<byte> currentRowData;
     private long remainingSkipRows;
     private bool pendingHeaderRow;
+    private bool captureHeaderRow;
     private int recordCount;
     private int sourceLineNumber;
     private bool previousRecordEndedWithCr;
@@ -272,11 +274,22 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             pendingExecutionContext = null;
             pendingFlowSuppressed = false;
             short token = core.Version;
-            RegisterAwaiterLoop();
+            if (TryRegisterAwaiterLoop(out bool result, out Exception? exception))
+            {
+                if (exception is not null)
+                {
+                    CompleteException(exception);
+                }
+                else
+                {
+                    CompleteResult(result);
+                }
+            }
+
             return new ValueTask<bool>(this, token);
         }
 
-        private void RegisterAwaiterLoop()
+        private bool TryRegisterAwaiterLoop(out bool result, out Exception? exception)
         {
             while (true)
             {
@@ -285,20 +298,47 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 pendingExecutionContext = null;
                 pendingFlowSuppressed = false;
                 Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
-                if (context is not null)
+                try
                 {
-                    ExecutionContext.Run(context, registerInContext, this);
-                }
-                else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
-                {
-                    using (ExecutionContext.SuppressFlow())
+                    if (context is not null)
+                    {
+                        ExecutionContext.Run(context, registerInContext, this);
+                    }
+                    else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
+                    {
+                        using (ExecutionContext.SuppressFlow())
+                        {
+                            readAwaiter.OnCompleted(onReadCompleted);
+                        }
+                    }
+                    else
                     {
                         readAwaiter.OnCompleted(onReadCompleted);
                     }
                 }
-                else
+                catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    readAwaiter.OnCompleted(onReadCompleted);
+                    readAwaiter = default;
+                    cancellationToken = default;
+                    int failedState = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
+                    if (failedState == HANDOFF_DONE_RESULT)
+                    {
+                        result = pendingResult;
+                        exception = null;
+                        return true;
+                    }
+
+                    if (failedState == HANDOFF_DONE_EXCEPTION)
+                    {
+                        exception = pendingException;
+                        pendingException = null;
+                        result = false;
+                        return true;
+                    }
+
+                    result = false;
+                    exception = ex;
+                    return true;
                 }
 
                 int state = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
@@ -309,19 +349,22 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
                 if (state == HANDOFF_DONE_RESULT)
                 {
-                    CompleteResult(pendingResult);
-                    return;
+                    result = pendingResult;
+                    exception = null;
+                    return true;
                 }
 
                 if (state == HANDOFF_DONE_EXCEPTION)
                 {
-                    Exception ex = pendingException!;
+                    exception = pendingException;
                     pendingException = null;
-                    CompleteException(ex);
-                    return;
+                    result = false;
+                    return true;
                 }
 
-                return;
+                result = false;
+                exception = null;
+                return false;
             }
         }
 
@@ -394,9 +437,16 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 failure = ex;
             }
 
-            if (continueLoop)
+            if (continueLoop && TryRegisterAwaiterLoop(out bool loopResult, out Exception? loopFailure))
             {
-                RegisterAwaiterLoop();
+                if (loopFailure is not null)
+                {
+                    CompleteException(loopFailure);
+                }
+                else
+                {
+                    CompleteResult(loopResult);
+                }
             }
             else if (failure is not null)
             {
@@ -443,6 +493,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
                 if (remainingSkipRows > 0 || pendingHeaderRow)
                 {
+                    int rowStartLine = trackSourceLineNumbers ? sourceLineNumber : 0;
                     if (trackSourceLineNumbers)
                     {
                         sourceLineNumber += new FixedWidthLineScanner().CountNewlines(rowData, ref previousRecordEndedWithCr);
@@ -451,10 +502,19 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                     if (remainingSkipRows > 0)
                     {
                         remainingSkipRows--;
+                        continue;
                     }
-                    else
+
+                    pendingHeaderRow = false;
+                    if (captureHeaderRow)
                     {
-                        pendingHeaderRow = false;
+                        currentRowData = rowData;
+                        currentRecordNumber = 0;
+                        currentSourceLineNumber = rowStartLine;
+                        hasCurrent = true;
+                        bufferedData = unreadBuffer;
+                        hasMore = true;
+                        return true;
                     }
 
                     continue;
@@ -463,7 +523,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 recordCount++;
                 FixedWidth.EnsureRecordCount(recordCount, options.MaxRecordCount);
 
-                int rowStartLine = trackSourceLineNumbers ? sourceLineNumber : 0;
+                int recordStartLine = trackSourceLineNumbers ? sourceLineNumber : 0;
                 if (trackSourceLineNumbers)
                 {
                     sourceLineNumber += new FixedWidthLineScanner().CountNewlines(rowData, ref previousRecordEndedWithCr);
@@ -471,21 +531,39 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
                 currentRowData = rowData;
                 currentRecordNumber = recordCount;
-                currentSourceLineNumber = rowStartLine;
+                currentSourceLineNumber = recordStartLine;
                 hasCurrent = true;
                 bufferedData = unreadBuffer;
                 hasMore = true;
                 return true;
             }
 
-            if (bufferedIsCompleted && unreadBuffer.Length > 0 && remainingSkipRows <= 0 && !pendingHeaderRow)
+            if (bufferedIsCompleted && unreadBuffer.Length > 0 && remainingSkipRows <= 0)
             {
-                FixedWidth.ThrowInvalidPipeRecordLength(
-                    recordLength,
-                    unreadBuffer.Length,
-                    recordCount + 1,
-                    sourceLineNumber,
-                    trackSourceLineNumbers);
+                if (pendingHeaderRow)
+                {
+                    pendingHeaderRow = false;
+                    if (captureHeaderRow)
+                    {
+                        currentRowData = unreadBuffer;
+                        currentRecordNumber = 0;
+                        currentSourceLineNumber = trackSourceLineNumbers ? sourceLineNumber : 0;
+                        hasCurrent = true;
+                        bufferedData = unreadBuffer.Slice(unreadBuffer.End);
+                        hasMore = true;
+                        return true;
+                    }
+                }
+                else
+                {
+                    FixedWidth.EnsureRecordCount(recordCount + 1, options.MaxRecordCount);
+                    FixedWidth.ThrowInvalidPipeRecordLength(
+                        recordLength,
+                        unreadBuffer.Length,
+                        recordCount + 1,
+                        sourceLineNumber,
+                        trackSourceLineNumbers);
+                }
             }
         }
         else
@@ -522,6 +600,17 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                     if (trackSourceLineNumbers)
                     {
                         sourceLineNumber++;
+                    }
+
+                    if (captureHeaderRow)
+                    {
+                        currentRowData = rowData;
+                        currentRecordNumber = 0;
+                        currentSourceLineNumber = rowStartLine;
+                        hasCurrent = true;
+                        bufferedData = unreadBuffer;
+                        hasMore = true;
+                        return true;
                     }
 
                     continue;
@@ -592,6 +681,56 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         finally
         {
             rentedBuffer = scope.RentedBuffer;
+        }
+    }
+
+    internal async ValueTask<string?> ReadHeaderRowTextAsync(Encoding encoding, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        if (!options.HasHeaderRow)
+        {
+            return null;
+        }
+
+        captureHeaderRow = true;
+        try
+        {
+            if (!await MoveNextAsync(cancellationToken).ConfigureAwait(false))
+            {
+                return null;
+            }
+
+            string headerText;
+            if (currentRowData.IsEmpty)
+            {
+                headerText = string.Empty;
+            }
+            else if (currentRowData.IsSingleSegment)
+            {
+                headerText = encoding.GetString(currentRowData.FirstSpan);
+            }
+            else
+            {
+                int byteLength = checked((int)currentRowData.Length);
+                byte[] rented = ArrayPool<byte>.Shared.Rent(byteLength);
+                try
+                {
+                    currentRowData.CopyTo(rented);
+                    headerText = encoding.GetString(rented.AsSpan(0, byteLength));
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+                }
+            }
+
+            hasCurrent = false;
+            currentRowData = default;
+            return headerText;
+        }
+        finally
+        {
+            captureHeaderRow = false;
         }
     }
 

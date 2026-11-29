@@ -13,10 +13,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     // Absolute maximum buffer size (128 MB) to prevent unbounded memory growth
     private const int ABSOLUTE_MAX_BUFFER_SIZE = 128 * 1024 * 1024;
 
-    private const int BYTE_BUFFER_IDLE = 0;
-    private const int BYTE_BUFFER_IN_FLIGHT = 1;
-    private const int BYTE_BUFFER_DISPOSED_RETURNED = 2;
-    private const int BYTE_BUFFER_DISPOSED_DEFERRED = 3;
+    private const int LEASE_DISPOSED_BIT = 0x4000_0000;
+    private const int LEASE_ACTIVE_MASK = 0x3FFF_FFFF;
 
     private readonly ArrayPool<char> charPool;
     private readonly ArrayPool<byte> bytePool;
@@ -33,7 +31,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private int stagedOffset;
     private int stagedLength;
     private byte[] byteBuffer;
-    private int byteBufferState;
+    private int leaseState;
     private int byteOffset;
     private int byteLength;
     private bool configuredPreambleSettled;
@@ -50,8 +48,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private bool previousRecordEndedWithCr;
     private bool endOfStream;
     private bool pendingCapCrConsumed;
-    private int disposedFlag;
-    private bool disposed;
     private bool hasCurrent;
     private int currentRowStart;
     private int currentRowLength;
@@ -136,7 +132,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         sourceLineNumber = 1;
         previousRecordEndedWithCr = false;
         endOfStream = false;
-        disposed = false;
+        leaseState = 0;
         hasCurrent = false;
         currentRowStart = 0;
         currentRowLength = 0;
@@ -151,71 +147,87 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     /// <returns><see langword="true"/> when another record was parsed; otherwise, <see langword="false"/>.</returns>
     public async ValueTask<bool> MoveNextAsync(CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
-        hasCurrent = false;
-        cancellationToken.ThrowIfCancellationRequested();
-
-        // Use a widened sum and resume any partial skip after cancellation.
-        if (recordCount == 0)
+        EnterActiveOperation();
+        try
         {
-            if (initialRowsSkipped < options.SkipRows)
+            hasCurrent = false;
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // Use a widened sum and resume any partial skip after cancellation.
+            if (recordCount == 0)
             {
-                await SkipInitialRowsAsync(options.SkipRows, cancellationToken).ConfigureAwait(false);
+                if (initialRowsSkipped < options.SkipRows)
+                {
+                    await SkipInitialRowsAsync(options.SkipRows, cancellationToken).ConfigureAwait(false);
+                }
+
+                if (options.HasHeaderRow && initialRowsSkipped == options.SkipRows)
+                {
+                    await SkipHeaderRowAsync(cancellationToken).ConfigureAwait(false);
+                }
             }
 
-            if (options.HasHeaderRow && initialRowsSkipped == options.SkipRows)
+            if (options.RecordLength is { } fixedLength)
             {
-                await SkipHeaderRowAsync(cancellationToken).ConfigureAwait(false);
+                return await MoveNextFixedLengthAsync(fixedLength, cancellationToken).ConfigureAwait(false);
             }
-        }
 
-        if (options.RecordLength is { } fixedLength)
+            return await MoveNextLineBasedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
         {
-            return await MoveNextFixedLengthAsync(fixedLength, cancellationToken).ConfigureAwait(false);
+            ExitActiveOperation();
         }
-
-        return await MoveNextLineBasedAsync(cancellationToken).ConfigureAwait(false);
     }
 
     internal async ValueTask<string?> ReadHeaderRowTextAsync(CancellationToken cancellationToken)
     {
-        ThrowIfDisposed();
-        hasCurrent = false;
-        cancellationToken.ThrowIfCancellationRequested();
-
-        if (options.SkipRows > 0 && initialRowsSkipped < options.SkipRows)
+        EnterActiveOperation();
+        try
         {
-            await SkipInitialRowsAsync(options.SkipRows, cancellationToken).ConfigureAwait(false);
-        }
+            hasCurrent = false;
+            cancellationToken.ThrowIfCancellationRequested();
 
-        if (options.RecordLength is { } fixedLength)
-        {
-            while (length - offset < fixedLength && !endOfStream)
+            if (options.SkipRows > 0 && initialRowsSkipped < options.SkipRows)
             {
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                await SkipInitialRowsAsync(options.SkipRows, cancellationToken).ConfigureAwait(false);
             }
 
-            if (length - offset == 0)
+            if (options.RecordLength is { } fixedLength)
             {
-                offset = length;
+                while (length - offset < fixedLength && !endOfStream)
+                {
+                    await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                ThrowIfDisposed();
+
+                if (length - offset == 0)
+                {
+                    offset = length;
+                    initialRowsSkipped = (long)options.SkipRows + 1;
+                    return null;
+                }
+
+                int headerLength = Math.Min(fixedLength, length - offset);
+                ReadOnlySpan<char> headerSpan = buffer.AsSpan(offset, headerLength);
+                string header = new(headerSpan);
+                if (trackLineNumbers)
+                {
+                    sourceLineNumber += new FixedWidthLineScanner().CountNewlines(headerSpan, ref previousRecordEndedWithCr);
+                }
+
+                offset += headerLength;
                 initialRowsSkipped = (long)options.SkipRows + 1;
-                return null;
+                return header;
             }
 
-            int headerLength = Math.Min(fixedLength, length - offset);
-            ReadOnlySpan<char> headerSpan = buffer.AsSpan(offset, headerLength);
-            string header = new(headerSpan);
-            if (trackLineNumbers)
-            {
-                sourceLineNumber += new FixedWidthLineScanner().CountNewlines(headerSpan, ref previousRecordEndedWithCr);
-            }
-
-            offset += headerLength;
-            initialRowsSkipped = (long)options.SkipRows + 1;
-            return header;
+            return await ConsumeHeaderLineAsync(cancellationToken, allocateString: true).ConfigureAwait(false);
         }
-
-        return await ConsumeHeaderLineAsync(cancellationToken, allocateString: true).ConfigureAwait(false);
+        finally
+        {
+            ExitActiveOperation();
+        }
     }
 
     private async ValueTask SkipHeaderRowAsync(CancellationToken cancellationToken)
@@ -305,6 +317,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             if (lineSpan.IsEmpty && options.SkipEmptyLines)
                 continue;
 
+            ThrowIfDisposed();
             initialRowsSkipped = (long)options.SkipRows + 1;
             return allocateString ? lineSpan.ToString() : null;
         }
@@ -443,6 +456,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
 
                 offset += recordLength;
+                ThrowIfDisposed();
                 hasCurrent = true;
                 return true;
             }
@@ -576,6 +590,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             if (trackLineNumbers)
                 sourceLineNumber++;
 
+            ThrowIfDisposed();
             hasCurrent = true;
             return true;
         }
@@ -693,6 +708,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
                     bool isFinalSliceAtCap = streamEof;
                     int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars!, 0, flush: isFinalSliceAtCap);
+                    ThrowIfDisposed();
                     byteOffset += availableBytes;
                     if (isFinalSliceAtCap)
                     {
@@ -712,6 +728,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
                 bool isFinalSlice = streamEof;
                 int charsUsed = decoder.GetChars(byteBuffer, byteOffset, availableBytes, buffer, length, flush: isFinalSlice);
+                ThrowIfDisposed();
                 byteOffset += availableBytes;
                 length += charsUsed;
                 if (isFinalSlice)
@@ -846,6 +863,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
                 bool isFinalSlice = streamEof;
                 int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars!, 0, flush: isFinalSlice);
+                ThrowIfDisposed();
                 byteOffset += availableBytes;
                 if (isFinalSlice)
                 {
@@ -913,33 +931,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
-        byte[] target = Volatile.Read(ref byteBuffer)
-            ?? throw new ObjectDisposedException(nameof(FixedWidthAsyncStreamReader));
-
-        if (Interlocked.CompareExchange(ref byteBufferState, BYTE_BUFFER_IN_FLIGHT, BYTE_BUFFER_IDLE) != BYTE_BUFFER_IDLE)
-        {
-            ThrowIfDisposed();
-            throw new InvalidOperationException("Concurrent reads on FixedWidthAsyncStreamReader are not supported.");
-        }
-
-        try
-        {
-            int read = await countingStream.ReadAsync(target.AsMemory(destinationOffset, count), cancellationToken).ConfigureAwait(false);
-            if (Volatile.Read(ref byteBufferState) != BYTE_BUFFER_IN_FLIGHT)
-            {
-                throw new ObjectDisposedException(nameof(FixedWidthAsyncStreamReader));
-            }
-
-            return read;
-        }
-        finally
-        {
-            int state = Interlocked.CompareExchange(ref byteBufferState, BYTE_BUFFER_IDLE, BYTE_BUFFER_IN_FLIGHT);
-            if (state == BYTE_BUFFER_DISPOSED_DEFERRED)
-            {
-                bytePool.Return(target, clearArray: true);
-            }
-        }
+        int read = await countingStream.ReadAsync(byteBuffer.AsMemory(destinationOffset, count), cancellationToken).ConfigureAwait(false);
+        ThrowIfDisposed();
+        return read;
     }
 
     private bool TryResolveTrailingCrFromStaged()
@@ -1130,10 +1124,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     internal void Dispose()
     {
-        if (Interlocked.Exchange(ref disposedFlag, 1) != 0)
+        if (!TryBeginDispose())
             return;
 
-        ReleaseBuffers();
         countingStream.Dispose();
     }
 
@@ -1146,17 +1139,67 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     /// </remarks>
     public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref disposedFlag, 1) != 0)
+        if (!TryBeginDispose())
             return ValueTask.CompletedTask;
 
-        ReleaseBuffers();
         return countingStream.DisposeAsync();
     }
 
-    private void ReleaseBuffers()
+    private void EnterActiveOperation()
     {
-        disposed = true;
-        hasCurrent = false;
+        while (true)
+        {
+            int state = Volatile.Read(ref leaseState);
+            if ((state & LEASE_DISPOSED_BIT) != 0)
+            {
+                throw new ObjectDisposedException(nameof(FixedWidthAsyncStreamReader));
+            }
+
+            if ((state & LEASE_ACTIVE_MASK) != 0)
+            {
+                throw new InvalidOperationException("Concurrent reads on FixedWidthAsyncStreamReader are not supported.");
+            }
+
+            if (Interlocked.CompareExchange(ref leaseState, state + 1, state) == state)
+            {
+                return;
+            }
+        }
+    }
+
+    private void ExitActiveOperation()
+    {
+        if (Interlocked.Decrement(ref leaseState) == LEASE_DISPOSED_BIT)
+        {
+            ReturnAllPooledBuffers();
+        }
+    }
+
+    private bool TryBeginDispose()
+    {
+        while (true)
+        {
+            int state = Volatile.Read(ref leaseState);
+            if ((state & LEASE_DISPOSED_BIT) != 0)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref leaseState, state | LEASE_DISPOSED_BIT, state) == state)
+            {
+                hasCurrent = false;
+                if ((state & LEASE_ACTIVE_MASK) == 0)
+                {
+                    ReturnAllPooledBuffers();
+                }
+
+                return true;
+            }
+        }
+    }
+
+    private void ReturnAllPooledBuffers()
+    {
         char[]? charBuffer = Interlocked.Exchange(ref buffer, null!);
         if (charBuffer is not null)
         {
@@ -1170,18 +1213,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             ReturnBuffer(staged);
         }
 
-        byte[]? bBuf = Interlocked.Exchange(ref byteBuffer, null!);
-        if (bBuf is not null)
+        if (Interlocked.Exchange(ref byteBuffer, null!) is { } bBuf)
         {
-            int previousState = Interlocked.CompareExchange(
-                ref byteBufferState,
-                BYTE_BUFFER_DISPOSED_DEFERRED,
-                BYTE_BUFFER_IN_FLIGHT);
-            if (previousState != BYTE_BUFFER_IN_FLIGHT)
-            {
-                Volatile.Write(ref byteBufferState, BYTE_BUFFER_DISPOSED_RETURNED);
-                bytePool.Return(bBuf, clearArray: true);
-            }
+            bytePool.Return(bBuf, clearArray: true);
         }
     }
 
@@ -1197,7 +1231,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private void ThrowIfDisposed()
     {
-        if (disposed || Volatile.Read(ref disposedFlag) != 0)
+        if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
         {
             throw new ObjectDisposedException(nameof(FixedWidthAsyncStreamReader));
         }

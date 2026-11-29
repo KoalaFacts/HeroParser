@@ -715,7 +715,11 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
 
         if (readMapSource is not null)
         {
-            var descriptor = readMapSource.BuildReadDescriptor();
+            var descriptor = readMapSource is InlineFixedWidthMapWrapper<T> inlineWrapper && inlineWrapper.HasHeaderNames && options.HasHeaderRow
+                ? inlineWrapper.BuildReadDescriptor(
+                    await sequenceReader.ReadHeaderRowTextAsync(encoding, cancellationToken).ConfigureAwait(false),
+                    options.CaseSensitiveHeaders)
+                : readMapSource.BuildReadDescriptor();
             var binder = new FixedWidthDescriptorBinder<T>(descriptor, culture, nullValues);
 
             await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(

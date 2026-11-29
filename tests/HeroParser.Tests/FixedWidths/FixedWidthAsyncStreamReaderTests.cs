@@ -1016,6 +1016,94 @@ public class FixedWidthAsyncStreamReaderTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task DisposeAsync_WhileDecoderActive_DefersCharAndByteBufferReturnUntilDecodeFinishes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var encoding = new GatedFirstDecodeEncoding(ct);
+        await using var stream = CreateStream("ALICE\nBOB\n", Encoding.UTF8);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(stream, options: null, encoding: encoding);
+
+        Task<bool> pendingMoveTask = Task.Run(() => reader.MoveNextAsync(ct).AsTask(), ct);
+        (char[] inFlightCharBuffer, byte[] inFlightByteBuffer) = await encoding.EnteredDecode.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        await reader.DisposeAsync();
+
+        var probedChars = new List<char[]>();
+        var probedBytes = new List<byte[]>();
+        try
+        {
+            for (int i = 0; i < 32; i++)
+            {
+                char[] c = System.Buffers.ArrayPool<char>.Shared.Rent(inFlightCharBuffer.Length);
+                probedChars.Add(c);
+                Assert.NotSame(inFlightCharBuffer, c);
+
+                byte[] b = System.Buffers.ArrayPool<byte>.Shared.Rent(inFlightByteBuffer.Length);
+                probedBytes.Add(b);
+                Assert.NotSame(inFlightByteBuffer, b);
+            }
+        }
+        finally
+        {
+            foreach (var c in probedChars)
+                System.Buffers.ArrayPool<char>.Shared.Return(c, clearArray: false);
+            foreach (var b in probedBytes)
+                System.Buffers.ArrayPool<byte>.Shared.Return(b, clearArray: false);
+        }
+
+        encoding.ReleaseDecode();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
+            await pendingMoveTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    private sealed class GatedFirstDecodeEncoding(CancellationToken testCt) : Encoding, IDisposable
+    {
+        private readonly CancellationToken testCt = testCt;
+        private readonly TaskCompletionSource<(char[] CharBuf, byte[] ByteBuf)> entered =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim release = new(initialState: false);
+        private int decodeCalls;
+
+        public Task<(char[] CharBuf, byte[] ByteBuf)> EnteredDecode => entered.Task;
+        public void ReleaseDecode() => release.Set();
+        public void Dispose() => release.Dispose();
+
+        public override int GetByteCount(char[] chars, int index, int count) => UTF8.GetByteCount(chars, index, count);
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+            => UTF8.GetBytes(chars, charIndex, charCount, bytes, byteIndex);
+        public override int GetCharCount(byte[] bytes, int index, int count) => UTF8.GetCharCount(bytes, index, count);
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+            => UTF8.GetChars(bytes, byteIndex, byteCount, chars, charIndex);
+        public override int GetMaxByteCount(int charCount) => UTF8.GetMaxByteCount(charCount);
+        public override int GetMaxCharCount(int byteCount) => UTF8.GetMaxCharCount(byteCount);
+        public override Decoder GetDecoder() => new GatedDecoder(this);
+
+        private sealed class GatedDecoder(GatedFirstDecodeEncoding owner) : Decoder
+        {
+            private readonly Decoder inner = UTF8.GetDecoder();
+
+            public override int GetCharCount(byte[] bytes, int index, int count)
+                => inner.GetCharCount(bytes, index, count);
+
+            public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+                => GetChars(bytes, byteIndex, byteCount, chars, charIndex, flush: false);
+
+            public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex, bool flush)
+            {
+                if (Interlocked.Increment(ref owner.decodeCalls) == 1)
+                {
+                    owner.entered.TrySetResult((chars, bytes));
+                    owner.release.Wait(TimeSpan.FromSeconds(5), owner.testCt);
+                }
+
+                return inner.GetChars(bytes, byteIndex, byteCount, chars, charIndex, flush);
+            }
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task HeaderWithSkipEmptyLines_LeadingBlankLine_AgreesAcrossSyncStreamAndPipe()
     {
         var ct = TestContext.Current.CancellationToken;

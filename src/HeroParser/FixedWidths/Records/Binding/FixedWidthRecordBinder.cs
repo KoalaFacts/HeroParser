@@ -461,9 +461,10 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     int rowLength = row.Length;
                     if (contiguousRowBuffer is null || contiguousRowBuffer.Length < rowLength)
                     {
-                        if (contiguousRowBuffer is not null)
+                        if (contiguousRowBuffer is { } oldContiguous)
                         {
-                            ArrayPool<byte>.Shared.Return(contiguousRowBuffer);
+                            contiguousRowBuffer = null;
+                            ArrayPool<byte>.Shared.Return(oldContiguous);
                         }
 
                         contiguousRowBuffer = ArrayPool<byte>.Shared.Rent(rowLength);
@@ -557,9 +558,10 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     int rowLength = row.Length;
                     if (contiguousRowBuffer is null || contiguousRowBuffer.Length < rowLength)
                     {
-                        if (contiguousRowBuffer is not null)
+                        if (contiguousRowBuffer is { } oldContiguous)
                         {
-                            ArrayPool<byte>.Shared.Return(contiguousRowBuffer);
+                            contiguousRowBuffer = null;
+                            ArrayPool<byte>.Shared.Return(oldContiguous);
                         }
 
                         contiguousRowBuffer = ArrayPool<byte>.Shared.Rent(rowLength);
@@ -572,9 +574,10 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                 int charCount = encoding.GetCharCount(rawRecord);
                 if (decodedBuffer is null || decodedBuffer.Length < charCount)
                 {
-                    if (decodedBuffer is not null)
+                    if (decodedBuffer is { } oldDecoded)
                     {
-                        ArrayPool<char>.Shared.Return(decodedBuffer);
+                        decodedBuffer = null;
+                        ArrayPool<char>.Shared.Return(oldDecoded);
                     }
 
                     decodedBuffer = ArrayPool<char>.Shared.Rent(charCount);

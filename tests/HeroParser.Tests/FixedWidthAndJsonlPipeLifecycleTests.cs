@@ -1839,9 +1839,9 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             }
 
             Assert.False(pendingMoveTask.IsCompleted);
-            var writerEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
-                await pipe.Writer.WriteAsync(rowBytes, token));
-            Assert.Equal("sync-post-failed", writerEx.Message);
+            FlushResult flushResult = await pipe.Writer.WriteAsync(rowBytes, token);
+            Assert.False(flushResult.IsCanceled);
+            Assert.True(await pendingMoveTask.WaitAsync(TimeSpan.FromSeconds(5), token));
 
             await pipe.Writer.CompleteAsync();
         }
@@ -2036,6 +2036,155 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         var ex = await Assert.ThrowsAsync<FixedWidthException>(async () =>
             await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal(FixedWidthErrorCode.TooManyRecords, ex.ErrorCode);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_TypedBuilder_Utf8HeaderValidationUsesByteOffsets()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var utf8Builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(2).Length(4).WithHeaderName("Name"));
+
+        var validPipe = new Pipe();
+        await validPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes("éName\néJOHN\n"), ct);
+        await validPipe.Writer.CompleteAsync();
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in utf8Builder.FromPipeReaderAsync(validPipe.Reader, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        var single = Assert.Single(records);
+        Assert.Equal("JOHN", single.Name);
+
+        var badPipe = new Pipe();
+        await badPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes("éOops\néJOHN\n"), ct);
+        await badPipe.Writer.CompleteAsync();
+        var badEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in utf8Builder.FromPipeReaderAsync(badPipe.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
+        Assert.Contains("expected 'Name' but found 'Oops'", badEx.Message, StringComparison.Ordinal);
+
+        var latin1Builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(Encoding.Latin1)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(1).Length(4).WithHeaderName("Name"));
+
+        var latin1Pipe = new Pipe();
+        await latin1Pipe.Writer.WriteAsync(Encoding.Latin1.GetBytes("éName\néJOHN\n"), ct);
+        await latin1Pipe.Writer.CompleteAsync();
+        var latin1Records = new List<PipeHeaderRecord>();
+        await foreach (var item in latin1Builder.FromPipeReaderAsync(latin1Pipe.Reader, ct).WithCancellation(ct))
+        {
+            latin1Records.Add(item);
+        }
+
+        var singleLatin1 = Assert.Single(latin1Records);
+        Assert.Equal("JOHN", singleLatin1.Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_OnCompletedDispatchesThenThrows_FaultsWithoutDoubleComplete()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await AssertDispatchThenThrowAsync(
+            "a,"u8.ToArray(),
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct);
+
+        await AssertDispatchThenThrowAsync(
+            "AB"u8.ToArray(),
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct);
+
+        await AssertDispatchThenThrowAsync(
+            "{\"k\":"u8.ToArray(),
+            (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct);
+
+        static async Task AssertDispatchThenThrowAsync<T>(
+            byte[] partialFirstChunk,
+            Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            CancellationToken token)
+        {
+            using var pipe = new DispatchThenThrowOnCompletedPipeReader(partialFirstChunk);
+            await using var enumerator = createEnumerator(pipe, token);
+            ValueTask<bool> pendingMove = enumerator.MoveNextAsync();
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal("oncompleted-after-dispatch", ex.Message);
+
+            pipe.AllowCallbackExit();
+            await pipe.CallbackTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+        }
+    }
+
+    private sealed class DispatchThenThrowOnCompletedPipeReader(byte[] firstChunk)
+        : PipeReader, IValueTaskSource<ReadResult>, IDisposable
+    {
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+        private readonly ManualResetEventSlim secondReadEntered = new(false);
+        private readonly ManualResetEventSlim allowCallbackExit = new(false);
+        private int readCalls;
+
+        public Task CallbackTask { get; private set; } = Task.CompletedTask;
+
+        public void AllowCallbackExit() => allowCallbackExit.Set();
+
+        public void Dispose()
+        {
+            allowCallbackExit.Set();
+            secondReadEntered.Dispose();
+            allowCallbackExit.Dispose();
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref readCalls);
+            if (call == 1)
+            {
+                core.Reset();
+                return new ValueTask<ReadResult>(this, core.Version);
+            }
+
+            secondReadEntered.Set();
+            allowCallbackExit.Wait(TimeSpan.FromSeconds(5), cancellationToken);
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+        public ReadResult GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            core.OnCompleted(continuation, state, token, flags);
+            CallbackTask = Task.Run(() => core.SetResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: false, isCompleted: false)));
+            if (!secondReadEntered.Wait(TimeSpan.FromSeconds(5)))
+            {
+                throw new TimeoutException("Timed out waiting for dispatched callback to enter second read.");
+            }
+
+            throw new InvalidOperationException("oncompleted-after-dispatch");
+        }
     }
 
     private sealed class PipeHeaderRecord

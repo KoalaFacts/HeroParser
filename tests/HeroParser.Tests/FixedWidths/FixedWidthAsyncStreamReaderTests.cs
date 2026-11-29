@@ -976,6 +976,23 @@ public class FixedWidthAsyncStreamReaderTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task MoveNextAsync_WhenStreamCancelsTokenDuringRead_ThrowsAndPreservesRowForRetry()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var cancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var stream = new CancelAfterFirstReadStream("JOHN\n"u8.ToArray(), cancelCts);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(stream, leaveOpen: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await reader.MoveNextAsync(cancelCts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("JOHN", new string(reader.Current.RawRecord));
+        Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task DisposeAsync_WhileReadSuspended_DefersByteBufferReturnUntilReadCompletes()
     {
         var ct = TestContext.Current.CancellationToken;

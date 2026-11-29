@@ -873,6 +873,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         private const int HANDOFF_CONTINUE = 2;
         private const int HANDOFF_DONE_RESULT = 3;
         private const int HANDOFF_DONE_EXCEPTION = 4;
+        private const int HANDOFF_ABORTED = 5;
 
         private static readonly ContextCallback registerInContext = static state =>
         {
@@ -907,6 +908,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
             readAwaiter = awaiter;
             pendingExecutionContext = null;
             pendingFlowSuppressed = false;
+            Volatile.Write(ref handoffState, HANDOFF_NONE);
             short token = core.Version;
             if (TryRegisterAwaiterLoop(out bool result, out Exception? exception))
             {
@@ -952,9 +954,23 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
+                    int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORTED, HANDOFF_REGISTERING);
+                    if (failedState == HANDOFF_REGISTERING)
+                    {
+                        owner.pendingRead = null;
+                        result = false;
+                        exception = ex;
+                        return true;
+                    }
+
+                    Volatile.Write(ref handoffState, HANDOFF_NONE);
+                    if (failedState == HANDOFF_CONTINUE)
+                    {
+                        continue;
+                    }
+
                     readAwaiter = default;
                     cancellationToken = default;
-                    int failedState = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
                     if (failedState == HANDOFF_DONE_RESULT)
                     {
                         result = pendingResult;
@@ -1027,7 +1043,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                     {
                         cancellationToken = default;
                         pendingResult = hasRow;
-                        if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_REGISTERING);
+                        if (previousState == HANDOFF_REGISTERING || previousState == HANDOFF_ABORTED)
                         {
                             return;
                         }
@@ -1043,13 +1060,21 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                         readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
                         pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
                         pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
-                        if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING);
+                        if (previousState == HANDOFF_REGISTERING)
                         {
                             return;
                         }
 
                         pendingExecutionContext = null;
                         pendingFlowSuppressed = false;
+                        if (previousState == HANDOFF_ABORTED)
+                        {
+                            readAwaiter = default;
+                            cancellationToken = default;
+                            return;
+                        }
+
                         continueLoop = true;
                         break;
                     }
@@ -1062,12 +1087,18 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 readAwaiter = default;
                 cancellationToken = default;
                 pendingException = ex;
-                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_REGISTERING);
+                if (previousState == HANDOFF_REGISTERING)
                 {
                     return;
                 }
 
                 pendingException = null;
+                if (previousState == HANDOFF_ABORTED)
+                {
+                    return;
+                }
+
                 failure = ex;
             }
 
@@ -1107,7 +1138,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         public bool GetResult(short token) => core.GetResult(token);
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => core.OnCompleted(continuation, state, token, flags);
+            => PipeValueTaskScheduling.OnCompleted(ref core, continuation, state, token, flags);
 
         private struct CallbackScope(PendingRead owner) : IAsyncStateMachine
         {

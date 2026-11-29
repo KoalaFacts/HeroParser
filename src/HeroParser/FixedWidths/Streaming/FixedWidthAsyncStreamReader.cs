@@ -309,6 +309,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             offset += consumed;
             scanned = 0;
             if (trackLineNumbers)
@@ -388,6 +389,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 consumed++;
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             offset += consumed;
             scanned = 0;
 
@@ -421,6 +423,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 sourceLineNumber += new FixedWidthLineScanner().CountNewlines(buffer.AsSpan(offset, recordLength), ref previousRecordEndedWithCr);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             offset += recordLength;
             initialRowsSkipped++;
         }
@@ -430,11 +433,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     {
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var available = length - offset;
 
             // Check if we have enough data for a record
             if (available >= recordLength)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 recordCount++;
                 if (recordCount > options.MaxRecordCount)
                 {
@@ -490,6 +495,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         int scanned = 0;
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             int available = length - offset;
             if (available == 0 && endOfStream)
             {
@@ -553,6 +559,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             int rowStartLine = trackLineNumbers ? sourceLineNumber : 0;
             offset += consumed;
             scanned = 0;
@@ -629,10 +636,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         streamEof = true;
                         configuredPreambleSettled = true;
                         detectEncoding = false;
+                        cancellationToken.ThrowIfCancellationRequested();
                         continue;
                     }
 
                     byteLength = firstRead;
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
 
                 bool prefixMatches = MatchConfiguredPreambleIncrementally();
@@ -662,10 +671,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     if (bomRead == 0)
                     {
                         streamEof = true;
+                        cancellationToken.ThrowIfCancellationRequested();
                         break;
                     }
 
                     byteLength += bomRead;
+                    cancellationToken.ThrowIfCancellationRequested();
                     prefixMatches = MatchConfiguredPreambleIncrementally();
                 }
 
@@ -916,6 +927,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         if (read == 0)
         {
             streamEof = true;
+            cancellationToken.ThrowIfCancellationRequested();
             return;
         }
 
@@ -924,6 +936,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         {
             DetectStandardBom();
         }
+
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     private async ValueTask<int> ReadIntoByteBufferAsync(int destinationOffset, int count, CancellationToken cancellationToken)

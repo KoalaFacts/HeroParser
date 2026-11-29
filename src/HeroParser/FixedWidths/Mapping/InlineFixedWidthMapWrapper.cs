@@ -2,7 +2,9 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq.Expressions;
 using System.Reflection;
+using System.Text;
 using HeroParser.FixedWidths.Records.Binding;
+using HeroParser.Internal;
 using HeroParser.SeparatedValues.Mapping;
 
 namespace HeroParser.FixedWidths.Mapping;
@@ -46,6 +48,31 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
     /// <param name="headerRow">The raw header row text, or null to skip header validation.</param>
     /// <param name="caseSensitive">Whether header name comparison is case-sensitive.</param>
     internal FixedWidthRecordDescriptor<T> BuildReadDescriptor(string? headerRow, bool caseSensitive)
+        => BuildReadDescriptorCore(headerRow, headerBytes: default, headerEncoding: null, caseSensitive);
+
+    /// <summary>
+    /// Builds a read descriptor, validating field header names against the raw encoded header bytes.
+    /// Uses byte offsets for UTF-8 (matching <see cref="FixedWidthRecordBinder{T}"/>) and decoded character offsets otherwise.
+    /// </summary>
+    /// <param name="headerBytes">The raw encoded header row bytes.</param>
+    /// <param name="encoding">The source encoding.</param>
+    /// <param name="caseSensitive">Whether header name comparison is case-sensitive.</param>
+    internal FixedWidthRecordDescriptor<T> BuildReadDescriptor(ReadOnlySpan<byte> headerBytes, Encoding encoding, bool caseSensitive)
+    {
+        ArgumentNullException.ThrowIfNull(encoding);
+        if (!Utf8SpanParser.IsUtf8Encoding(encoding))
+        {
+            return BuildReadDescriptor(encoding.GetString(headerBytes), caseSensitive);
+        }
+
+        return BuildReadDescriptorCore(headerRow: null, headerBytes, encoding, caseSensitive);
+    }
+
+    private FixedWidthRecordDescriptor<T> BuildReadDescriptorCore(
+        string? headerRow,
+        ReadOnlySpan<byte> headerBytes,
+        Encoding? headerEncoding,
+        bool caseSensitive)
     {
         var descriptors = new FixedWidthPropertyDescriptor<T>[entries.Count];
 
@@ -62,14 +89,22 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
             var alignment = b.FieldAlignment ?? FieldAlignment.Left;
 
             // Validate header name against the actual header row when requested
-            if (headerRow is not null && b.HeaderName is not null)
+            if (b.HeaderName is not null)
             {
-                var actualHeader = ExtractHeaderValue(headerRow, start, length, padChar, alignment);
-                var comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
-                if (!actualHeader.Equals(b.HeaderName, comparison))
+                string? actualHeader = headerRow is not null
+                    ? ExtractHeaderValue(headerRow, start, length, padChar, alignment)
+                    : headerEncoding is not null
+                        ? ExtractHeaderValue(headerBytes, headerEncoding, start, length, padChar, alignment)
+                        : null;
+
+                if (actualHeader is not null)
                 {
-                    throw new InvalidOperationException(
-                        $"Header mismatch for property '{entry.Name}': expected '{b.HeaderName}' but found '{actualHeader}'.");
+                    var comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+                    if (!actualHeader.Equals(b.HeaderName, comparison))
+                    {
+                        throw new InvalidOperationException(
+                            $"Header mismatch for property '{entry.Name}': expected '{b.HeaderName}' but found '{actualHeader}'.");
+                    }
                 }
             }
 
@@ -95,8 +130,27 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
             return string.Empty;
 
         var end = Math.Min(start + length, headerRow.Length);
-        var raw = headerRow.AsSpan(start, end - start);
+        return TrimPadding(headerRow.AsSpan(start, end - start), padChar, alignment);
+    }
 
+    private static string ExtractHeaderValue(
+        ReadOnlySpan<byte> headerBytes,
+        Encoding encoding,
+        int start,
+        int length,
+        char padChar,
+        FieldAlignment alignment)
+    {
+        if (start >= headerBytes.Length)
+            return string.Empty;
+
+        var end = Math.Min(start + length, headerBytes.Length);
+        var decoded = encoding.GetString(headerBytes[start..end]);
+        return TrimPadding(decoded.AsSpan(), padChar, alignment);
+    }
+
+    private static string TrimPadding(ReadOnlySpan<char> raw, char padChar, FieldAlignment alignment)
+    {
         // Trim padding based on alignment: left-aligned content is right-padded, right-aligned is left-padded
         return alignment == FieldAlignment.Right
             ? raw.TrimStart(padChar).ToString()

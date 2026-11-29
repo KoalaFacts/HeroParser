@@ -239,6 +239,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         private const int HANDOFF_CONTINUE = 2;
         private const int HANDOFF_DONE_RESULT = 3;
         private const int HANDOFF_DONE_EXCEPTION = 4;
+        private const int HANDOFF_ABORTED = 5;
 
         private static readonly ContextCallback registerInContext = static state =>
         {
@@ -273,6 +274,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             readAwaiter = awaiter;
             pendingExecutionContext = null;
             pendingFlowSuppressed = false;
+            Volatile.Write(ref handoffState, HANDOFF_NONE);
             short token = core.Version;
             if (TryRegisterAwaiterLoop(out bool result, out Exception? exception))
             {
@@ -318,9 +320,23 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
+                    int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORTED, HANDOFF_REGISTERING);
+                    if (failedState == HANDOFF_REGISTERING)
+                    {
+                        owner.pendingRead = null;
+                        result = false;
+                        exception = ex;
+                        return true;
+                    }
+
+                    Volatile.Write(ref handoffState, HANDOFF_NONE);
+                    if (failedState == HANDOFF_CONTINUE)
+                    {
+                        continue;
+                    }
+
                     readAwaiter = default;
                     cancellationToken = default;
-                    int failedState = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
                     if (failedState == HANDOFF_DONE_RESULT)
                     {
                         result = pendingResult;
@@ -393,7 +409,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                     {
                         cancellationToken = default;
                         pendingResult = hasMore;
-                        if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_REGISTERING);
+                        if (previousState == HANDOFF_REGISTERING || previousState == HANDOFF_ABORTED)
                         {
                             return;
                         }
@@ -409,13 +426,21 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                         readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
                         pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
                         pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
-                        if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING);
+                        if (previousState == HANDOFF_REGISTERING)
                         {
                             return;
                         }
 
                         pendingExecutionContext = null;
                         pendingFlowSuppressed = false;
+                        if (previousState == HANDOFF_ABORTED)
+                        {
+                            readAwaiter = default;
+                            cancellationToken = default;
+                            return;
+                        }
+
                         continueLoop = true;
                         break;
                     }
@@ -428,12 +453,18 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 readAwaiter = default;
                 cancellationToken = default;
                 pendingException = ex;
-                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_REGISTERING);
+                if (previousState == HANDOFF_REGISTERING)
                 {
                     return;
                 }
 
                 pendingException = null;
+                if (previousState == HANDOFF_ABORTED)
+                {
+                    return;
+                }
+
                 failure = ex;
             }
 
@@ -473,7 +504,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         public bool GetResult(short token) => core.GetResult(token);
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => core.OnCompleted(continuation, state, token, flags);
+            => PipeValueTaskScheduling.OnCompleted(ref core, continuation, state, token, flags);
 
         private struct CallbackScope(PendingRead owner) : IAsyncStateMachine
         {
@@ -684,7 +715,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         }
     }
 
-    internal async ValueTask<string?> ReadHeaderRowTextAsync(Encoding encoding, CancellationToken cancellationToken)
+    internal async ValueTask<byte[]?> ReadHeaderRowBytesAsync(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
         if (!options.HasHeaderRow)
@@ -700,33 +731,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 return null;
             }
 
-            string headerText;
-            if (currentRowData.IsEmpty)
-            {
-                headerText = string.Empty;
-            }
-            else if (currentRowData.IsSingleSegment)
-            {
-                headerText = encoding.GetString(currentRowData.FirstSpan);
-            }
-            else
-            {
-                int byteLength = checked((int)currentRowData.Length);
-                byte[] rented = ArrayPool<byte>.Shared.Rent(byteLength);
-                try
-                {
-                    currentRowData.CopyTo(rented);
-                    headerText = encoding.GetString(rented.AsSpan(0, byteLength));
-                }
-                finally
-                {
-                    ArrayPool<byte>.Shared.Return(rented, clearArray: false);
-                }
-            }
-
+            byte[] headerBytes = currentRowData.IsEmpty ? [] : currentRowData.ToArray();
             hasCurrent = false;
             currentRowData = default;
-            return headerText;
+            return headerBytes;
         }
         finally
         {

@@ -266,7 +266,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
             public bool GetResult(short token) => core.GetResult(token);
             public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
             public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-                => core.OnCompleted(continuation, state, token, flags);
+                => PipeValueTaskScheduling.OnCompleted(ref core, continuation, state, token, flags);
 
             private struct CallbackScope(PendingMoveNext owner) : IAsyncStateMachine
             {

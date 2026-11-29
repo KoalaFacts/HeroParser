@@ -725,8 +725,9 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         ArgumentNullException.ThrowIfNull(reader);
 
         var options = GetOptions();
-        if (!IsAsciiNewlineCompatible(encoding) ||
-            (!options.RecordLength.HasValue && options.CommentCharacter is { } commentChar && commentChar > 0x7F && !Utf8SpanParser.IsUtf8Encoding(encoding)))
+        if (!options.RecordLength.HasValue &&
+            (!IsAsciiNewlineCompatible(encoding) ||
+             (options.CommentCharacter is { } commentChar && commentChar > 0x7F && !Utf8SpanParser.IsUtf8Encoding(encoding))))
         {
             await using var pipeStream = reader.AsStream(leaveOpen: true);
             try

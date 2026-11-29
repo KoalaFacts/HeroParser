@@ -387,14 +387,6 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
     /// <summary>
     /// Binds records from pipe-backed fixed-width rows asynchronously.
     /// </summary>
-    [UnconditionalSuppressMessage(
-        "Trimming",
-        "IL2026:Members attributed with RequiresUnreferencedCode may break when trimming",
-        Justification = "Generated records preserve public property metadata for custom UTF-8 replacement fallback when no source-generated binder exists.")]
-    [UnconditionalSuppressMessage(
-        "AOT",
-        "IL3050:Calling members annotated with 'RequiresDynamicCodeAttribute' may break functionality when AOT compiling.",
-        Justification = "Generated records preserve public property metadata for custom UTF-8 replacement fallback when no source-generated binder exists.")]
     internal static async IAsyncEnumerable<T> BindAsync(
         FixedWidthPipeSequenceReader reader,
         FixedWidthReadOptions options,
@@ -412,23 +404,20 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
             Utf8SpanParser.IsUtf8Encoding(encoding) &&
             FixedWidthRecordBinderFactory.TryCreateGeneratedByteBinder<T>(culture, nullValues, out var generatedByteBinder))
         {
-            IFixedWidthSourceBinder<T>? fallbackCharBinder = null;
+            FixedWidthDescriptorBinder<T>? fallbackDescriptorBinder = null;
             if (!Utf8SpanParser.SupportsDirectUtf8Bytes(encoding) &&
                 encoding.DecoderFallback is not DecoderExceptionFallback)
             {
-                fallbackCharBinder =
-                    FixedWidthRecordBinderFactory.TryCreateGeneratedBinder<T>(culture, nullValues, out var generatedCharBinder)
-                        ? generatedCharBinder!
-                        : FixedWidthRecordBinderFactory.TryCreateDescriptorBinder<T>(culture, nullValues, out var descriptorCharBinder)
-                            ? descriptorCharBinder!
-                            : Create(culture, errorHandler: null, nullValues, customConverters: null);
+                fallbackDescriptorBinder =
+                    FixedWidthRecordBinderFactory.TryCreateDescriptorBinder<T>(culture, nullValues, out var descriptorCharBinder)
+                        ? descriptorCharBinder as FixedWidthDescriptorBinder<T>
+                        : null;
             }
 
             await foreach (var record in BindAsync(
                 reader,
                 generatedByteBinder!,
-                fallbackCharBinder,
-                options,
+                fallbackDescriptorBinder,
                 encoding,
                 progress,
                 progressIntervalRows,
@@ -468,8 +457,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
     internal static async IAsyncEnumerable<T> BindAsync(
         FixedWidthPipeSequenceReader reader,
         IFixedWidthByteSourceBinder<T> binder,
-        IFixedWidthSourceBinder<T>? fallbackCharBinder,
-        FixedWidthReadOptions options,
+        FixedWidthDescriptorBinder<T>? fallbackDescriptorBinder,
         Encoding encoding,
         IProgress<FixedWidthProgress>? progress = null,
         int progressIntervalRows = 1000,
@@ -477,14 +465,12 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(binder);
-        ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(encoding);
 
         int recordsProcessed = 0;
         Encoding? effectiveEncoding = null;
         bool validateUtf8Fallback = false;
         byte[]? contiguousRowBuffer = null;
-        char[]? decodedBuffer = null;
 
         try
         {
@@ -529,32 +515,10 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
 
                 if (validateUtf8Fallback && !Utf8.IsValid(rawSpan))
                 {
-                    int charCount = effectiveEncoding.GetCharCount(rawSpan);
-                    if (fallbackCharBinder is not null)
-                    {
-                        if (decodedBuffer is null || decodedBuffer.Length < charCount)
-                        {
-                            if (decodedBuffer is { } oldDecoded)
-                            {
-                                decodedBuffer = null;
-                                ArrayPool<char>.Shared.Return(oldDecoded);
-                            }
-
-                            decodedBuffer = ArrayPool<char>.Shared.Rent(charCount);
-                        }
-
-                        int charsWritten = effectiveEncoding.GetChars(rawSpan, decodedBuffer);
-                        var decodedRow = new FixedWidthCharSpanRow(
-                            decodedBuffer.AsSpan(0, charsWritten),
-                            row.RecordNumber,
-                            row.SourceLineNumber,
-                            options);
-                        bound = fallbackCharBinder.TryBind(decodedRow, out record, errors: null);
-                    }
-                    else
-                    {
-                        bound = binder.TryBind(contiguousRow, out record, errors: null);
-                    }
+                    _ = effectiveEncoding.GetCharCount(rawSpan);
+                    bound = fallbackDescriptorBinder is not null
+                        ? fallbackDescriptorBinder.TryBindWithEncoding(contiguousRow, effectiveEncoding, out record, errors: null)
+                        : binder.TryBind(contiguousRow, out record, errors: null);
                 }
                 else
                 {
@@ -585,11 +549,6 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
             {
                 ArrayPool<byte>.Shared.Return(contiguousRowBuffer);
             }
-
-            if (decodedBuffer is not null)
-            {
-                ArrayPool<char>.Shared.Return(decodedBuffer);
-            }
         }
 
         progress?.Report(new FixedWidthProgress
@@ -619,8 +578,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
             await foreach (var record in BindAsync(
                 reader,
                 byteBinder,
-                fallbackCharBinder: binder,
-                options,
+                fallbackDescriptorBinder: binder as FixedWidthDescriptorBinder<T>,
                 encoding,
                 progress,
                 progressIntervalRows,

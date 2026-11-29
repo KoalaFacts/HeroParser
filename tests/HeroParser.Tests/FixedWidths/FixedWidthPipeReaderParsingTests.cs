@@ -577,6 +577,64 @@ public class FixedWidthPipeReaderParsingTests
         }
 
         Assert.Equal("AB", Assert.Single(offsetRecords).Name);
+
+        // 4. Malformed byte elsewhere in the row preserves UTF-8 byte offsets for valid fields in both fluent and generated bindings.
+        byte[] mixedRowPayload = [0xC3, 0xA9, (byte)'A', (byte)'B', 0xFF, (byte)'\n'];
+
+        var fluentMixedBuilder = FixedWidth.Read<MultiFieldMixedUtf8Record>()
+            .WithEncoding(bangUtf8)
+            .Map(x => x.ValidSlice, f => f.Start(2).Length(2))
+            .Map(x => x.InvalidSlice, f => f.Start(4).Length(1));
+
+        var fluentMixedPipe = new Pipe();
+        await fluentMixedPipe.Writer.WriteAsync(mixedRowPayload, ct);
+        await fluentMixedPipe.Writer.CompleteAsync();
+        var fluentMixedRecords = new List<MultiFieldMixedUtf8Record>();
+        await foreach (var item in fluentMixedBuilder.FromPipeReaderAsync(fluentMixedPipe.Reader, ct).WithCancellation(ct))
+        {
+            fluentMixedRecords.Add(item);
+        }
+
+        var singleFluentMixed = Assert.Single(fluentMixedRecords);
+        Assert.Equal("AB", singleFluentMixed.ValidSlice);
+        Assert.Equal("!", singleFluentMixed.InvalidSlice);
+
+        var genMixedBuilder = FixedWidth.Read<GeneratedMixedUtf8Record>().WithEncoding(bangUtf8);
+        var genMixedPipe = new Pipe();
+        await genMixedPipe.Writer.WriteAsync(mixedRowPayload, ct);
+        await genMixedPipe.Writer.CompleteAsync();
+        var genMixedRecords = new List<GeneratedMixedUtf8Record>();
+        await foreach (var item in genMixedBuilder.FromPipeReaderAsync(genMixedPipe.Reader, ct).WithCancellation(ct))
+        {
+            genMixedRecords.Add(item);
+        }
+
+        var singleGenMixed = Assert.Single(genMixedRecords);
+        Assert.Equal("AB", singleGenMixed.ValidSlice);
+        Assert.Equal("!", singleGenMixed.InvalidSlice);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_FixedLengthUtf16WithoutBom_PreservesByteFraming()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(Encoding.Unicode)
+            .WithRecordLength(6)
+            .Map(x => x.Name, f => f.Start(0).Length(3));
+
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(Encoding.Unicode.GetBytes("ABCDEF"), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        Assert.Equal(["ABC", "DEF"], records.Select(r => r.Name).ToArray());
     }
 
     [Fact(Timeout = 15_000)]
@@ -653,6 +711,22 @@ public class FixedWidthPipeReaderParsingTests
     {
         [PositionalMap(Start = 0, Length = 2)]
         public string? Name { get; set; }
+    }
+
+    [GenerateBinder]
+    public sealed class GeneratedMixedUtf8Record
+    {
+        [PositionalMap(Start = 2, Length = 2)]
+        public string? ValidSlice { get; set; }
+
+        [PositionalMap(Start = 4, Length = 1)]
+        public string? InvalidSlice { get; set; }
+    }
+
+    private sealed class MultiFieldMixedUtf8Record
+    {
+        public string? ValidSlice { get; set; }
+        public string? InvalidSlice { get; set; }
     }
 
     private sealed class CustomPreambleStrictUtf8Encoding(byte[] preamble)

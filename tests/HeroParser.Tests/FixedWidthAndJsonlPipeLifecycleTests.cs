@@ -1992,16 +1992,19 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         await AssertQueuedThenThrowAsync(
             "a,b\n"u8.ToArray(),
             (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            completesPipeOnDispose: true,
             ct);
 
         await AssertQueuedThenThrowAsync(
             "AB\n"u8.ToArray(),
             (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            completesPipeOnDispose: true,
             ct);
 
         await AssertQueuedThenThrowAsync(
             "{\"k\":1}\n"u8.ToArray(),
             (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            completesPipeOnDispose: false,
             ct);
 
         static async Task AssertDispatchThenThrowAsync<T>(
@@ -2025,6 +2028,7 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         static async Task AssertQueuedThenThrowAsync<T>(
             byte[] completeChunk,
             Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            bool completesPipeOnDispose,
             CancellationToken token)
         {
             using var pipe = new QueuedThenThrowOnCompletedPipeReader(completeChunk);
@@ -2040,8 +2044,16 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
             pipe.ReleaseQueuedCallback();
             await pipe.CallbackTask.WaitAsync(TimeSpan.FromSeconds(5), token);
-            Assert.Equal(getResultBeforeRelease, pipe.GetResultCalls);
-            Assert.Equal(0, pipe.AdvanceCalls);
+            if (completesPipeOnDispose)
+            {
+                Assert.Equal(getResultBeforeRelease, pipe.GetResultCalls);
+                Assert.Equal(0, pipe.AdvanceCalls);
+            }
+            else
+            {
+                Assert.Equal(getResultBeforeRelease + 1, pipe.GetResultCalls);
+                Assert.Equal(1, pipe.AdvanceCalls);
+            }
         }
     }
 
@@ -2490,6 +2502,85 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task JsonlPipeReader_DelayedReadAfterEnumeratorDispose_StillDrainsOpenPipeReader()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var pipe = new DelayedDeliveryRealPipeReader("{\"k\":1}\n{\"k\":2}\n"u8.ToArray());
+
+        var faultedEnumerator = Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await faultedEnumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("oncompleted-delayed-delivery", ex.Message);
+
+        // JSONL leaves the caller-owned PipeReader open on disposal; the delayed callback must still drain it.
+        await faultedEnumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await pipe.DeliverDelayedReadAsync(ct);
+
+        var actual = new List<string>();
+        await foreach (var line in Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).WithCancellation(ct))
+        {
+            actual.Add(line.ToString());
+        }
+
+        Assert.Equal(["{\"k\":1}", "{\"k\":2}"], actual);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_SecondReadAbortDrainOnCompletedThrowsWithDelayedDelivery_DrainsAndAllowsRetry()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await AssertSecondReadDelayedDrainAsync(
+            "a,"u8.ToArray(),
+            "b\n"u8.ToArray(),
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            row => Assert.Equal("b", row[1].ToString()),
+            ct);
+
+        await AssertSecondReadDelayedDrainAsync(
+            "AL"u8.ToArray(),
+            "ICE\n"u8.ToArray(),
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            row => Assert.Equal("ALICE", row.ToDecodedString()),
+            ct);
+
+        await AssertSecondReadDelayedDrainAsync(
+            "{\"k\":"u8.ToArray(),
+            "1}\n"u8.ToArray(),
+            (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            line => Assert.Equal("{\"k\":1}", line.ToString()),
+            ct);
+
+        static async Task AssertSecondReadDelayedDrainAsync<T>(
+            byte[] partialFirstChunk,
+            byte[] remainingChunk,
+            Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            Action<T> assertRow,
+            CancellationToken token)
+        {
+            using var pipe = new DelayedSecondReadDrainRealPipeReader(partialFirstChunk, remainingChunk);
+            await using var enumerator = createEnumerator(pipe, token);
+
+            ValueTask<bool> pendingMove = enumerator.MoveNextAsync();
+            Assert.False(pendingMove.IsCompleted);
+            pipe.AllowSecondReadReturn();
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal("oncompleted-after-second-read", ex.Message);
+
+            await pipe.CallbackTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await pipe.DeliverDelayedSecondReadAsync(token);
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            assertRow(enumerator.Current);
+            Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+        }
+    }
+
     private sealed class DispatchThenThrowOnCompletedPipeReader(byte[] firstChunk)
         : PipeReader, IValueTaskSource<ReadResult>, IDisposable
     {
@@ -2777,6 +2868,103 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         {
             core.OnCompleted(continuation, state, token, flags);
             throw new InvalidOperationException("oncompleted-delayed-delivery");
+        }
+    }
+
+    private sealed class DelayedSecondReadDrainRealPipeReader(byte[] firstChunk, byte[] remainingChunk)
+        : PipeReader, IValueTaskSource<ReadResult>, IDisposable
+    {
+        private readonly Pipe innerPipe = new();
+        private readonly ManualResetEventSlim secondReadEntered = new(false);
+        private readonly ManualResetEventSlim allowSecondReadReturn = new(false);
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+        private ValueTask<ReadResult> pendingInnerSecondRead;
+        private int readCalls;
+        private bool disposed;
+
+        public Task CallbackTask { get; private set; } = Task.CompletedTask;
+
+        public void AllowSecondReadReturn() => allowSecondReadReturn.Set();
+
+        public async Task DeliverDelayedSecondReadAsync(CancellationToken token)
+        {
+            byte[] combined = [.. firstChunk, .. remainingChunk];
+            await innerPipe.Writer.WriteAsync(combined, token);
+            await innerPipe.Writer.CompleteAsync();
+            ReadResult innerResult = await pendingInnerSecondRead.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            core.SetResult(innerResult);
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            disposed = true;
+            allowSecondReadReturn.Set();
+            secondReadEntered.Dispose();
+            allowSecondReadReturn.Dispose();
+            innerPipe.Writer.Complete();
+            innerPipe.Reader.Complete();
+        }
+
+        public override bool TryRead(out ReadResult result) => innerPipe.Reader.TryRead(out result);
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref readCalls);
+            if (call == 1)
+            {
+                core.Reset();
+                return new ValueTask<ReadResult>(this, core.Version);
+            }
+
+            if (call == 2)
+            {
+                pendingInnerSecondRead = innerPipe.Reader.ReadAsync(cancellationToken);
+                core.Reset();
+                secondReadEntered.Set();
+                allowSecondReadReturn.Wait(TimeSpan.FromSeconds(5), cancellationToken);
+                return new ValueTask<ReadResult>(this, core.Version);
+            }
+
+            return innerPipe.Reader.ReadAsync(cancellationToken);
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            if (Volatile.Read(ref readCalls) >= 2)
+            {
+                innerPipe.Reader.AdvanceTo(consumed, examined);
+            }
+        }
+
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) => innerPipe.Reader.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => innerPipe.Reader.CompleteAsync(exception);
+        public ReadResult GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            core.OnCompleted(continuation, state, token, flags);
+            if (Volatile.Read(ref readCalls) == 1)
+            {
+                CallbackTask = Task.Run(() => core.SetResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: false, isCompleted: false)));
+                if (!secondReadEntered.Wait(TimeSpan.FromSeconds(5)))
+                {
+                    throw new TimeoutException("Timed out waiting for second pending read.");
+                }
+
+                throw new InvalidOperationException("oncompleted-after-second-read");
+            }
+
+            throw new InvalidOperationException("drain-oncompleted-delayed-failed");
         }
     }
 

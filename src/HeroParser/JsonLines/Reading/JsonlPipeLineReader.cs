@@ -62,7 +62,6 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         private bool firstLineEmitted;
         private bool validated;
         private bool completed;
-        private bool disposed;
         private bool hasDeferredResult;
         private bool deferredResult;
         private JsonlLine deferredLine;
@@ -283,7 +282,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         }
 
         PipeReader IPipePendingReadHost.PipeReader => reader;
-        bool IPipePendingReadHost.IsDisposed => Volatile.Read(ref disposed);
+        bool IPipePendingReadHost.HasCompletedPipeReader => false;
 
         void IPipePendingReadHost.DetachPendingRead() => pendingRead = null;
 
@@ -447,7 +446,6 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
         public ValueTask DisposeAsync()
         {
-            Volatile.Write(ref disposed, true);
             var scope = new DisposeScope(this);
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.Start(ref scope);

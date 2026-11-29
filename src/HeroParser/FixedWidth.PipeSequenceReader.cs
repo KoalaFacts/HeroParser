@@ -267,7 +267,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     }
 
     PipeReader IPipePendingReadHost.PipeReader => reader;
-    bool IPipePendingReadHost.IsDisposed => Volatile.Read(ref disposed);
+    bool IPipePendingReadHost.HasCompletedPipeReader => Volatile.Read(ref disposed);
 
     void IPipePendingReadHost.DetachPendingRead() => pendingRead = null;
 

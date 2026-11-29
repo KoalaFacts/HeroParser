@@ -142,7 +142,7 @@ public sealed class FixedWidthDescriptorBinder<T> : IFixedWidthSourceBinder<T>, 
         for (int i = 0; i < props.Length; i++)
         {
             var prop = props[i];
-            var field = row.GetField(prop.Start, prop.Length, (byte)prop.PadChar, prop.Alignment);
+            var field = row.GetField(prop.Start, prop.Length, prop.PadChar, prop.Alignment);
             var span = field.ByteSpan;
 
             bool isNull = nullValsUtf8 is not null && IsNullValue(span, nullValsUtf8);

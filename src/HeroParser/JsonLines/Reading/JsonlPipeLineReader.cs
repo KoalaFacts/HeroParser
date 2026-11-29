@@ -465,11 +465,62 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 return abortEx;
             }
 
+            private bool TryBeginAbortDrain(out Exception? abortFailure)
+            {
+                try
+                {
+                    owner.reader.CancelPendingRead();
+                    if (readAwaiter.IsCompleted)
+                    {
+                        ReadResult drained = readAwaiter.GetResult();
+                        owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                        abortFailure = ConsumeAbortException();
+                        return true;
+                    }
+
+                    readAwaiter.OnCompleted(onReadCompleted);
+                    abortFailure = null;
+                    return false;
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
+                    {
+                        abortFailure = ConsumeAbortException();
+                        return true;
+                    }
+
+                    abortFailure = null;
+                    return false;
+                }
+            }
+
             private void OnReadCompletedCore()
             {
                 int entryState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
                 if (entryState == HANDOFF_ABORTED)
                 {
+                    return;
+                }
+
+                if (entryState == HANDOFF_ABORT_REQUESTED)
+                {
+                    Exception abortEx;
+                    try
+                    {
+                        ReadResult drained = readAwaiter.GetResult();
+                        owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                    }
+                    catch (Exception ex) when (ex is not StackOverflowException)
+                    {
+                        // Ignore drain failure and surface the original OnCompleted registration fault.
+                    }
+                    finally
+                    {
+                        abortEx = ConsumeAbortException();
+                    }
+
+                    CompleteException(abortEx);
                     return;
                 }
 
@@ -563,8 +614,12 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                                 pendingFlowSuppressed = false;
                                 if (previousState == HANDOFF_ABORT_REQUESTED)
                                 {
-                                    abortFailure = ConsumeAbortException();
-                                    break;
+                                    if (TryBeginAbortDrain(out abortFailure))
+                                    {
+                                        break;
+                                    }
+
+                                    return;
                                 }
 
                                 continueLoop = true;

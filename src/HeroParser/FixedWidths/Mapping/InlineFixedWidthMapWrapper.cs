@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq.Expressions;
@@ -48,29 +49,71 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
     /// <param name="headerRow">The raw header row text, or null to skip header validation.</param>
     /// <param name="caseSensitive">Whether header name comparison is case-sensitive.</param>
     internal FixedWidthRecordDescriptor<T> BuildReadDescriptor(string? headerRow, bool caseSensitive)
-        => BuildReadDescriptorCore(headerRow, headerBytes: default, headerEncoding: null, caseSensitive);
+        => BuildReadDescriptorCore(headerRow, headerBytes: default, headerSequence: default, useHeaderSequence: false, headerEncoding: null, caseSensitive);
 
     /// <summary>
-    /// Builds a read descriptor, validating field header names against the raw encoded header bytes.
+    /// Builds a read descriptor, validating field header names directly against the borrowed header sequence.
     /// Uses byte offsets for UTF-8 (matching <see cref="FixedWidthRecordBinder{T}"/>) and decoded character offsets otherwise.
     /// </summary>
-    /// <param name="headerBytes">The raw encoded header row bytes.</param>
+    /// <param name="headerSequence">The raw encoded header row sequence.</param>
     /// <param name="encoding">The source encoding.</param>
     /// <param name="caseSensitive">Whether header name comparison is case-sensitive.</param>
-    internal FixedWidthRecordDescriptor<T> BuildReadDescriptor(ReadOnlySpan<byte> headerBytes, Encoding encoding, bool caseSensitive)
+    internal FixedWidthRecordDescriptor<T> BuildReadDescriptor(
+        ReadOnlySequence<byte> headerSequence,
+        Encoding encoding,
+        bool caseSensitive)
     {
         ArgumentNullException.ThrowIfNull(encoding);
         if (!Utf8SpanParser.IsUtf8Encoding(encoding))
         {
-            return BuildReadDescriptor(encoding.GetString(headerBytes), caseSensitive);
+            if (headerSequence.IsEmpty)
+            {
+                return BuildReadDescriptor(string.Empty, caseSensitive);
+            }
+
+            if (headerSequence.IsSingleSegment)
+            {
+                return BuildReadDescriptor(encoding.GetString(headerSequence.FirstSpan), caseSensitive);
+            }
+
+            int byteLength = checked((int)headerSequence.Length);
+            byte[] rented = ArrayPool<byte>.Shared.Rent(byteLength);
+            try
+            {
+                headerSequence.CopyTo(rented);
+                return BuildReadDescriptor(encoding.GetString(rented.AsSpan(0, byteLength)), caseSensitive);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+            }
         }
 
-        return BuildReadDescriptorCore(headerRow: null, headerBytes, encoding, caseSensitive);
+        if (headerSequence.IsSingleSegment)
+        {
+            return BuildReadDescriptorCore(
+                headerRow: null,
+                headerSequence.FirstSpan,
+                headerSequence: default,
+                useHeaderSequence: false,
+                encoding,
+                caseSensitive);
+        }
+
+        return BuildReadDescriptorCore(
+            headerRow: null,
+            headerBytes: default,
+            headerSequence,
+            useHeaderSequence: true,
+            encoding,
+            caseSensitive);
     }
 
     private FixedWidthRecordDescriptor<T> BuildReadDescriptorCore(
         string? headerRow,
         ReadOnlySpan<byte> headerBytes,
+        ReadOnlySequence<byte> headerSequence,
+        bool useHeaderSequence,
         Encoding? headerEncoding,
         bool caseSensitive)
     {
@@ -94,7 +137,9 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
                 string? actualHeader = headerRow is not null
                     ? ExtractHeaderValue(headerRow, start, length, padChar, alignment)
                     : headerEncoding is not null
-                        ? ExtractHeaderValue(headerBytes, headerEncoding, start, length, padChar, alignment)
+                        ? useHeaderSequence
+                            ? ExtractHeaderValue(headerSequence, headerEncoding, start, length, padChar, alignment)
+                            : ExtractHeaderValue(headerBytes, headerEncoding, start, length, padChar, alignment)
                         : null;
 
                 if (actualHeader is not null)
@@ -147,6 +192,43 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
         var sliceLength = Math.Min(length, headerBytes.Length - start);
         var decoded = encoding.GetString(headerBytes.Slice(start, sliceLength));
         return TrimPadding(decoded.AsSpan(), padChar, alignment);
+    }
+
+    private static string ExtractHeaderValue(
+        ReadOnlySequence<byte> headerSequence,
+        Encoding encoding,
+        int start,
+        int length,
+        char padChar,
+        FieldAlignment alignment)
+    {
+        if (start >= headerSequence.Length || length <= 0)
+            return string.Empty;
+
+        int sliceLength = (int)Math.Min(length, headerSequence.Length - start);
+        ReadOnlySequence<byte> slice = headerSequence.Slice(start, sliceLength);
+        if (slice.IsSingleSegment)
+        {
+            return TrimPadding(encoding.GetString(slice.FirstSpan).AsSpan(), padChar, alignment);
+        }
+
+        if (sliceLength <= 256)
+        {
+            Span<byte> stackBuffer = stackalloc byte[sliceLength];
+            slice.CopyTo(stackBuffer);
+            return TrimPadding(encoding.GetString(stackBuffer).AsSpan(), padChar, alignment);
+        }
+
+        byte[] rented = ArrayPool<byte>.Shared.Rent(sliceLength);
+        try
+        {
+            slice.CopyTo(rented);
+            return TrimPadding(encoding.GetString(rented.AsSpan(0, sliceLength)).AsSpan(), padChar, alignment);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+        }
     }
 
     private static string TrimPadding(ReadOnlySpan<char> raw, char padChar, FieldAlignment alignment)

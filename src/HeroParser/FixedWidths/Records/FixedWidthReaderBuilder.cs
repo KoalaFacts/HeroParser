@@ -7,6 +7,7 @@ using System.Text;
 using HeroParser.FixedWidths.Mapping;
 using HeroParser.FixedWidths.Records.Binding;
 using HeroParser.FixedWidths.Streaming;
+using HeroParser.Internal;
 using HeroParser.Validation;
 using FixedWidthFactory = HeroParser.FixedWidth;
 
@@ -683,6 +684,20 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         }
     }
 
+    private static bool IsAsciiNewlineCompatible(Encoding encoding)
+    {
+        if (Utf8SpanParser.IsUtf8Encoding(encoding) || encoding == Encoding.ASCII || encoding == Encoding.Latin1)
+        {
+            return true;
+        }
+
+        Span<byte> lf = stackalloc byte[4];
+        Span<byte> cr = stackalloc byte[4];
+        return encoding.GetMaxByteCount(1) <= 4
+            && encoding.GetBytes("\n".AsSpan(), lf) == 1 && lf[0] == (byte)'\n'
+            && encoding.GetBytes("\r".AsSpan(), cr) == 1 && cr[0] == (byte)'\r';
+    }
+
     private async ValueTask<FixedWidthRecordDescriptor<T>> BuildDescriptorAsync(
         FixedWidthAsyncStreamReader streamReader,
         FixedWidthReadOptions options,
@@ -709,24 +724,32 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
     {
         ArgumentNullException.ThrowIfNull(reader);
 
+        if (!IsAsciiNewlineCompatible(encoding))
+        {
+            await using var pipeStream = reader.AsStream(leaveOpen: false);
+            await foreach (var record in FromStreamAsync(pipeStream, cancellationToken).ConfigureAwait(false))
+            {
+                yield return record;
+            }
+
+            yield break;
+        }
+
         var options = GetOptions();
         var sequenceReader = new FixedWidthPipeSequenceReader(reader, options);
         await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
 
         if (readMapSource is not null)
         {
-            FixedWidthRecordDescriptor<T> descriptor;
-            if (readMapSource is InlineFixedWidthMapWrapper<T> inlineWrapper && inlineWrapper.HasHeaderNames && options.HasHeaderRow)
-            {
-                byte[]? headerBytes = await sequenceReader.ReadHeaderRowBytesAsync(cancellationToken).ConfigureAwait(false);
-                descriptor = headerBytes is null
-                    ? inlineWrapper.BuildReadDescriptor(headerRow: null, options.CaseSensitiveHeaders)
-                    : inlineWrapper.BuildReadDescriptor(headerBytes, encoding, options.CaseSensitiveHeaders);
-            }
-            else
-            {
-                descriptor = readMapSource.BuildReadDescriptor();
-            }
+            FixedWidthRecordDescriptor<T> descriptor = readMapSource is InlineFixedWidthMapWrapper<T> inlineWrapper
+                && inlineWrapper.HasHeaderNames
+                && options.HasHeaderRow
+                && await sequenceReader.TryReadHeaderRowAsync(cancellationToken).ConfigureAwait(false)
+                ? inlineWrapper.BuildReadDescriptor(
+                    sequenceReader.ConsumeCapturedHeaderRow(),
+                    encoding,
+                    options.CaseSensitiveHeaders)
+                : readMapSource.BuildReadDescriptor();
 
             var binder = new FixedWidthDescriptorBinder<T>(descriptor, culture, nullValues);
 

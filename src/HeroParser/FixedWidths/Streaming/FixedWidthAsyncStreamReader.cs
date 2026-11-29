@@ -201,6 +201,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
 
                 ThrowIfDisposed();
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (length - offset == 0)
                 {
@@ -211,10 +212,19 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
                 int headerLength = Math.Min(fixedLength, length - offset);
                 ReadOnlySpan<char> headerSpan = buffer.AsSpan(offset, headerLength);
+                int lineDelta = 0;
+                bool nextPreviousRecordEndedWithCr = previousRecordEndedWithCr;
+                if (trackLineNumbers)
+                {
+                    lineDelta = new FixedWidthLineScanner().CountNewlines(headerSpan, ref nextPreviousRecordEndedWithCr);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
                 string header = new(headerSpan);
                 if (trackLineNumbers)
                 {
-                    sourceLineNumber += new FixedWidthLineScanner().CountNewlines(headerSpan, ref previousRecordEndedWithCr);
+                    sourceLineNumber += lineDelta;
+                    previousRecordEndedWithCr = nextPreviousRecordEndedWithCr;
                 }
 
                 offset += headerLength;

@@ -54,15 +54,18 @@ public readonly ref struct FixedWidthByteSpanRow
     /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="start"/> or <paramref name="length"/> is negative.</exception>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public FixedWidthByteSpanColumn GetField(int start, int length)
-    {
-        char padChar = options.DefaultPadChar;
-        if (padChar <= 0x7F)
-            return GetField(start, length, (byte)padChar, options.DefaultAlignment);
+        => GetField(start, length, options.DefaultPadChar, options.DefaultAlignment);
 
-        // The default is a Unicode character, not a byte. Truncating to byte
-        // corrupts multibyte UTF-8 padding and can strip unrelated bytes (e.g. NUL).
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal FixedWidthByteSpanColumn GetField(int start, int length, char padChar, FieldAlignment alignment)
+    {
+        if (padChar <= 0x7F)
+            return GetField(start, length, (byte)padChar, alignment);
+
+        // Non-ASCII padding is multibyte in UTF-8; truncating to byte
+        // corrupts multibyte padding and can strip unrelated bytes (e.g. NUL).
         var raw = GetField(start, length, 0, FieldAlignment.None);
-        return new FixedWidthByteSpanColumn(TrimUnicodePadding(raw.ByteSpan, padChar, options.DefaultAlignment));
+        return new FixedWidthByteSpanColumn(TrimUnicodePadding(raw.ByteSpan, padChar, alignment));
     }
 
     /// <summary>

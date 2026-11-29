@@ -17,6 +17,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
     private PendingRead? pendingRead;
 
     private bool disposed;
+    private bool completed;
     private bool bomProcessed;
     private bool hasCurrent;
     private bool hasBufferedRead;
@@ -81,6 +82,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             return ValueTask.FromCanceled<bool>(cancellationToken);
         }
 
+        if (completed)
+        {
+            return ValueTask.FromResult(false);
+        }
+
         bool releaseBufferedFirst = false;
         if (hasBufferedRead && bufferedIsTrustedMemory)
         {
@@ -124,6 +130,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 ReleaseBufferedRead(bufferedData.Start, bufferedData.Length);
                 if (wasCompleted)
                 {
+                    completed = true;
                     return ValueTask.FromResult(false);
                 }
             }
@@ -448,11 +455,62 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             return abortEx;
         }
 
+        private bool TryBeginAbortDrain(out Exception? abortFailure)
+        {
+            try
+            {
+                owner.reader.CancelPendingRead();
+                if (readAwaiter.IsCompleted)
+                {
+                    ReadResult drained = readAwaiter.GetResult();
+                    owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                    abortFailure = ConsumeAbortException();
+                    return true;
+                }
+
+                readAwaiter.OnCompleted(onReadCompleted);
+                abortFailure = null;
+                return false;
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
+                {
+                    abortFailure = ConsumeAbortException();
+                    return true;
+                }
+
+                abortFailure = null;
+                return false;
+            }
+        }
+
         private void OnReadCompletedCore()
         {
             int entryState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
             if (entryState == HANDOFF_ABORTED)
             {
+                return;
+            }
+
+            if (entryState == HANDOFF_ABORT_REQUESTED)
+            {
+                Exception abortEx;
+                try
+                {
+                    ReadResult drained = readAwaiter.GetResult();
+                    owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    // Ignore drain failure and surface the original OnCompleted registration fault.
+                }
+                finally
+                {
+                    abortEx = ConsumeAbortException();
+                }
+
+                CompleteException(abortEx);
                 return;
             }
 
@@ -525,8 +583,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                             pendingFlowSuppressed = false;
                             if (previousState == HANDOFF_ABORT_REQUESTED)
                             {
-                                abortFailure = ConsumeAbortException();
-                                break;
+                                if (TryBeginAbortDrain(out abortFailure))
+                                {
+                                    break;
+                                }
+
+                                return;
                             }
 
                             continueLoop = true;
@@ -636,6 +698,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                     if (remainingSkipRows > 0)
                     {
                         remainingSkipRows--;
+                        bufferedData = unreadBuffer;
                         continue;
                     }
 
@@ -651,6 +714,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                         return true;
                     }
 
+                    bufferedData = unreadBuffer;
                     continue;
                 }
 
@@ -679,16 +743,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 if (pendingHeaderRow)
                 {
                     pendingHeaderRow = false;
+                    ReadOnlySequence<byte> partialHeader = unreadBuffer;
+                    unreadBuffer = unreadBuffer.Slice(unreadBuffer.End);
                     if (captureHeaderRow)
                     {
-                        currentRowData = unreadBuffer;
+                        currentRowData = partialHeader;
                         currentRecordNumber = 0;
                         currentSourceLineNumber = trackSourceLineNumbers ? sourceLineNumber : 0;
                         hasCurrent = true;
-                        bufferedData = unreadBuffer.Slice(unreadBuffer.End);
+                        bufferedData = unreadBuffer;
                         hasMore = true;
                         return true;
                     }
+
+                    bufferedData = unreadBuffer;
                 }
                 else
                 {
@@ -717,6 +785,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                         sourceLineNumber++;
                     }
 
+                    bufferedData = unreadBuffer;
                     continue;
                 }
 
@@ -727,6 +796,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                         sourceLineNumber++;
                     }
 
+                    bufferedData = unreadBuffer;
                     continue;
                 }
 
@@ -749,6 +819,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                         return true;
                     }
 
+                    bufferedData = unreadBuffer;
                     continue;
                 }
 
@@ -760,6 +831,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                         sourceLineNumber++;
                     }
 
+                    bufferedData = unreadBuffer;
                     continue;
                 }
 
@@ -796,6 +868,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         }
 
         ReleaseBufferedRead(unreadBuffer.Start, unreadBuffer.Length);
+        completed = true;
         hasMore = false;
         return true;
     }
@@ -820,31 +893,31 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         }
     }
 
-    internal async ValueTask<byte[]?> ReadHeaderRowBytesAsync(CancellationToken cancellationToken)
+    internal async ValueTask<bool> TryReadHeaderRowAsync(CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
         if (!options.HasHeaderRow)
         {
-            return null;
+            return false;
         }
 
         captureHeaderRow = true;
         try
         {
-            if (!await MoveNextAsync(cancellationToken).ConfigureAwait(false))
-            {
-                return null;
-            }
-
-            byte[] headerBytes = currentRowData.IsEmpty ? [] : currentRowData.ToArray();
-            hasCurrent = false;
-            currentRowData = default;
-            return headerBytes;
+            return await MoveNextAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             captureHeaderRow = false;
         }
+    }
+
+    internal ReadOnlySequence<byte> ConsumeCapturedHeaderRow()
+    {
+        ReadOnlySequence<byte> header = currentRowData;
+        hasCurrent = false;
+        currentRowData = default;
+        return header;
     }
 
     private FixedWidthPipeRow CreateBorrowedCurrentRowCore(ref byte[]? rentedBuffer)
@@ -898,6 +971,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         }
 
         disposed = true;
+        completed = true;
         var scope = new DisposeScope(this);
         var builder = AsyncValueTaskMethodBuilder.Create();
         builder.Start(ref scope);

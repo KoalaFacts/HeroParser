@@ -1045,6 +1045,30 @@ public class FixedWidthAsyncStreamReaderTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task ReadHeaderRowTextAsync_FixedLengthDecoderFallbackCancelsToken_ThrowsCancellationNotHeaderMismatch()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var cancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var encoding = (Encoding)Encoding.ASCII.Clone();
+        encoding.DecoderFallback = new CancelingDecoderFallback(cancelCts);
+
+        var builder = FixedWidth.Read<PartialHeaderRecord>()
+            .WithEncoding(encoding)
+            .WithRecordLength(4)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        await using var stream = new MemoryStream([0xFF, (byte)'a', (byte)'m', (byte)'e', (byte)'J', (byte)'O', (byte)'H', (byte)'N']);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var _ in builder.FromStreamAsync(stream, cancelCts.Token).WithCancellation(cancelCts.Token))
+            {
+            }
+        });
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task DisposeAsync_WhileReadSuspended_DefersByteBufferReturnUntilReadCompletes()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -1532,6 +1556,51 @@ public class FixedWidthAsyncStreamReaderTests
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
         public override void SetLength(long value) => throw new NotSupportedException();
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class CancelingDecoderFallback(CancellationTokenSource cts) : DecoderFallback
+    {
+        public override int MaxCharCount => 1;
+
+        public override DecoderFallbackBuffer CreateFallbackBuffer() => new Buffer(cts);
+
+        private sealed class Buffer(CancellationTokenSource cts) : DecoderFallbackBuffer
+        {
+            private bool hasChar;
+
+            public override int Remaining => hasChar ? 1 : 0;
+
+            public override bool Fallback(byte[] bytesUnknown, int index)
+            {
+                cts.Cancel();
+                hasChar = true;
+                return true;
+            }
+
+            public override char GetNextChar()
+            {
+                if (!hasChar)
+                {
+                    return '\0';
+                }
+
+                hasChar = false;
+                return '?';
+            }
+
+            public override bool MovePrevious()
+            {
+                if (hasChar)
+                {
+                    return false;
+                }
+
+                hasChar = true;
+                return true;
+            }
+
+            public override void Reset() => hasChar = false;
+        }
     }
 
     private static MemoryStream CreateStream(string content, Encoding? encoding = null)

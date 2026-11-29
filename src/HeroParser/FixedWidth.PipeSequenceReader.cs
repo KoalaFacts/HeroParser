@@ -1004,6 +1004,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return default;
         }
 
+        if (pendingRead is { IsInFlight: true })
+        {
+            return ValueTask.FromException(
+                new NotSupportedException($"Cannot dispose {nameof(FixedWidthPipeSequenceReader)} while MoveNextAsync is still in progress."));
+        }
+
         Volatile.Write(ref disposed, true);
         completed = true;
         hasDeferredResult = false;

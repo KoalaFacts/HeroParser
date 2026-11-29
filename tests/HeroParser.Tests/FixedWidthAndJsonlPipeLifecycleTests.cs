@@ -669,6 +669,120 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthAndCsvPipeReaders_DisposeWhileMoveNextPending_RejectOverlapAndAllowCompletion()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. FixedWidth.ReadFromPipeReaderAsync enumerator
+        {
+            var pipe = new Pipe();
+            try
+            {
+                var enumerator = FixedWidth.ReadFromPipeReaderAsync(pipe.Reader, cancellationToken: ct).GetAsyncEnumerator(ct);
+                Task<bool> pendingMoveNext = enumerator.MoveNextAsync().AsTask();
+                Assert.False(pendingMoveNext.IsCompleted);
+
+                await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                    await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                await pipe.Writer.WriteAsync("ROW1\n"u8.ToArray(), ct);
+                await pipe.Writer.CompleteAsync();
+
+                Assert.True(await pendingMoveNext.WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("ROW1", Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+
+                await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+            finally
+            {
+                await pipe.Reader.CompleteAsync();
+                await pipe.Writer.CompleteAsync();
+            }
+        }
+
+        // 2. Csv.ReadFromPipeReaderAsync enumerator
+        {
+            var pipe = new Pipe();
+            try
+            {
+                var enumerator = Csv.ReadFromPipeReaderAsync(pipe.Reader, cancellationToken: ct).GetAsyncEnumerator(ct);
+                Task<bool> pendingMoveNext = enumerator.MoveNextAsync().AsTask();
+                Assert.False(pendingMoveNext.IsCompleted);
+
+                await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                    await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                await pipe.Writer.WriteAsync("a,b\n"u8.ToArray(), ct);
+                await pipe.Writer.CompleteAsync();
+
+                Assert.True(await pendingMoveNext.WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("a", enumerator.Current[0].ToString());
+                Assert.Equal("b", enumerator.Current[1].ToString());
+
+                await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+            finally
+            {
+                await pipe.Reader.CompleteAsync();
+                await pipe.Writer.CompleteAsync();
+            }
+        }
+
+        // 3. Direct FixedWidthPipeSequenceReader & CsvPipeSequenceReader
+        {
+            var fwPipe = new Pipe();
+            try
+            {
+                var fwReader = new FixedWidthPipeSequenceReader(fwPipe.Reader, FixedWidthReadOptions.Default);
+                Task<bool> pending = fwReader.MoveNextAsync(ct).AsTask();
+                Assert.False(pending.IsCompleted);
+
+                await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                    await fwReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                await fwPipe.Writer.WriteAsync("SEQ1\n"u8.ToArray(), ct);
+                await fwPipe.Writer.CompleteAsync();
+
+                Assert.True(await pending.WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("SEQ1", fwReader.Current.ToOwnedRow().ToDecodedString());
+
+                await fwReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+            finally
+            {
+                await fwPipe.Reader.CompleteAsync();
+                await fwPipe.Writer.CompleteAsync();
+            }
+
+            var csvPipe = new Pipe();
+            try
+            {
+                var csvReader = Csv.CreatePipeSequenceReader(csvPipe.Reader);
+                Task<bool> pending = csvReader.MoveNextAsync(ct).AsTask();
+                Assert.False(pending.IsCompleted);
+
+                await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                    await csvReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                await csvPipe.Writer.WriteAsync("x,y\n"u8.ToArray(), ct);
+                await csvPipe.Writer.CompleteAsync();
+
+                Assert.True(await pending.WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("x", csvReader.Current[0].ToString());
+                Assert.Equal("y", csvReader.Current[1].ToString());
+
+                await csvReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+            finally
+            {
+                await csvPipe.Reader.CompleteAsync();
+                await csvPipe.Writer.CompleteAsync();
+            }
+        }
+    }
+
     private sealed class PreCanceledPipeReader : PipeReader
     {
         public override bool TryRead(out ReadResult result)

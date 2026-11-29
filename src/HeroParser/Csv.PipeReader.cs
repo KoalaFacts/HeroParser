@@ -253,6 +253,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
             private readonly Action onMoveNextCompleted;
             private ManualResetValueTaskSourceCore<bool> core;
             private ConfiguredValueTaskAwaitable<bool>.ConfiguredValueTaskAwaiter moveNextAwaiter;
+            private int inFlight;
 
             public PendingMoveNext(Enumerator owner)
             {
@@ -260,13 +261,25 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                 onMoveNextCompleted = OnMoveNextCompleted;
             }
 
+            internal bool IsInFlight => Volatile.Read(ref inFlight) != 0;
+
             public ValueTask<bool> Start(ValueTask<bool> pending)
             {
                 core.Reset();
                 core.RunContinuationsAsynchronously = false;
                 moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
                 short token = core.Version;
-                moveNextAwaiter.OnCompleted(onMoveNextCompleted);
+                Volatile.Write(ref inFlight, 1);
+                try
+                {
+                    moveNextAwaiter.OnCompleted(onMoveNextCompleted);
+                }
+                catch
+                {
+                    Volatile.Write(ref inFlight, 0);
+                    throw;
+                }
+
                 return new ValueTask<bool>(this, token);
             }
 
@@ -352,12 +365,14 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
 
             private void CompleteResult(bool result)
             {
+                Volatile.Write(ref inFlight, 0);
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                 core.SetResult(result);
             }
 
             private void CompleteException(Exception exception)
             {
+                Volatile.Write(ref inFlight, 0);
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                 core.SetException(exception);
             }
@@ -384,6 +399,12 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
 
         private ValueTask DisposeCore()
         {
+            if (pendingMoveNext is { IsInFlight: true })
+            {
+                return ValueTask.FromException(
+                    new NotSupportedException("Cannot dispose an async enumerator while MoveNextAsync is still in progress."));
+            }
+
             completed = true;
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)

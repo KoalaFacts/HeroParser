@@ -1112,6 +1112,12 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             return default;
         }
 
+        if (pendingRead is { IsInFlight: true })
+        {
+            return ValueTask.FromException(
+                new NotSupportedException($"Cannot dispose {nameof(CsvPipeSequenceReader)} while MoveNextAsync is still in progress."));
+        }
+
         Volatile.Write(ref disposed, true);
         hasDeferredResult = false;
         deferredResult = false;

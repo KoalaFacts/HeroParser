@@ -427,17 +427,81 @@ public sealed class FixedWidthAsyncStreamingRecordTests
     }
 
     [Fact(Timeout = 15_000)]
-    public async Task CreateAsyncStreamReader_ShortFirstReadThenUtf8Bom_DetectsBomOnSecondRead()
+    public async Task CreateAsyncStreamReader_ShortFirstReadThenBomBytes_PreservesMidstreamBytesAndEncoding()
     {
         var ct = TestContext.Current.CancellationToken;
+
+        // Mid-stream U+FEFF must never be stripped or trigger encoding switches under 1-byte or 2-byte reads.
+        byte[] linePayload = Encoding.UTF8.GetBytes("AB\n\uFEFFZQ\n");
+        var singleReadLines = await ReadAllLinesAsync(linePayload, linePayload.Length, Encoding.UTF8, recordLength: null, ct);
+        var oneByteLines = await ReadAllLinesAsync(linePayload, 1, Encoding.UTF8, recordLength: null, ct);
+        var twoByteLines = await ReadAllLinesAsync(linePayload, 2, Encoding.UTF8, recordLength: null, ct);
+        Assert.Equal(["AB", "\uFEFFZQ"], singleReadLines);
+        Assert.Equal(singleReadLines, oneByteLines);
+        Assert.Equal(singleReadLines, twoByteLines);
+
+        // Fixed-length records with embedded U+FEFF must preserve all records under 1-byte reads.
+        byte[] fixedPayload = Encoding.UTF8.GetBytes("A\uFEFFB");
+        var singleFixed = await ReadAllLinesAsync(fixedPayload, fixedPayload.Length, Encoding.UTF8, recordLength: 1, ct);
+        var oneByteFixed = await ReadAllLinesAsync(fixedPayload, 1, Encoding.UTF8, recordLength: 1, ct);
+        Assert.Equal(["A", "\uFEFF", "B"], singleFixed);
+        Assert.Equal(singleFixed, oneByteFixed);
+
+        // Latin-1 short first read followed by EF BB BF must keep the Latin-1 decoder active.
+        byte[] latin1Payload = [(byte)'A', 0xEF, 0xBB, 0xBF, 0xE9, (byte)'\n'];
+        var singleLatin1 = await ReadAllLinesAsync(latin1Payload, latin1Payload.Length, Encoding.Latin1, recordLength: null, ct);
         await using var multiChunk = new MultiChunkReadStream(
             [(byte)'A'],
-            [0xEF, 0xBB, 0xBF, (byte)'B', (byte)'\n']);
-        await using var reader = FixedWidth.CreateAsyncStreamReader(multiChunk, encoding: Encoding.Latin1, leaveOpen: true);
+            [0xEF, 0xBB, 0xBF, 0xE9, (byte)'\n']);
+        await using var latin1Reader = FixedWidth.CreateAsyncStreamReader(multiChunk, encoding: Encoding.Latin1, leaveOpen: true);
+        var multiLatin1 = new List<string>();
+        while (await latin1Reader.MoveNextAsync(ct))
+        {
+            multiLatin1.Add(latin1Reader.Current.RawRecord.ToString());
+        }
+
+        Assert.Equal(singleLatin1, multiLatin1);
+
+        static async Task<List<string>> ReadAllLinesAsync(
+            byte[] payload,
+            int chunkSize,
+            Encoding encoding,
+            int? recordLength,
+            CancellationToken token)
+        {
+            await using var stream = new ChunkedReadStream(payload, chunkSize);
+            var options = new FixedWidthReadOptions { RecordLength = recordLength };
+            await using var reader = FixedWidth.CreateAsyncStreamReader(stream, options, encoding, leaveOpen: true);
+            var rows = new List<string>();
+            while (await reader.MoveNextAsync(token))
+            {
+                rows.Add(reader.Current.RawRecord.ToString());
+            }
+
+            return rows;
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_Long32767CharUtf8Line_DoesNotRetainStagedBuffer()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string longLine = new('x', 32_767);
+        byte[] payload = Encoding.UTF8.GetBytes(longLine + "\n" + new string('y', 40_000) + "\n");
+
+        using var ms = new MemoryStream(payload, writable: false);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(ms, encoding: Encoding.UTF8, leaveOpen: true);
 
         Assert.True(await reader.MoveNextAsync(ct));
-        Assert.Equal("AB", reader.Current.RawRecord.ToString());
+        Assert.Equal(longLine, reader.Current.RawRecord.ToString());
+        Assert.False(reader.HasRetainedStagedBuffer);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal(40_000, reader.Current.RawRecord.Length);
+        Assert.False(reader.HasRetainedStagedBuffer);
+
         Assert.False(await reader.MoveNextAsync(ct));
+        Assert.False(reader.HasRetainedStagedBuffer);
     }
 
     [Fact(Timeout = 15_000)]

@@ -172,14 +172,19 @@ public sealed class FixedWidthAsyncStreamingRecordTests
 
         var allowSecondRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var liveStream = new LiveChunkStream(firstChunk, allowSecondRead.Task);
+        using var readTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
         await using var enumerator = FixedWidth.DeserializeRecordsAsync<StreamedRecord>(
             liveStream,
             leaveOpen: true,
-            cancellationToken: ct).GetAsyncEnumerator(ct);
+            cancellationToken: readTimeoutCts.Token).GetAsyncEnumerator(readTimeoutCts.Token);
 
+        ValueTask<bool> pendingMove = default;
         try
         {
-            bool moved = await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            pendingMove = enumerator.MoveNextAsync();
+            bool moved = await pendingMove;
+            pendingMove = default;
             Assert.True(moved);
             Assert.Equal(1, enumerator.Current.Id);
             Assert.Equal("Alice", enumerator.Current.Name);
@@ -188,7 +193,81 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         finally
         {
             allowSecondRead.TrySetResult();
+            if (!pendingMove.IsCompleted)
+            {
+                try
+                {
+                    await pendingMove;
+                }
+                catch
+                {
+                    // Finish in-flight MoveNextAsync before async disposal runs.
+                }
+            }
         }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_LiveLatin1Stream_RecordLengthTwoStartingWithNullBytes_DoesNotStall()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] firstChunk = [0x00, 0x00];
+        var allowSecondRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var liveStream = new LiveChunkStream(firstChunk, allowSecondRead.Task);
+        using var readTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        readTimeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+
+        await using var reader = FixedWidth.CreateAsyncStreamReader(
+            liveStream,
+            new FixedWidthReadOptions { RecordLength = 2 },
+            Encoding.Latin1,
+            leaveOpen: true);
+
+        ValueTask<bool> pendingMove = default;
+        try
+        {
+            pendingMove = reader.MoveNextAsync(readTimeoutCts.Token);
+            bool moved = await pendingMove;
+            pendingMove = default;
+            Assert.True(moved);
+            Assert.Equal("\0\0", reader.Current.RawRecord.ToString());
+            Assert.Equal(1, liveStream.ReadCount);
+        }
+        finally
+        {
+            allowSecondRead.TrySetResult();
+            if (!pendingMove.IsCompleted)
+            {
+                try
+                {
+                    await pendingMove;
+                }
+                catch
+                {
+                    // Finish in-flight MoveNextAsync before async disposal runs.
+                }
+            }
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_LongFragmentedPreamble_MatchesLinearly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] preamble = new byte[64 * 1024];
+        Array.Fill(preamble, (byte)'P');
+        byte[] body = Encoding.ASCII.GetBytes("ALICE\n");
+        byte[] payload = [.. preamble, .. body];
+
+        await using var chunkedStream = new ChunkedReadStream(payload, chunkSize: 1);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(
+            chunkedStream,
+            encoding: new LongPreambleAsciiEncoding(preamble),
+            leaveOpen: true);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("ALICE", reader.Current.RawRecord.ToString());
+        Assert.False(await reader.MoveNextAsync(ct));
     }
 
     [Fact(Timeout = 15_000)]

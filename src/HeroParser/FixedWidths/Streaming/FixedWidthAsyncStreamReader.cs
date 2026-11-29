@@ -27,6 +27,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private bool bomChecked;
     private bool streamEof;
     private bool decoderFlushed;
+    private int preambleMatched;
     private int offset;
     private int length;
     private int recordCount;
@@ -97,6 +98,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         bomChecked = false;
         streamEof = false;
         decoderFlushed = false;
+        preambleMatched = 0;
         offset = 0;
         length = 0;
         recordCount = 0;
@@ -506,7 +508,24 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         {
             if (!bomChecked)
             {
-                while (!streamEof && CouldBeBomPrefix(byteBuffer.AsSpan(byteOffset, byteLength - byteOffset), activeEncoding.Preamble))
+                if (byteOffset == byteLength && !streamEof)
+                {
+                    byteOffset = 0;
+                    byteLength = 0;
+                    int firstRead = await countingStream.ReadAsync(byteBuffer.AsMemory(), cancellationToken).ConfigureAwait(false);
+                    if (firstRead == 0)
+                    {
+                        streamEof = true;
+                        bomChecked = true;
+                        continue;
+                    }
+
+                    byteLength = firstRead;
+                }
+
+                int configuredPreambleLength = activeEncoding.Preamble.Length;
+                bool prefixMatches = configuredPreambleLength > 0 && MatchConfiguredPreambleIncrementally();
+                while (prefixMatches && preambleMatched < configuredPreambleLength && !streamEof)
                 {
                     if (byteOffset > 0)
                     {
@@ -531,9 +550,18 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     }
 
                     byteLength += bomRead;
+                    prefixMatches = MatchConfiguredPreambleIncrementally();
                 }
 
-                ProcessBom();
+                if (configuredPreambleLength > 0 && prefixMatches && preambleMatched == configuredPreambleLength)
+                {
+                    byteOffset += configuredPreambleLength;
+                }
+                else
+                {
+                    DetectStandardBom();
+                }
+
                 bomChecked = true;
             }
 
@@ -682,18 +710,30 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         buffer = newBuffer;
     }
 
-    private void ProcessBom()
+    private bool MatchConfiguredPreambleIncrementally()
+    {
+        var configuredPreamble = activeEncoding.Preamble;
+        int available = byteLength - byteOffset;
+        int remainingToCompare = Math.Min(available, configuredPreamble.Length) - preambleMatched;
+        if (remainingToCompare <= 0)
+        {
+            return true;
+        }
+
+        ReadOnlySpan<byte> bufferedSlice = byteBuffer.AsSpan(byteOffset + preambleMatched, remainingToCompare);
+        ReadOnlySpan<byte> expectedSlice = configuredPreamble.Slice(preambleMatched, remainingToCompare);
+        if (!bufferedSlice.SequenceEqual(expectedSlice))
+        {
+            return false;
+        }
+
+        preambleMatched += remainingToCompare;
+        return true;
+    }
+
+    private void DetectStandardBom()
     {
         var available = byteBuffer.AsSpan(byteOffset, byteLength - byteOffset);
-
-        // Honor the caller-configured encoding preamble before auto-detecting other BOMs
-        // (e.g., UTF-16 LE BOM + leading U+0000 starts with FF FE 00 00, matching UTF-32 LE).
-        var preamble = activeEncoding.Preamble;
-        if (!preamble.IsEmpty && available.Length >= preamble.Length && available[..preamble.Length].SequenceEqual(preamble))
-        {
-            byteOffset += preamble.Length;
-            return;
-        }
 
         if (available.Length >= 4 && available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00 && available[3] == 0x00)
         {
@@ -753,42 +793,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         // when the configured encoding's own preamble did not match (e.g., UTF8Encoding(false, true)).
         activeEncoding = detected;
         decoder = detected.GetDecoder();
-    }
-
-    private static bool CouldBeBomPrefix(ReadOnlySpan<byte> span, ReadOnlySpan<byte> configuredPreamble)
-    {
-        if (span.IsEmpty)
-        {
-            return true;
-        }
-
-        if (!configuredPreamble.IsEmpty)
-        {
-            if (span.Length >= configuredPreamble.Length && span[..configuredPreamble.Length].SequenceEqual(configuredPreamble))
-            {
-                return false;
-            }
-
-            if (span.Length < configuredPreamble.Length && configuredPreamble[..span.Length].SequenceEqual(span))
-            {
-                return true;
-            }
-        }
-
-        bool couldMatchStandard = span[0] switch
-        {
-            0xEF => span.Length == 1 || (span.Length == 2 && span[1] == 0xBB),
-            0xFF => span.Length == 1
-                    || (span.Length == 2 && span[1] == 0xFE)
-                    || (span.Length == 3 && span[1] == 0xFE && span[2] == 0x00),
-            0x00 => span.Length == 1
-                    || (span.Length == 2 && span[1] == 0x00)
-                    || (span.Length == 3 && span[1] == 0x00 && span[2] == 0xFE),
-            0xFE => span.Length == 1,
-            _ => false
-        };
-
-        return couldMatchStandard;
     }
 
     /// <summary>

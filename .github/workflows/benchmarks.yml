@@ -179,6 +179,8 @@ jobs:
           cd "$RUNNER_TEMP/base/benchmarks/HeroParser.Benchmarks"
           LIST_OUT=$(dotnet run -c Release --framework ${{ matrix.framework }} --no-build -- "$GROUP" --filter "$FILTER" --list flat)
           if grep -q "Benchmarks\." <<< "$LIST_OUT"; then
+            mkdir -p "$ROOT/$DIR"
+            touch "$ROOT/$DIR/.base-expected"
             dotnet run -c Release \
               --framework ${{ matrix.framework }} \
               --no-build \
@@ -242,6 +244,7 @@ jobs:
           for (const { dir, title } of comparisons) {
             const base = readReport(path.join(artifactsRoot, dir, 'base'));
             const head = readReport(path.join(artifactsRoot, dir, 'head'));
+            const baseExpected = fs.existsSync(path.join(artifactsRoot, dir, '.base-expected'));
             if (base && head) {
               sections.push(
                 `## ${title} (${{ matrix.framework }})\n\n` +
@@ -249,6 +252,8 @@ jobs:
                 `<details><summary>Base ${short(process.env.BASE_SHA)}</summary>\n\n${base}\n</details>\n\n` +
                 `<details open><summary>Head ${short(process.env.HEAD_SHA)}</summary>\n\n${head}\n</details>`
               );
+            } else if (head && baseExpected) {
+              core.setFailed(`Base benchmark group "${title}" ran on ${short(process.env.BASE_SHA)} but produced no Markdown report.`);
             } else if (head) {
               sections.push(
                 `## ${title} (${{ matrix.framework }})\n\n` +

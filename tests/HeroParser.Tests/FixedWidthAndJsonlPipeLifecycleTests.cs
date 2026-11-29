@@ -2614,6 +2614,228 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task JsonlPipeReader_MaterializationThrowsOce_RetryPreservesLineOneAndStripsBom()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] seg1Bytes = [0xEF, 0xBB];
+        byte[] seg2Bytes = [0xBF, .. "{\"id\":1}\n{\"id\":2}\n"u8];
+
+        using var throwingManager = new ThrowOceOnceOnGetSpanMemoryManager(seg2Bytes, throwOnCall: 4, ct);
+        var seg1 = new RetryTestSegment(seg1Bytes, 0);
+        var seg2 = seg1.Append(throwingManager.Memory);
+        var seq = new ReadOnlySequence<byte>(seg1, 0, seg2, seg2Bytes.Length);
+        var pipe = new SingleSequenceReplayPipeReader(seq);
+
+        await using var enumerator = Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        // Retrying after copy interruption must still emit line 1 with BOM stripped as LineNumber 1.
+        Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("{\"id\":1}", enumerator.Current.ToString());
+        Assert.Equal(1, enumerator.Current.LineNumber);
+
+        Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("{\"id\":2}", enumerator.Current.ToString());
+        Assert.Equal(2, enumerator.Current.LineNumber);
+
+        Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_CancelPendingReadThrowsAfterCanceling_StillDrainsForReuse()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var pipe = new CancelThrowsAfterSignalingRealPipeReader();
+
+        await using (var faulted = Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).GetAsyncEnumerator(ct))
+        {
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await faulted.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("oncompleted-failed", ex.Message);
+        }
+
+        await pipe.WaitForDrainedAsync(ct);
+        await pipe.WriteAndCompleteAsync("{\"ok\":true}\n"u8.ToArray(), ct);
+
+        var lines = new List<string>();
+        await foreach (var line in Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).WithCancellation(ct))
+        {
+            lines.Add(line.ToString());
+        }
+
+        Assert.Equal(["{\"ok\":true}"], lines);
+    }
+
+    private sealed class ThrowOceOnceOnGetSpanMemoryManager(byte[] data, int throwOnCall, CancellationToken token)
+        : MemoryManager<byte>
+    {
+        private int calls;
+
+        public override Span<byte> GetSpan()
+        {
+            if (Interlocked.Increment(ref calls) == throwOnCall)
+            {
+                throw new OperationCanceledException(token);
+            }
+
+            return data;
+        }
+
+        public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
+    }
+
+    private sealed class RetryTestSegment : ReadOnlySequenceSegment<byte>
+    {
+        public RetryTestSegment(ReadOnlyMemory<byte> memory, long runningIndex)
+        {
+            Memory = memory;
+            RunningIndex = runningIndex;
+        }
+
+        public RetryTestSegment Append(ReadOnlyMemory<byte> nextMemory)
+        {
+            var next = new RetryTestSegment(nextMemory, RunningIndex + Memory.Length);
+            Next = next;
+            return next;
+        }
+    }
+
+    private sealed class SingleSequenceReplayPipeReader(ReadOnlySequence<byte> sequence) : PipeReader
+    {
+        private bool served;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!served)
+            {
+                served = true;
+                return ValueTask.FromResult(new ReadResult(sequence, isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+    }
+
+    private sealed class CancelThrowsAfterSignalingRealPipeReader
+        : PipeReader, IValueTaskSource<ReadResult>, IDisposable
+    {
+        private readonly Pipe innerPipe = new();
+        private readonly TaskCompletionSource firstDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+        private int firstRead = 1;
+        private int awaitingFirstAdvance;
+        private bool disposed;
+
+        public Task WaitForDrainedAsync(CancellationToken token)
+            => firstDrained.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+        public async Task WriteAndCompleteAsync(byte[] payload, CancellationToken token)
+        {
+            await innerPipe.Writer.WriteAsync(payload, token);
+            await innerPipe.Writer.CompleteAsync();
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            disposed = true;
+            firstDrained.TrySetCanceled();
+            innerPipe.Writer.Complete();
+            innerPipe.Reader.Complete();
+        }
+
+        public override bool TryRead(out ReadResult result) => innerPipe.Reader.TryRead(out result);
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref firstRead, 0) == 1)
+            {
+                core.Reset();
+                ValueTask<ReadResult> innerRead = innerPipe.Reader.ReadAsync(cancellationToken);
+                _ = ForwardInnerReadAsync(innerRead);
+                return new ValueTask<ReadResult>(this, core.Version);
+            }
+
+            return innerPipe.Reader.ReadAsync(cancellationToken);
+        }
+
+        private async Task ForwardInnerReadAsync(ValueTask<ReadResult> innerRead)
+        {
+            try
+            {
+                ReadResult result = await innerRead.ConfigureAwait(false);
+                core.SetResult(result);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                core.SetException(ex);
+            }
+        }
+
+        public override void AdvanceTo(SequencePosition consumed)
+        {
+            innerPipe.Reader.AdvanceTo(consumed);
+            if (Interlocked.CompareExchange(ref awaitingFirstAdvance, 0, 1) == 1)
+            {
+                firstDrained.TrySetResult();
+            }
+        }
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            innerPipe.Reader.AdvanceTo(consumed, examined);
+            if (Interlocked.CompareExchange(ref awaitingFirstAdvance, 0, 1) == 1)
+            {
+                firstDrained.TrySetResult();
+            }
+        }
+
+        public override void CancelPendingRead()
+        {
+            innerPipe.Reader.CancelPendingRead();
+            throw new InvalidOperationException("cancel-failed");
+        }
+
+        public override void Complete(Exception? exception = null) => innerPipe.Reader.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => innerPipe.Reader.CompleteAsync(exception);
+
+        public ReadResult GetResult(short token)
+        {
+            Volatile.Write(ref awaitingFirstAdvance, 1);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            core.OnCompleted(continuation, state, token, flags);
+            throw new InvalidOperationException("oncompleted-failed");
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task JsonlPipeReader_DelayedReadAfterEnumeratorDispose_StillDrainsOpenPipeReader()
     {
         var ct = TestContext.Current.CancellationToken;

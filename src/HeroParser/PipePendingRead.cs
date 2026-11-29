@@ -316,7 +316,14 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         {
             if (!readAwaiter.IsCompleted)
             {
-                owner.PipeReader.CancelPendingRead();
+                try
+                {
+                    owner.PipeReader.CancelPendingRead();
+                }
+                catch (Exception cancelEx) when (cancelEx is not StackOverflowException)
+                {
+                    // CancelPendingRead may have signaled cancellation before throwing; still check/register drain.
+                }
             }
 
             if (readAwaiter.IsCompleted)
@@ -357,7 +364,14 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         {
             if (!readAwaiter.IsCompleted)
             {
-                owner.PipeReader.CancelPendingRead();
+                try
+                {
+                    owner.PipeReader.CancelPendingRead();
+                }
+                catch (Exception cancelEx) when (cancelEx is not StackOverflowException)
+                {
+                    // CancelPendingRead may have signaled cancellation before throwing; still check/register drain.
+                }
             }
 
             if (readAwaiter.IsCompleted)

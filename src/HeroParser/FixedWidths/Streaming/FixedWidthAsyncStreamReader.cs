@@ -736,25 +736,18 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 int charCapacity = Math.Min(buffer.Length, maxBufferSize);
                 int availableChars = charCapacity - length;
 
-                // Keep each stream read's byte chunk intact for stateless DefaultDecoder implementations by
-                // growing buffer until GetMaxCharCount(availableBytes) fits. At maxBufferSize, decode the
-                // full chunk via GetChars into a pooled staging buffer and copy as many chars as fit.
+                // Decode via stagedChars when GetMaxCharCount(availableBytes) exceeds remaining space,
+                // growing buffer only if the actual decoded characters do not fit (e.g. UTF-8 N+1 bound).
                 int maxCharsNeeded = activeEncoding.GetMaxCharCount(availableBytes);
                 if (maxCharsNeeded > availableChars)
                 {
-                    if (charCapacity < maxBufferSize)
-                    {
-                        GrowCharBuffer();
-                        continue;
-                    }
-
                     EnsureStagedBuffer(maxCharsNeeded);
 
-                    bool isFinalSliceAtCap = streamEof;
-                    int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars!, 0, flush: isFinalSliceAtCap);
+                    bool isFinalSliceAtStage = streamEof;
+                    int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars!, 0, flush: isFinalSliceAtStage);
                     ThrowIfDisposed();
                     byteOffset += availableBytes;
-                    if (isFinalSliceAtCap)
+                    if (isFinalSliceAtStage)
                     {
                         decoderFlushed = true;
                     }
@@ -762,6 +755,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     if (decoded == 0)
                     {
                         continue;
+                    }
+
+                    if (decoded <= availableChars)
+                    {
+                        stagedChars.AsSpan(0, decoded).CopyTo(buffer.AsSpan(length));
+                        length += decoded;
+                        return;
                     }
 
                     stagedOffset = 0;

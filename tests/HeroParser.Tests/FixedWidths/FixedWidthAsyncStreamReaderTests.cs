@@ -1311,6 +1311,35 @@ public class FixedWidthAsyncStreamReaderTests
         });
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CreateAsyncStreamReader_Utf8MaxCharBoundExceedsRemainingSpaceButDecodedFits_DoesNotGrowBuffer()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        // UTF8.GetMaxCharCount(4096) == 4097; after 4096 ASCII bytes into an 8192-char pooled buffer,
+        // 4095 'a' + '\n' (4096 decoded chars) fits in the 4096 remaining chars and must not double to 16384.
+        byte[] chunk1 = new byte[4096];
+        Array.Fill(chunk1, (byte)'a');
+        byte[] chunk2 = new byte[4096];
+        Array.Fill(chunk2, (byte)'a');
+        chunk2[^1] = (byte)'\n';
+
+        using var stream = new TwoChunkStream(chunk1, chunk2);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(stream, bufferSize: 4096);
+
+        var bufferField = typeof(FixedWidthAsyncStreamReader).GetField(
+            "buffer",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+        Assert.NotNull(bufferField);
+        int initialAllocatedLength = ((char[])bufferField!.GetValue(reader)!).Length;
+        Assert.Equal(8192, initialAllocatedLength);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal(8191, reader.Current.Length);
+        Assert.Equal(initialAllocatedLength, ((char[])bufferField.GetValue(reader)!).Length);
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
     private sealed class SyncCancelProgress(CancellationTokenSource cts) : IProgress<HeroParser.FixedWidths.Records.FixedWidthProgress>
     {
         public void Report(HeroParser.FixedWidths.Records.FixedWidthProgress value) => cts.Cancel();

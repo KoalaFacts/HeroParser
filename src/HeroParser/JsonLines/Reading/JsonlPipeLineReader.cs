@@ -359,8 +359,9 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     return TakeBufferedResult.OversizedTerminated;
                 }
 
+                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, stripUtf8Bom: !firstLineEmitted, ref rentedLineBuffer);
+                firstLineEmitted = true;
                 bufferedData = candidate;
-                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, ref firstLineEmitted, ref rentedLineBuffer);
                 lineNumber++;
                 nextLine = new JsonlLine(utf8, lineNumber);
                 oversizedNextStart = default;
@@ -369,7 +370,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             if (bufferedIsCompleted && !bufferedData.IsEmpty && bufferedData.Length <= options.MaxLineSizeBytes)
             {
-                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, ref firstLineEmitted, ref rentedLineBuffer);
+                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, stripUtf8Bom: !firstLineEmitted, ref rentedLineBuffer);
+                firstLineEmitted = true;
                 // Keep hasBufferedRead true until the next MoveNextAsync or DisposeAsync so the borrowed pipe segment stays valid.
                 bufferedData = bufferedData.Slice(bufferedData.Length);
                 lineNumber++;
@@ -564,15 +566,14 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ReadOnlyMemory<byte> BorrowLineMemory(
         ReadOnlySequence<byte> seq,
-        ref bool firstLineEmitted,
+        bool stripUtf8Bom,
         ref byte[]? rentedBuffer)
     {
         if (seq.IsSingleSegment)
         {
             ReadOnlyMemory<byte> memory = seq.First;
-            if (!firstLineEmitted)
+            if (stripUtf8Bom)
             {
-                firstLineEmitted = true;
                 ReadOnlySpan<byte> span = memory.Span;
                 if (span.Length >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
                 {
@@ -583,28 +584,24 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             return memory;
         }
 
-        return CopyMultiSegmentLine(seq, ref firstLineEmitted, ref rentedBuffer);
+        return CopyMultiSegmentLine(seq, stripUtf8Bom, ref rentedBuffer);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static ReadOnlyMemory<byte> CopyMultiSegmentLine(
         ReadOnlySequence<byte> seq,
-        ref bool firstLineEmitted,
+        bool stripUtf8Bom,
         ref byte[]? rentedBuffer)
     {
         int length = checked((int)seq.Length);
         int offset = 0;
 
-        if (!firstLineEmitted)
+        if (stripUtf8Bom && length >= 3)
         {
-            firstLineEmitted = true;
-            if (length >= 3)
-            {
-                Span<byte> peek = stackalloc byte[3];
-                seq.Slice(0, 3).CopyTo(peek);
-                if (peek[0] == 0xEF && peek[1] == 0xBB && peek[2] == 0xBF)
-                    offset = 3;
-            }
+            Span<byte> peek = stackalloc byte[3];
+            seq.Slice(0, 3).CopyTo(peek);
+            if (peek[0] == 0xEF && peek[1] == 0xBB && peek[2] == 0xBF)
+                offset = 3;
         }
 
         int finalLength = length - offset;

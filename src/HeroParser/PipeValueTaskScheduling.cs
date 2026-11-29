@@ -7,13 +7,13 @@ internal static class PipeValueTaskScheduling
     private static readonly SendOrPostCallback postCallback = static state =>
     {
         var item = (SyncContextContinuation)state!;
-        item.Continuation(item.State);
+        item.InvokeOnce();
     };
 
     private static readonly Action<object?> fallbackCallback = static state =>
     {
         var item = (SyncContextContinuation)state!;
-        item.Continuation(item.State);
+        item.InvokeOnce();
     };
 
     private static readonly Action<object?> invokeWrapped = static state =>
@@ -25,6 +25,11 @@ internal static class PipeValueTaskScheduling
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
+            if (item.IsInvoked)
+            {
+                return;
+            }
+
             if (item.FlowExecutionContext)
             {
                 ThreadPool.QueueUserWorkItem(fallbackCallback, item, preferLocal: false);
@@ -65,9 +70,21 @@ internal static class PipeValueTaskScheduling
         object? state,
         bool flowExecutionContext)
     {
+        private int invoked;
+
         public readonly SynchronizationContext SyncContext = syncContext;
-        public readonly Action<object?> Continuation = continuation;
-        public readonly object? State = state;
+        private readonly Action<object?> continuation = continuation;
+        private readonly object? state = state;
         public readonly bool FlowExecutionContext = flowExecutionContext;
+
+        public bool IsInvoked => Volatile.Read(ref invoked) != 0;
+
+        public void InvokeOnce()
+        {
+            if (Interlocked.Exchange(ref invoked, 1) == 0)
+            {
+                continuation(state);
+            }
+        }
     }
 }

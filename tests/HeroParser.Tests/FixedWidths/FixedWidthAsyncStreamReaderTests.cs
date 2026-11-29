@@ -993,6 +993,58 @@ public class FixedWidthAsyncStreamReaderTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task MoveNextAsync_CapLengthRecordStagedLfLookaheadCanceled_RetryReadsBothRecords()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var cancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var stream = new CancelDuringSecondChunkReadStream(
+            "ABCD"u8.ToArray(),
+            "\nWXYZ"u8.ToArray(),
+            cancelCts);
+        await using var reader = new FixedWidthAsyncStreamReader(
+            stream,
+            FixedWidthReadOptions.Default,
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 4,
+            maxBufferSize: 4);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await reader.MoveNextAsync(cancelCts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("ABCD", new string(reader.Current.RawRecord));
+        Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("WXYZ", new string(reader.Current.RawRecord));
+        Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task SkipInitialFixedLengthRows_CanceledDuringSkip_RetryPreservesSourceLineNumbers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var cancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var stream = new CancelAfterFirstReadStream("A\nBCDE"u8.ToArray(), cancelCts);
+        var options = new FixedWidthReadOptions
+        {
+            RecordLength = 3,
+            SkipRows = 1,
+            TrackSourceLineNumbers = true
+        };
+        await using var reader = FixedWidth.CreateAsyncStreamReader(stream, options);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await reader.MoveNextAsync(cancelCts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("CDE", new string(reader.Current.RawRecord));
+        Assert.Equal(2, reader.Current.SourceLineNumber);
+        Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task DisposeAsync_WhileReadSuspended_DefersByteBufferReturnUntilReadCompletes()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -1426,6 +1478,55 @@ public class FixedWidthAsyncStreamReaderTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             return ValueTask.FromResult(Read(buffer.Span));
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
+    private sealed class CancelDuringSecondChunkReadStream(
+        byte[] firstChunk,
+        byte[] secondChunk,
+        CancellationTokenSource cts) : Stream
+    {
+        private int stage;
+        private int stageOffset;
+        private bool canceled;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (stage > 1)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            byte[] source = stage == 0 ? firstChunk : secondChunk;
+            int toCopy = Math.Min(buffer.Length, source.Length - stageOffset);
+            source.AsSpan(stageOffset, toCopy).CopyTo(buffer.Span);
+            stageOffset += toCopy;
+            if (stage == 1 && !canceled)
+            {
+                canceled = true;
+                cts.Cancel();
+            }
+
+            if (stageOffset >= source.Length)
+            {
+                stage++;
+                stageOffset = 0;
+            }
+
+            return ValueTask.FromResult(toCopy);
         }
 
         public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();

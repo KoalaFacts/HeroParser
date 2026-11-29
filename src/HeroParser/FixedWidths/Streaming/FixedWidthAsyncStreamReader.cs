@@ -265,13 +265,14 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
             }
 
+            int stagedTerminatorChars = 0;
             if (lineEnd == -1)
             {
                 if (!endOfStream)
                 {
                     if (available >= maxBufferSize)
                     {
-                        await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
+                        stagedTerminatorChars = await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
                     }
                     else
                     {
@@ -283,12 +284,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
             else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
-                if (!await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false))
+                int resolvedStagedChars = await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false);
+                if (resolvedStagedChars < 0)
                 {
                     scanned = lineEnd;
                     await FillBufferAsync(cancellationToken).ConfigureAwait(false);
                     continue;
                 }
+
+                stagedTerminatorChars = resolvedStagedChars;
             }
 
             var span = buffer.AsSpan(offset, available);
@@ -310,6 +314,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            CommitStagedTerminator(stagedTerminatorChars);
             offset += consumed;
             scanned = 0;
             if (trackLineNumbers)
@@ -348,6 +353,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
             }
 
+            int stagedTerminatorChars = 0;
             if (lineEnd == -1)
             {
                 if (endOfStream)
@@ -358,7 +364,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
                 if (available >= maxBufferSize)
                 {
-                    await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
+                    stagedTerminatorChars = await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    CommitStagedTerminator(stagedTerminatorChars);
                     offset = length;
                     scanned = 0;
                     if (trackLineNumbers)
@@ -375,12 +383,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             // A split CRLF is one terminator, not a CR record followed by an empty LF record.
             if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
-                if (!await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false))
+                int resolvedStagedChars = await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false);
+                if (resolvedStagedChars < 0)
                 {
                     scanned = lineEnd;
                     await FillBufferAsync(cancellationToken).ConfigureAwait(false);
                     continue;
                 }
+
+                stagedTerminatorChars = resolvedStagedChars;
             }
 
             int consumed = lineEnd + 1;
@@ -390,6 +401,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            CommitStagedTerminator(stagedTerminatorChars);
             offset += consumed;
             scanned = 0;
 
@@ -418,12 +430,20 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 continue;
             }
 
+            int lineDelta = 0;
+            bool nextPreviousRecordEndedWithCr = previousRecordEndedWithCr;
             if (trackLineNumbers)
             {
-                sourceLineNumber += new FixedWidthLineScanner().CountNewlines(buffer.AsSpan(offset, recordLength), ref previousRecordEndedWithCr);
+                lineDelta = new FixedWidthLineScanner().CountNewlines(buffer.AsSpan(offset, recordLength), ref nextPreviousRecordEndedWithCr);
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            if (trackLineNumbers)
+            {
+                sourceLineNumber += lineDelta;
+                previousRecordEndedWithCr = nextPreviousRecordEndedWithCr;
+            }
+
             offset += recordLength;
             initialRowsSkipped++;
         }
@@ -512,13 +532,14 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
             }
 
+            int stagedTerminatorChars = 0;
             if (lineEnd == -1)
             {
                 if (!endOfStream)
                 {
                     if (available >= maxBufferSize)
                     {
-                        await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
+                        stagedTerminatorChars = await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
                     }
                     else
                     {
@@ -531,12 +552,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
                 // Back up one character so the trailing CR is paired with any incoming LF.
-                if (!await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false))
+                int resolvedStagedChars = await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false);
+                if (resolvedStagedChars < 0)
                 {
                     scanned = lineEnd;
                     await FillBufferAsync(cancellationToken).ConfigureAwait(false);
                     continue;
                 }
+
+                stagedTerminatorChars = resolvedStagedChars;
             }
 
             var span = buffer.AsSpan(offset, available);
@@ -560,6 +584,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
 
             cancellationToken.ThrowIfCancellationRequested();
+            CommitStagedTerminator(stagedTerminatorChars);
             int rowStartLine = trackLineNumbers ? sourceLineNumber : 0;
             offset += consumed;
             scanned = 0;
@@ -801,66 +826,88 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
-    private ValueTask<bool> TryResolveTrailingCrAsync(int available, CancellationToken cancellationToken)
+    private ValueTask<int> TryResolveTrailingCrAsync(int available, CancellationToken cancellationToken)
     {
-        if (TryResolveTrailingCrFromStaged())
+        if (TryPeekTrailingCrFromStaged(out int stagedCharsToConsume))
         {
-            return ValueTask.FromResult(true);
+            return ValueTask.FromResult(stagedCharsToConsume);
         }
 
         if (available < maxBufferSize)
         {
-            return ValueTask.FromResult(false);
+            return ValueTask.FromResult(-1);
         }
 
         return TryResolveTrailingCrAtCapAsync(cancellationToken);
     }
 
-    private async ValueTask<bool> TryResolveTrailingCrAtCapAsync(CancellationToken cancellationToken)
+    private async ValueTask<int> TryResolveTrailingCrAtCapAsync(CancellationToken cancellationToken)
     {
         await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
-        return TryResolveTrailingCrFromStaged() || endOfStream;
+        if (TryPeekTrailingCrFromStaged(out int stagedCharsToConsume))
+        {
+            return stagedCharsToConsume;
+        }
+
+        return endOfStream ? 0 : -1;
     }
 
-    private async ValueTask ResolveStagedTerminatorAtCapAsync(CancellationToken cancellationToken)
+    private async ValueTask<int> ResolveStagedTerminatorAtCapAsync(CancellationToken cancellationToken)
     {
         if (pendingCapCrConsumed)
         {
             await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
-            pendingCapCrConsumed = false;
-            TryResolveTrailingCrFromStaged();
-            return;
+            return stagedOffset < stagedLength && stagedChars![stagedOffset] == '\n' ? 1 : 0;
         }
 
         await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
         if (endOfStream)
         {
-            return;
+            return 0;
         }
 
         char next = stagedChars![stagedOffset];
         if (next == '\n')
         {
-            ConsumeStagedChar();
-            return;
+            return 1;
         }
 
         if (next == '\r')
         {
-            ConsumeStagedChar();
-            if (stagedOffset >= stagedLength && !endOfStream)
+            if (stagedOffset + 1 < stagedLength)
             {
-                pendingCapCrConsumed = true;
-                await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
-                pendingCapCrConsumed = false;
+                return stagedChars[stagedOffset + 1] == '\n' ? 2 : 1;
             }
 
-            TryResolveTrailingCrFromStaged();
-            return;
+            if (endOfStream)
+            {
+                return 1;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            ConsumeStagedChar();
+            pendingCapCrConsumed = true;
+            await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
+            return stagedOffset < stagedLength && stagedChars[stagedOffset] == '\n' ? 1 : 0;
         }
 
         // Next character belongs to the same record beyond maxBufferSize; reuse the standard exception.
         GrowCharBuffer();
+        return 0;
+    }
+
+    private void CommitStagedTerminator(int stagedTerminatorChars)
+    {
+        pendingCapCrConsumed = false;
+        if (stagedTerminatorChars > 0)
+        {
+            stagedOffset += stagedTerminatorChars;
+            if (stagedOffset >= stagedLength)
+            {
+                stagedOffset = 0;
+                stagedLength = 0;
+            }
+        }
     }
 
     private async ValueTask FillStagedForLookaheadAsync(CancellationToken cancellationToken)
@@ -950,18 +997,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         return read;
     }
 
-    private bool TryResolveTrailingCrFromStaged()
+    private bool TryPeekTrailingCrFromStaged(out int stagedCharsToConsume)
     {
         if (stagedOffset >= stagedLength)
         {
+            stagedCharsToConsume = 0;
             return false;
         }
 
-        if (stagedChars![stagedOffset] == '\n')
-        {
-            ConsumeStagedChar();
-        }
-
+        stagedCharsToConsume = stagedChars![stagedOffset] == '\n' ? 1 : 0;
         return true;
     }
 

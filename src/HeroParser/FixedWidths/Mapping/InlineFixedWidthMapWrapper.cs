@@ -126,11 +126,11 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
     private static string ExtractHeaderValue(string headerRow, int start, int length, char padChar, FieldAlignment alignment)
     {
         // If the header row is shorter than the field start, the field is absent — return empty
-        if (start >= headerRow.Length)
+        if (start >= headerRow.Length || length <= 0)
             return string.Empty;
 
-        var end = Math.Min(start + length, headerRow.Length);
-        return TrimPadding(headerRow.AsSpan(start, end - start), padChar, alignment);
+        var sliceLength = Math.Min(length, headerRow.Length - start);
+        return TrimPadding(headerRow.AsSpan(start, sliceLength), padChar, alignment);
     }
 
     private static string ExtractHeaderValue(
@@ -141,20 +141,24 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
         char padChar,
         FieldAlignment alignment)
     {
-        if (start >= headerBytes.Length)
+        if (start >= headerBytes.Length || length <= 0)
             return string.Empty;
 
-        var end = Math.Min(start + length, headerBytes.Length);
-        var decoded = encoding.GetString(headerBytes[start..end]);
+        var sliceLength = Math.Min(length, headerBytes.Length - start);
+        var decoded = encoding.GetString(headerBytes.Slice(start, sliceLength));
         return TrimPadding(decoded.AsSpan(), padChar, alignment);
     }
 
     private static string TrimPadding(ReadOnlySpan<char> raw, char padChar, FieldAlignment alignment)
     {
-        // Trim padding based on alignment: left-aligned content is right-padded, right-aligned is left-padded
-        return alignment == FieldAlignment.Right
-            ? raw.TrimStart(padChar).ToString()
-            : raw.TrimEnd(padChar).ToString();
+        return alignment switch
+        {
+            FieldAlignment.Right => raw.TrimStart(padChar).ToString(),
+            FieldAlignment.Left => raw.TrimEnd(padChar).ToString(),
+            FieldAlignment.Center => raw.Trim(padChar).ToString(),
+            FieldAlignment.None => raw.ToString(),
+            _ => raw.TrimEnd(padChar).ToString()
+        };
     }
 
     private static PropertyInfo ExtractPropertyInfo<TProperty>(Expression<Func<T, TProperty>> expression)

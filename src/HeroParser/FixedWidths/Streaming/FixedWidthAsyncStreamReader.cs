@@ -18,13 +18,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private readonly CountingReadStream countingStream;
     private readonly FixedWidthReadOptions options;
     private readonly bool trackLineNumbers;
+    private readonly byte[] configuredPreamble;
     private Encoding activeEncoding;
     private Decoder decoder;
     private char[] buffer;
     private byte[] byteBuffer;
     private int byteOffset;
     private int byteLength;
-    private bool bomChecked;
+    private bool configuredPreambleSettled;
+    private bool detectEncoding;
     private bool streamEof;
     private bool decoderFlushed;
     private int preambleMatched;
@@ -74,10 +76,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         this.options = options;
         trackLineNumbers = options.TrackSourceLineNumbers;
-        // Resolve the decoder before renting pooled arrays so constructor failures
-        // never leak pooled buffers while closing any owned file stream.
+        // Resolve the decoder and snapshot any configured preamble once before renting pooled arrays
+        // so constructor failures never leak pooled buffers and fragmented reads avoid per-chunk allocations.
         activeEncoding = encoding;
         decoder = encoding.GetDecoder();
+        var preambleSpan = encoding.Preamble;
+        configuredPreamble = preambleSpan.IsEmpty ? [] : preambleSpan.ToArray();
         // Use shared pools for better memory efficiency - arrays are always cleared on return.
         charPool = ArrayPool<char>.Shared;
         bytePool = ArrayPool<byte>.Shared;
@@ -95,7 +99,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
         byteOffset = 0;
         byteLength = 0;
-        bomChecked = false;
+        configuredPreambleSettled = configuredPreamble.Length == 0;
+        detectEncoding = true;
         streamEof = false;
         decoderFlushed = false;
         preambleMatched = 0;
@@ -506,7 +511,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         while (true)
         {
-            if (!bomChecked)
+            if (!configuredPreambleSettled)
             {
                 if (byteOffset == byteLength && !streamEof)
                 {
@@ -516,16 +521,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     if (firstRead == 0)
                     {
                         streamEof = true;
-                        bomChecked = true;
+                        configuredPreambleSettled = true;
+                        detectEncoding = false;
                         continue;
                     }
 
                     byteLength = firstRead;
                 }
 
-                int configuredPreambleLength = activeEncoding.Preamble.Length;
-                bool prefixMatches = configuredPreambleLength > 0 && MatchConfiguredPreambleIncrementally();
-                while (prefixMatches && preambleMatched < configuredPreambleLength && !streamEof)
+                bool prefixMatches = MatchConfiguredPreambleIncrementally();
+                while (prefixMatches && preambleMatched < configuredPreamble.Length && !streamEof)
                 {
                     if (byteOffset > 0)
                     {
@@ -553,16 +558,21 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     prefixMatches = MatchConfiguredPreambleIncrementally();
                 }
 
-                if (configuredPreambleLength > 0 && prefixMatches && preambleMatched == configuredPreambleLength)
+                configuredPreambleSettled = true;
+                if (prefixMatches && preambleMatched == configuredPreamble.Length)
                 {
-                    byteOffset += configuredPreambleLength;
+                    byteOffset += configuredPreamble.Length;
+                    detectEncoding = false;
+                }
+                else if (prefixMatches)
+                {
+                    // EOF arrived mid-preamble; keep the configured decoder so EOF flushing runs its fallback.
+                    detectEncoding = false;
                 }
                 else
                 {
                     DetectStandardBom();
                 }
-
-                bomChecked = true;
             }
 
             if (byteOffset < byteLength)
@@ -654,16 +664,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     return;
                 }
 
-                // Avoid Decoder.Convert(emptySpan) because custom Encoding subclasses using DefaultDecoder throw ArgumentException.
-                int flushCharCount = decoder.GetCharCount(byteBuffer, 0, 0, flush: true);
-                if (flushCharCount == 0)
-                {
-                    decoderFlushed = true;
-                    endOfStream = true;
-                    return;
-                }
-
-                while (buffer.Length - length < flushCharCount)
+                // Avoid GetCharCount(..., flush: true) + GetChars(..., flush: true) so custom DecoderFallbacks
+                // execute only once at EOF; reserve up to GetMaxCharCount(0) and flush once directly.
+                int maxFlushChars = activeEncoding.GetMaxCharCount(0);
+                while (buffer.Length - length < maxFlushChars)
                 {
                     GrowCharBuffer();
                 }
@@ -689,6 +693,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
 
             byteLength = read;
+            if (detectEncoding)
+            {
+                DetectStandardBom();
+            }
         }
     }
 
@@ -712,7 +720,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private bool MatchConfiguredPreambleIncrementally()
     {
-        var configuredPreamble = activeEncoding.Preamble;
         int available = byteLength - byteOffset;
         int remainingToCompare = Math.Min(available, configuredPreamble.Length) - preambleMatched;
         if (remainingToCompare <= 0)
@@ -721,7 +728,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
 
         ReadOnlySpan<byte> bufferedSlice = byteBuffer.AsSpan(byteOffset + preambleMatched, remainingToCompare);
-        ReadOnlySpan<byte> expectedSlice = configuredPreamble.Slice(preambleMatched, remainingToCompare);
+        ReadOnlySpan<byte> expectedSlice = configuredPreamble.AsSpan(preambleMatched, remainingToCompare);
         if (!bufferedSlice.SequenceEqual(expectedSlice))
         {
             return false;
@@ -733,41 +740,64 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private void DetectStandardBom()
     {
-        var available = byteBuffer.AsSpan(byteOffset, byteLength - byteOffset);
-
-        if (available.Length >= 4 && available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00 && available[3] == 0x00)
+        int count = byteLength - byteOffset;
+        if (count < 2)
         {
-            SwitchEncoding(Encoding.UTF32);
-            byteOffset += 4;
+            // Like StreamReader.DetectEncoding(), keep detection armed across a 1-byte read without blocking.
             return;
         }
 
-        if (available.Length >= 4 && available[0] == 0x00 && available[1] == 0x00 && available[2] == 0xFE && available[3] == 0xFF)
-        {
-            SwitchEncoding(new UTF32Encoding(bigEndian: true, byteOrderMark: true));
-            byteOffset += 4;
-            return;
-        }
+        var available = byteBuffer.AsSpan(byteOffset, count);
 
-        if (available.Length >= 3 && available[0] == 0xEF && available[1] == 0xBB && available[2] == 0xBF)
-        {
-            SwitchEncoding(Encoding.UTF8);
-            byteOffset += 3;
-            return;
-        }
-
-        if (available.Length >= 2 && available[0] == 0xFF && available[1] == 0xFE)
-        {
-            SwitchEncoding(Encoding.Unicode);
-            byteOffset += 2;
-            return;
-        }
-
-        if (available.Length >= 2 && available[0] == 0xFE && available[1] == 0xFF)
+        if (available[0] == 0xFE && available[1] == 0xFF)
         {
             SwitchEncoding(Encoding.BigEndianUnicode);
             byteOffset += 2;
+            detectEncoding = false;
+            return;
         }
+
+        if (available[0] == 0xFF && available[1] == 0xFE)
+        {
+            if (count >= 4 && available[2] == 0x00 && available[3] == 0x00)
+            {
+                SwitchEncoding(Encoding.UTF32);
+                byteOffset += 4;
+            }
+            else
+            {
+                SwitchEncoding(Encoding.Unicode);
+                byteOffset += 2;
+            }
+
+            detectEncoding = false;
+            return;
+        }
+
+        if (count >= 3 && available[0] == 0xEF && available[1] == 0xBB && available[2] == 0xBF)
+        {
+            SwitchEncoding(Encoding.UTF8);
+            byteOffset += 3;
+            detectEncoding = false;
+            return;
+        }
+
+        if (count >= 4 && available[0] == 0x00 && available[1] == 0x00 && available[2] == 0xFE && available[3] == 0xFF)
+        {
+            SwitchEncoding(new UTF32Encoding(bigEndian: true, byteOrderMark: true));
+            byteOffset += 4;
+            detectEncoding = false;
+            return;
+        }
+
+        if (count == 2)
+        {
+            // Match StreamReader.DetectEncoding(): decode unrecognized 2-byte chunks immediately
+            // while keeping detection armed on the following read.
+            return;
+        }
+
+        detectEncoding = false;
     }
 
     private void GrowByteBuffer()

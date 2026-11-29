@@ -12,7 +12,7 @@ namespace HeroParser.Tests;
 /// </summary>
 public class CsvPipeSlabAndLimitTests
 {
-    [Fact]
+    [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task ReadFromPipeReader_ClonedRowsAcrossHeaderWidths_PreserveAllColumns()
     {
@@ -96,7 +96,7 @@ public class CsvPipeSlabAndLimitTests
         Assert.Equal(CsvErrorCode.InvalidOptions, ex.ErrorCode);
     }
 
-    [Theory]
+    [Theory(Timeout = 15_000)]
     [InlineData(true)]
     [InlineData(false)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]

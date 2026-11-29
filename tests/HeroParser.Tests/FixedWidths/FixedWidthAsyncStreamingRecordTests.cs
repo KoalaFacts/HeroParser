@@ -339,6 +339,46 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         Assert.False(await reader.MoveNextAsync(ct));
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_ShortFirstReadThenUtf8Bom_DetectsBomOnSecondRead()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var multiChunk = new MultiChunkReadStream(
+            [(byte)'A'],
+            [0xEF, 0xBB, 0xBF, (byte)'B', (byte)'\n']);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(multiChunk, encoding: Encoding.Latin1, leaveOpen: true);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("AB", reader.Current.RawRecord.ToString());
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_IncompleteConfiguredPreambleAtEof_FlushesOriginalDecoder()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var ms = new MemoryStream([0xFF, 0xFE], writable: false);
+        var strictUtf32 = new UTF32Encoding(bigEndian: false, byteOrderMark: true, throwOnInvalidCharacters: true);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(ms, encoding: strictUtf32, leaveOpen: true);
+
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () => await reader.MoveNextAsync(ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_IncompleteUtf8AtEof_InvokesFallbackOnce()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var fallback = new CountingDecoderFallback();
+        var encoding = Encoding.GetEncoding(Encoding.UTF8.CodePage, EncoderFallback.ReplacementFallback, fallback);
+        using var ms = new MemoryStream([(byte)'A', 0xC3], writable: false);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(ms, encoding: encoding, leaveOpen: true);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("A?", reader.Current.RawRecord.ToString());
+        Assert.False(await reader.MoveNextAsync(ct));
+        Assert.Equal(1, fallback.FallbackCalls);
+    }
+
     [Fact]
     public void CreateAsyncStreamReader_UnreadableStream_ThrowsArgumentExceptionAtConstruction()
     {
@@ -419,7 +459,6 @@ public sealed class FixedWidthAsyncStreamingRecordTests
 
     private sealed class LongPreambleAsciiEncoding(byte[] preamble) : Encoding
     {
-        public override ReadOnlySpan<byte> Preamble => preamble;
         public override byte[] GetPreamble() => [.. preamble];
         public override int GetByteCount(char[] chars, int index, int count) => ASCII.GetByteCount(chars, index, count);
         public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
@@ -429,6 +468,65 @@ public sealed class FixedWidthAsyncStreamingRecordTests
             => ASCII.GetChars(bytes, byteIndex, byteCount, chars, charIndex);
         public override int GetMaxByteCount(int charCount) => ASCII.GetMaxByteCount(charCount);
         public override int GetMaxCharCount(int byteCount) => ASCII.GetMaxCharCount(byteCount);
+    }
+
+    private sealed class CountingDecoderFallback : DecoderFallback
+    {
+        public int FallbackCalls { get; private set; }
+        public override int MaxCharCount => 1;
+
+        public override DecoderFallbackBuffer CreateFallbackBuffer() => new Buffer(this);
+
+        private sealed class Buffer(CountingDecoderFallback owner) : DecoderFallbackBuffer
+        {
+            private bool hasChar;
+
+            public override int Remaining => hasChar ? 1 : 0;
+
+            public override bool Fallback(byte[] bytesUnknown, int index)
+            {
+                owner.FallbackCalls++;
+                hasChar = true;
+                return true;
+            }
+
+            public override char GetNextChar()
+            {
+                if (!hasChar)
+                    return '\0';
+                hasChar = false;
+                return '?';
+            }
+
+            public override bool MovePrevious() => false;
+            public override void Reset() => hasChar = false;
+        }
+    }
+
+    private sealed class MultiChunkReadStream(params byte[][] chunks) : Stream
+    {
+        private int index;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (index >= chunks.Length)
+                return ValueTask.FromResult(0);
+
+            byte[] chunk = chunks[index++];
+            chunk.CopyTo(buffer);
+            return ValueTask.FromResult(chunk.Length);
+        }
     }
 
     private sealed class WriteOnlyStream : Stream

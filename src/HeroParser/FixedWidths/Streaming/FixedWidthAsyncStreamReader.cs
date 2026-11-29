@@ -525,24 +525,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         {
             if (stagedOffset < stagedLength)
             {
-                int stagedCapacity = Math.Min(buffer.Length, maxBufferSize);
-                int availableForStaged = stagedCapacity - length;
-                if (availableForStaged == 0)
-                {
-                    GrowCharBuffer();
-                    continue;
-                }
-
-                int toCopy = Math.Min(stagedLength - stagedOffset, availableForStaged);
-                stagedChars.AsSpan(stagedOffset, toCopy).CopyTo(buffer.AsSpan(length));
-                stagedOffset += toCopy;
-                length += toCopy;
-                if (stagedOffset == stagedLength)
-                {
-                    stagedOffset = 0;
-                    stagedLength = 0;
-                }
-
+                CopyStagedToBuffer(Math.Min(buffer.Length, maxBufferSize));
                 return;
             }
 
@@ -631,19 +614,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         continue;
                     }
 
-                    if (stagedChars is null || stagedChars.Length < maxCharsNeeded)
-                    {
-                        if (stagedChars is { } previousStaged)
-                        {
-                            stagedChars = null;
-                            ReturnBuffer(previousStaged);
-                        }
-
-                        stagedChars = RentBuffer(maxCharsNeeded);
-                    }
+                    EnsureStagedBuffer(maxCharsNeeded);
 
                     bool isFinalSliceAtCap = streamEof;
-                    int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars, 0, flush: isFinalSliceAtCap);
+                    int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars!, 0, flush: isFinalSliceAtCap);
                     byteOffset += availableBytes;
                     if (isFinalSliceAtCap)
                     {
@@ -657,21 +631,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
                     stagedOffset = 0;
                     stagedLength = decoded;
-                    if (availableChars == 0)
-                    {
-                        GrowCharBuffer();
-                    }
-
-                    int toCopy = Math.Min(decoded, availableChars);
-                    stagedChars.AsSpan(0, toCopy).CopyTo(buffer.AsSpan(length));
-                    stagedOffset = toCopy;
-                    length += toCopy;
-                    if (stagedOffset == stagedLength)
-                    {
-                        stagedOffset = 0;
-                        stagedLength = 0;
-                    }
-
+                    CopyStagedToBuffer(charCapacity);
                     return;
                 }
 
@@ -701,46 +661,34 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
 
                 // Avoid GetCharCount(..., flush: true) + GetChars(..., flush: true) so custom DecoderFallbacks
-                // execute only once at EOF; when remaining capacity is below the worst-case flush bound, flush
-                // into scratch first so records at/near the cap are only rejected when actual output overflows.
-                int maxFlushChars = activeEncoding.GetMaxCharCount(0);
+                // execute only once at EOF. Reserve enough space for multi-unit EOF flushes (e.g. UTF-16LE
+                // pending high surrogate + odd byte) and stage EOF output across record boundaries near cap.
+                int maxFlushChars = Math.Max(activeEncoding.GetMaxCharCount(2), activeEncoding.GetMaxCharCount(0) * 2);
                 int charCapacity = Math.Min(buffer.Length, maxBufferSize);
-                int flushedChars;
                 if (charCapacity - length >= maxFlushChars)
                 {
-                    flushedChars = decoder.GetChars(byteBuffer, 0, 0, buffer, length, flush: true);
+                    int flushedChars = decoder.GetChars(byteBuffer, 0, 0, buffer, length, flush: true);
                     length += flushedChars;
+                    decoderFlushed = true;
+                    if (flushedChars == 0)
+                    {
+                        endOfStream = true;
+                    }
                 }
                 else
                 {
-                    char[] scratch = maxFlushChars > 0 ? charPool.Rent(maxFlushChars) : [];
-                    try
+                    EnsureStagedBuffer(maxFlushChars);
+                    int flushedChars = decoder.GetChars(byteBuffer, 0, 0, stagedChars!, 0, flush: true);
+                    decoderFlushed = true;
+                    if (flushedChars == 0)
                     {
-                        flushedChars = decoder.GetChars(byteBuffer, 0, 0, scratch, 0, flush: true);
-                        while (Math.Min(buffer.Length, maxBufferSize) - length < flushedChars)
-                        {
-                            GrowCharBuffer();
-                        }
-
-                        if (flushedChars > 0)
-                        {
-                            scratch.AsSpan(0, flushedChars).CopyTo(buffer.AsSpan(length));
-                            length += flushedChars;
-                        }
+                        endOfStream = true;
+                        return;
                     }
-                    finally
-                    {
-                        if (scratch.Length > 0)
-                        {
-                            charPool.Return(scratch, clearArray: true);
-                        }
-                    }
-                }
 
-                decoderFlushed = true;
-                if (flushedChars == 0)
-                {
-                    endOfStream = true;
+                    stagedOffset = 0;
+                    stagedLength = flushedChars;
+                    CopyStagedToBuffer(charCapacity);
                 }
 
                 return;
@@ -760,6 +708,42 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             {
                 DetectStandardBom();
             }
+        }
+    }
+
+    private void EnsureStagedBuffer(int requiredChars)
+    {
+        if (stagedChars is not null && stagedChars.Length >= requiredChars)
+        {
+            return;
+        }
+
+        if (stagedChars is { } previousStaged)
+        {
+            stagedChars = null;
+            ReturnBuffer(previousStaged);
+        }
+
+        stagedChars = RentBuffer(requiredChars);
+    }
+
+    private void CopyStagedToBuffer(int charCapacity)
+    {
+        int availableChars = charCapacity - length;
+        if (availableChars == 0)
+        {
+            GrowCharBuffer();
+            availableChars = Math.Min(buffer.Length, maxBufferSize) - length;
+        }
+
+        int toCopy = Math.Min(stagedLength - stagedOffset, availableChars);
+        stagedChars.AsSpan(stagedOffset, toCopy).CopyTo(buffer.AsSpan(length));
+        stagedOffset += toCopy;
+        length += toCopy;
+        if (stagedOffset == stagedLength)
+        {
+            stagedOffset = 0;
+            stagedLength = 0;
         }
     }
 

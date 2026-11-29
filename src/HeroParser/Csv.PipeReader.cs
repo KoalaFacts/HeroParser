@@ -207,7 +207,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                     owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
                     core.SetResult(true);
                 }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
+                catch (Exception ex) when (ex is not StackOverflowException)
                 {
                     moveNextAwaiter = default;
                     core.SetException(ex);

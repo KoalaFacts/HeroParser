@@ -129,6 +129,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
         private ValueTask<bool> MoveNextSlow()
         {
+            ExecutionContext? savedContext = ExecutionContext.Capture();
             try
             {
                 if (!validated)
@@ -171,15 +172,26 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
             catch (OperationCanceledException oce)
             {
-                return ValueTask.FromCanceled<bool>(
-                    oce.CancellationToken.IsCancellationRequested
-                        ? oce.CancellationToken
-                        : new CancellationToken(canceled: true));
+                return FromCanceledException(oce);
             }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
+            catch (Exception ex) when (ex is not StackOverflowException)
             {
                 return ValueTask.FromException<bool>(ex);
             }
+            finally
+            {
+                if (savedContext is not null && !ReferenceEquals(savedContext, ExecutionContext.Capture()))
+                {
+                    ExecutionContext.Restore(savedContext);
+                }
+            }
+        }
+
+        private static ValueTask<bool> FromCanceledException(OperationCanceledException oce)
+        {
+            var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+            builder.SetException(oce);
+            return builder.Task;
         }
 
         private void ProcessReadResult(ReadResult result)
@@ -309,7 +321,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                         owner.ProcessReadResult(nextRead.Result);
                     }
                 }
-                catch (Exception ex) when (ex is not OutOfMemoryException)
+                catch (Exception ex) when (ex is not StackOverflowException)
                 {
                     readAwaiter = default;
                     pendingException = ex;

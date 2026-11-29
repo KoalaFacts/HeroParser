@@ -279,33 +279,100 @@ public class FixedWidthAndJsonlPipeAllocationTests
     public async Task PipeReaders_PreSignaledCancelPendingRead_ReturnsCanceledTask()
     {
         var ct = TestContext.Current.CancellationToken;
+        using var activeCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var suppliedToken = activeCts.Token;
 
         var preCanceledSeq = Csv.CreatePipeSequenceReader(new PreCanceledPipeReader());
         await using (preCanceledSeq)
         {
-            Task<bool> task = preCanceledSeq.MoveNextAsync(ct).AsTask();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Task<bool> task = preCanceledSeq.MoveNextAsync(suppliedToken).AsTask();
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await task.WaitAsync(TimeSpan.FromSeconds(5), ct));
             Assert.True(task.IsCanceled);
+            Assert.Equal(suppliedToken, ex.CancellationToken);
+            Assert.Contains("underlying PipeReader read was canceled", ex.Message, StringComparison.Ordinal);
         }
 
-        await using (var csvEnum = Csv.ReadFromPipeReaderAsync(new PreCanceledPipeReader(), cancellationToken: ct).GetAsyncEnumerator(ct))
+        await using (var csvEnum = Csv.ReadFromPipeReaderAsync(new PreCanceledPipeReader(), cancellationToken: suppliedToken).GetAsyncEnumerator(suppliedToken))
         {
             Task<bool> task = csvEnum.MoveNextAsync().AsTask();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await task.WaitAsync(TimeSpan.FromSeconds(5), ct));
             Assert.True(task.IsCanceled);
+            Assert.Equal(suppliedToken, ex.CancellationToken);
         }
 
-        await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(new PreCanceledPipeReader(), cancellationToken: ct).GetAsyncEnumerator(ct))
+        await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(new PreCanceledPipeReader(), cancellationToken: suppliedToken).GetAsyncEnumerator(suppliedToken))
         {
             Task<bool> task = fwEnum.MoveNextAsync().AsTask();
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            var ex = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await task.WaitAsync(TimeSpan.FromSeconds(5), ct));
             Assert.True(task.IsCanceled);
+            Assert.Equal(suppliedToken, ex.CancellationToken);
         }
 
-        await using var jsonlEnum = Jsonl.ReadLinesAsync(new PreCanceledPipeReader(), cancellationToken: ct).GetAsyncEnumerator(ct);
+        await using var jsonlEnum = Jsonl.ReadLinesAsync(new PreCanceledPipeReader(), cancellationToken: suppliedToken).GetAsyncEnumerator(suppliedToken);
         Task<bool> jsonlTask = jsonlEnum.MoveNextAsync().AsTask();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await jsonlTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        var jsonlEx = await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await jsonlTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.True(jsonlTask.IsCanceled);
+        Assert.Equal(suppliedToken, jsonlEx.CancellationToken);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_PendingReadFaultsWithOutOfMemoryException_PropagatesWithoutHanging()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var csvPipe = new SuspendedFaultingPipeReader(ct);
+        await using (var csvEnum = Csv.ReadFromPipeReaderAsync(csvPipe, cancellationToken: ct).GetAsyncEnumerator(ct))
+        {
+            Task<bool> task = csvEnum.MoveNextAsync().AsTask();
+            csvPipe.FaultOnThreadPool(new OutOfMemoryException("synthetic-csv-oom"));
+            var ex = await Assert.ThrowsAsync<OutOfMemoryException>(async () => await task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("synthetic-csv-oom", ex.Message);
+        }
+
+        var fwPipe = new SuspendedFaultingPipeReader(ct);
+        await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(fwPipe, cancellationToken: ct).GetAsyncEnumerator(ct))
+        {
+            Task<bool> task = fwEnum.MoveNextAsync().AsTask();
+            fwPipe.FaultOnThreadPool(new OutOfMemoryException("synthetic-fw-oom"));
+            var ex = await Assert.ThrowsAsync<OutOfMemoryException>(async () => await task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("synthetic-fw-oom", ex.Message);
+        }
+
+        var jsonlPipe = new SuspendedFaultingPipeReader(ct);
+        await using var jsonlEnum = Jsonl.ReadLinesAsync(jsonlPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+        Task<bool> jsonlTask = jsonlEnum.MoveNextAsync().AsTask();
+        jsonlPipe.FaultOnThreadPool(new OutOfMemoryException("synthetic-jsonl-oom"));
+        var jsonlEx = await Assert.ThrowsAsync<OutOfMemoryException>(async () => await jsonlTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("synthetic-jsonl-oom", jsonlEx.Message);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_SyncRefillAsyncLocalMutation_DoesNotLeakToCaller()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?> { Value = "caller-csv" };
+        var csvReader = new MutatingSyncPipeReader(ambient, Encoding.UTF8.GetBytes("a,b\n"));
+        await using (var csvEnum = Csv.ReadFromPipeReaderAsync(csvReader, cancellationToken: ct).GetAsyncEnumerator(ct))
+        {
+            Assert.True(await csvEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("caller-csv", ambient.Value);
+        }
+
+        ambient.Value = "caller-fw";
+        var fwReader = new MutatingSyncPipeReader(ambient, Encoding.UTF8.GetBytes("ALICE\n"));
+        await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(fwReader, cancellationToken: ct).GetAsyncEnumerator(ct))
+        {
+            Assert.True(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("caller-fw", ambient.Value);
+        }
+
+        ambient.Value = "caller-jsonl";
+        var jsonlReader = new MutatingSyncPipeReader(ambient, Encoding.UTF8.GetBytes("{\"id\":1}\n"));
+        await using var jsonlEnum = Jsonl.ReadLinesAsync(jsonlReader, cancellationToken: ct).GetAsyncEnumerator(ct);
+        Assert.True(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("caller-jsonl", ambient.Value);
     }
 
     private sealed class CrossThreadTwoChunkPipeReader(byte[] chunk1, byte[] chunk2, CancellationToken testCt)
@@ -493,6 +560,72 @@ public class FixedWidthAndJsonlPipeAllocationTests
 
         public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
             => ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: true, isCompleted: false));
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+    }
+
+    private sealed class SuspendedFaultingPipeReader(CancellationToken testCt)
+        : PipeReader, IValueTaskSource<ReadResult>
+    {
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+
+        public void FaultOnThreadPool(Exception exception)
+        {
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(5, testCt).ConfigureAwait(false);
+                core.SetException(exception);
+            }, testCt);
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            core.Reset();
+            return new ValueTask<ReadResult>(this, core.Version);
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+        public ReadResult GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => core.OnCompleted(continuation, state, token, flags);
+    }
+
+    private sealed class MutatingSyncPipeReader(AsyncLocal<string?> ambient, byte[] payload) : PipeReader
+    {
+        private bool served;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ambient.Value = "mutated-by-reader";
+            if (!served)
+            {
+                served = true;
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
 
         public override void AdvanceTo(SequencePosition consumed) { }
         public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }

@@ -601,6 +601,39 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_AtBufferCap_EofUtf16TwoReplacementsThrowsParseError_AndNewlineSplitFallbackYieldsBothRows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Pass B P2: 4,095 chars + UTF-16LE high surrogate + odd byte emits 2 replacement chars at EOF -> ParseError, not ArgumentException.
+        byte[] utf16Prefix = Encoding.Unicode.GetBytes(new string('a', 4095));
+        byte[] utf16Payload = [.. utf16Prefix, 0x00, 0xD8, 0x61];
+        using (var ms = new MemoryStream(utf16Payload, writable: false))
+        await using (var reader = new FixedWidthAsyncStreamReader(
+            ms, FixedWidthReadOptions.Default, Encoding.Unicode, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096))
+        {
+            var ex = await Assert.ThrowsAsync<FixedWidthException>(async () => await reader.MoveNextAsync(ct));
+            Assert.Equal(FixedWidthErrorCode.ParseError, ex.ErrorCode);
+        }
+
+        // Pass A P2: 4,095 chars + incomplete UTF-8 with "\nX" fallback stages EOF output across row boundaries at cap.
+        var newlineSplitEncoding = Encoding.GetEncoding(
+            Encoding.UTF8.CodePage,
+            EncoderFallback.ReplacementFallback,
+            new DecoderReplacementFallback("\nX"));
+        byte[] splitPayload = [.. Encoding.UTF8.GetBytes(new string('a', 4095)), 0xC3];
+        using var splitMs = new MemoryStream(splitPayload, writable: false);
+        await using var splitReader = new FixedWidthAsyncStreamReader(
+            splitMs, FixedWidthReadOptions.Default, newlineSplitEncoding, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096);
+
+        Assert.True(await splitReader.MoveNextAsync(ct));
+        Assert.Equal(new string('a', 4095), splitReader.Current.RawRecord.ToString());
+        Assert.True(await splitReader.MoveNextAsync(ct));
+        Assert.Equal("X", splitReader.Current.RawRecord.ToString());
+        Assert.False(await splitReader.MoveNextAsync(ct));
+    }
+
     [GenerateBinder]
     public sealed class LongLineRecord
     {

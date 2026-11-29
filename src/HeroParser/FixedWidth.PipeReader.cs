@@ -309,15 +309,28 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     Current = sequenceReader.CreateBorrowedCurrentRow(ref rentedRowBuffer);
                     return ValueTask.FromResult(true);
                 }
+                catch (OperationCanceledException oce)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        return DisposeAndRethrowAsync(oce);
+                    }
+
+                    var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+                    builder.SetException(oce);
+                    return builder.Task;
+                }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    return ex is OperationCanceledException or FixedWidthException or IOException
+                    return ex is FixedWidthException or IOException
                         ? DisposeAndRethrowAsync(ex)
                         : ValueTask.FromException<bool>(ex);
                 }
             }
 
-            return DisposeOnTerminalFailureAsync(moveNextTask);
+            return moveNextTask.IsFaulted || cancellationToken.IsCancellationRequested
+                ? DisposeOnTerminalFailureAsync(moveNextTask)
+                : moveNextTask;
         }
 
         private ValueTask<bool> CompleteReaderInIsolatedScope(CancellationToken cancelToken)
@@ -376,7 +389,8 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             {
                 return await failedTask.ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is OperationCanceledException or FixedWidthException or IOException)
+            catch (Exception ex) when (ex is FixedWidthException or IOException ||
+                (ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
             {
                 try
                 {
@@ -463,7 +477,8 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
                 if (failure is not null)
                 {
-                    if (failure is OperationCanceledException or FixedWidthException or IOException)
+                    if (failure is FixedWidthException or IOException ||
+                        (failure is OperationCanceledException && owner.cancellationToken.IsCancellationRequested))
                     {
                         ValueTask disposeTask = owner.CompleteReaderOnTerminal();
                         if (disposeTask.IsCompleted)

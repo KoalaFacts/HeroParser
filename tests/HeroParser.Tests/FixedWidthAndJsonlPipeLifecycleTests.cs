@@ -155,6 +155,69 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidth_ReadFromPipeReader_CancelPendingRead_RemainsRetryableOnSyncAndAsyncPaths()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Synchronous ReadAsync with pre-signaled CancelPendingRead() preserves unread bytes for retry.
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("ROW1\n"u8.ToArray(), ct);
+            pipe.Reader.CancelPendingRead();
+
+            try
+            {
+                await using var enumerator = FixedWidth
+                    .ReadFromPipeReaderAsync(pipe.Reader, cancellationToken: ct)
+                    .GetAsyncEnumerator(ct);
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                    await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("ROW1", enumerator.Current.ToDecodedString());
+
+                await pipe.Writer.CompleteAsync();
+                Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+            finally
+            {
+                await pipe.Writer.CompleteAsync();
+            }
+        }
+
+        // 2. Suspended async ReadAsync interrupted by CancelPendingRead() remains retryable when data arrives.
+        {
+            var pipe = new Pipe();
+            try
+            {
+                await using var enumerator = FixedWidth
+                    .ReadFromPipeReaderAsync(pipe.Reader, cancellationToken: ct)
+                    .GetAsyncEnumerator(ct);
+
+                ValueTask<bool> pending = enumerator.MoveNextAsync();
+                Assert.False(pending.IsCompleted);
+
+                pipe.Reader.CancelPendingRead();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                    await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                await pipe.Writer.WriteAsync("ROW2\n"u8.ToArray(), ct);
+                await pipe.Writer.CompleteAsync();
+
+                Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("ROW2", enumerator.Current.ToDecodedString());
+                Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+            finally
+            {
+                await pipe.Writer.CompleteAsync();
+            }
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task PipeReaders_TerminalReadFailure_CompletesPipeReaderAndUnblocksBackpressuredWriterBeforeMoveNextThrows()
     {
         var ct = TestContext.Current.CancellationToken;

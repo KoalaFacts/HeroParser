@@ -1119,6 +1119,58 @@ public class FixedWidthPipeReaderParsingTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_FixedLengthWithDecoderOnlyEncodingAndNonAsciiComment_ReadsRecords()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = [(byte)'A', 0xE9];
+        var encoding = new DecoderOnlyLatin1TestEncoding();
+
+        var options = new FixedWidthReadOptions
+        {
+            RecordLength = 2,
+            CommentCharacter = 'ø'
+        };
+
+        var staticRows = new List<string?>();
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(payload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                pipe.Reader,
+                options,
+                encoding,
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                staticRows.Add(record.Name);
+            }
+        }
+
+        Assert.Equal(["Aé"], staticRows);
+
+        var builderRows = new List<string?>();
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(payload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await foreach (var record in FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithRecordLength(2)
+                .WithCommentCharacter('ø')
+                .WithEncoding(encoding)
+                .FromPipeReaderAsync(pipe.Reader, ct)
+                .WithCancellation(ct))
+            {
+                builderRows.Add(record.Name);
+            }
+        }
+
+        Assert.Equal(["Aé"], builderRows);
+    }
+
     private sealed class PreambleSegment : ReadOnlySequenceSegment<byte>
     {
         public PreambleSegment(ReadOnlyMemory<byte> memory, long runningIndex)

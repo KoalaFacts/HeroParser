@@ -15,6 +15,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private readonly FixedWidthReadOptions options;
     private readonly Encoding? encoding;
     private readonly byte[]? commentPrefix;
+    private readonly bool decodeCommentFallback;
     private readonly bool trackSourceLineNumbers;
     private readonly byte[]? nonUtf8Bom;
     private PipePendingRead<FixedWidthPipeSequenceReader>? pendingRead;
@@ -60,19 +61,30 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         previousRecordEndedWithCr = false;
         bool isUtf8 = encoding is null || Utf8SpanParser.IsUtf8Encoding(encoding);
         nonUtf8Bom = isUtf8 ? null : ResolveNonUtf8Bom(encoding!);
-        commentPrefix = options.CommentCharacter is { } commentChar && commentChar > 0x7F && !isUtf8
-            ? ResolveCommentPrefix(encoding!, commentChar)
+        commentPrefix = !options.RecordLength.HasValue && options.CommentCharacter is { } commentChar && commentChar > 0x7F && !isUtf8
+            ? ResolveCommentPrefix(encoding!, commentChar, out decodeCommentFallback)
             : null;
     }
 
-    private static byte[] ResolveCommentPrefix(Encoding encoding, char commentChar)
+    private static byte[] ResolveCommentPrefix(Encoding encoding, char commentChar, out bool decodeFallback)
     {
+        decodeFallback = false;
         if (char.IsSurrogate(commentChar))
         {
             return [];
         }
 
-        int maxByteCount = encoding.GetMaxByteCount(1);
+        int maxByteCount;
+        try
+        {
+            maxByteCount = encoding.GetMaxByteCount(1);
+        }
+        catch (NotSupportedException)
+        {
+            decodeFallback = true;
+            return [];
+        }
+
         byte[]? rentedBytes = maxByteCount > 64 ? ArrayPool<byte>.Shared.Rent(maxByteCount) : null;
         try
         {
@@ -85,6 +97,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             }
             catch (EncoderFallbackException)
             {
+                return [];
+            }
+            catch (NotSupportedException)
+            {
+                decodeFallback = true;
                 return [];
             }
 
@@ -110,9 +127,17 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 }
 
                 // Unencodable comment markers may fall back to '?' or replacement chars; require an exact round-trip.
-                return charCount == 1 && decoded[0] == commentChar
-                    ? candidate.ToArray()
-                    : [];
+                if (charCount == 1 && decoded[0] == commentChar)
+                {
+                    return candidate.ToArray();
+                }
+
+                if (commentChar == '\uFFFD')
+                {
+                    decodeFallback = true;
+                }
+
+                return [];
             }
             finally
             {
@@ -732,7 +757,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
         if (commentPrefix.Length == 0)
         {
-            if (commentChar != '\uFFFD' || encoding is null || rowData.IsEmpty)
+            if (!decodeCommentFallback || encoding is null || rowData.IsEmpty)
             {
                 return false;
             }
@@ -746,7 +771,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 Span<char> decoded = rentedChars is not null ? rentedChars.AsSpan() : stackalloc char[64];
                 int charCount = encoding.GetChars(sample, decoded);
-                return charCount > 0 && decoded[0] == '\uFFFD';
+                return charCount > 0 && decoded[0] == commentChar;
             }
             catch (DecoderFallbackException)
             {

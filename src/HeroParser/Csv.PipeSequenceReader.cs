@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using HeroParser.SeparatedValues.Core;
@@ -1231,19 +1232,28 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
     {
         try
         {
+            ExceptionDispatchInfo? releaseFailure = null;
             if (hasBufferedRead)
             {
-                ReleaseBufferedRead(bufferedData.Start);
+                try
+                {
+                    ReleaseBufferedRead(bufferedData.Start);
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    releaseFailure = ExceptionDispatchInfo.Capture(ex);
+                }
             }
 
             ValueTask completeTask = reader.CompleteAsync();
             if (completeTask.IsCompleted)
             {
                 completeTask.GetAwaiter().GetResult();
+                releaseFailure?.Throw();
                 return default;
             }
 
-            return completeTask;
+            return DisposeSlowAsync(completeTask, releaseFailure);
         }
         catch (OperationCanceledException oce)
         {
@@ -1264,6 +1274,12 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 ArrayPool<int>.Shared.Return(rentedEnds, clearArray: false);
             }
         }
+    }
+
+    private static async ValueTask DisposeSlowAsync(ValueTask completeTask, ExceptionDispatchInfo? releaseFailure)
+    {
+        await completeTask.ConfigureAwait(false);
+        releaseFailure?.Throw();
     }
 
     private struct CreateRowScope(CsvPipeSequenceReader owner, byte[]? rentedBuffer) : IAsyncStateMachine

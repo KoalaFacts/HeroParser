@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
@@ -616,19 +617,28 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
     {
         try
         {
+            ExceptionDispatchInfo? releaseFailure = null;
             if (hasBufferedRead)
             {
-                ReleaseBufferedRead(bufferedData.Start, bufferedData.Length);
+                try
+                {
+                    ReleaseBufferedRead(bufferedData.Start, bufferedData.Length);
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    releaseFailure = ExceptionDispatchInfo.Capture(ex);
+                }
             }
 
             ValueTask completeTask = reader.CompleteAsync();
             if (completeTask.IsCompleted)
             {
                 completeTask.GetAwaiter().GetResult();
+                releaseFailure?.Throw();
                 return default;
             }
 
-            return completeTask;
+            return DisposeSlowAsync(completeTask, releaseFailure);
         }
         catch (OperationCanceledException oce)
         {
@@ -640,6 +650,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         {
             return ValueTask.FromException(ex);
         }
+    }
+
+    private static async ValueTask DisposeSlowAsync(ValueTask completeTask, ExceptionDispatchInfo? releaseFailure)
+    {
+        await completeTask.ConfigureAwait(false);
+        releaseFailure?.Throw();
     }
 
     private struct DisposeScope(FixedWidthPipeSequenceReader owner) : IAsyncStateMachine

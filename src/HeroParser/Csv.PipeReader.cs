@@ -274,6 +274,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
 
         private ValueTask DisposeCore()
         {
+            completed = true;
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {

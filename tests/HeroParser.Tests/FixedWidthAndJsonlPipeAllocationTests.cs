@@ -144,8 +144,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
 
         var csvPipe = new CrossThreadTwoChunkPipeReader(
             Encoding.UTF8.GetBytes("alpha,"),
-            Encoding.UTF8.GetBytes("beta\n"),
-            ct);
+            Encoding.UTF8.GetBytes("beta\n"));
         await using (var csvEnum = Csv.ReadFromPipeReaderAsync(csvPipe, cancellationToken: ct).GetAsyncEnumerator(ct))
         {
             Assert.True(await csvEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
@@ -154,10 +153,11 @@ public class FixedWidthAndJsonlPipeAllocationTests
             Assert.False(await csvEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         }
 
+        Assert.True(csvPipe.SuspendedReads >= 2);
+
         var fwPipe = new CrossThreadTwoChunkPipeReader(
             Encoding.UTF8.GetBytes("AL"),
-            Encoding.UTF8.GetBytes("ICE\n"),
-            ct);
+            Encoding.UTF8.GetBytes("ICE\n"));
         await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(fwPipe, cancellationToken: ct).GetAsyncEnumerator(ct))
         {
             Assert.True(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
@@ -165,14 +165,16 @@ public class FixedWidthAndJsonlPipeAllocationTests
             Assert.False(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         }
 
+        Assert.True(fwPipe.SuspendedReads >= 2);
+
         var jsonlPipe = new CrossThreadTwoChunkPipeReader(
             Encoding.UTF8.GetBytes("{\"id\":"),
-            Encoding.UTF8.GetBytes("42}\n"),
-            ct);
+            Encoding.UTF8.GetBytes("42}\n"));
         await using var jsonlEnum = Jsonl.ReadLinesAsync(jsonlPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
         Assert.True(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal("{\"id\":42}", jsonlEnum.Current.ToString());
         Assert.False(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.True(jsonlPipe.SuspendedReads >= 2);
     }
 
     [Fact(Timeout = 15_000)]
@@ -1114,12 +1116,15 @@ public class FixedWidthAndJsonlPipeAllocationTests
         }
     }
 
-    private sealed class CrossThreadTwoChunkPipeReader(byte[] chunk1, byte[] chunk2, CancellationToken testCt)
+    private sealed class CrossThreadTwoChunkPipeReader(byte[] chunk1, byte[] chunk2)
         : PipeReader, IValueTaskSource<ReadResult>
     {
         private ManualResetValueTaskSourceCore<ReadResult> core;
         private int step;
+        private int suspendedReads;
         private readonly byte[] combined = [.. chunk1, .. chunk2];
+
+        public int SuspendedReads => Volatile.Read(ref suspendedReads);
 
         public override bool TryRead(out ReadResult result)
         {
@@ -1131,21 +1136,8 @@ public class FixedWidthAndJsonlPipeAllocationTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             core.Reset();
-            int currentStep = Interlocked.Increment(ref step);
-            short token = core.Version;
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(5, testCt).ConfigureAwait(false);
-                if (currentStep == 1)
-                {
-                    core.SetResult(new ReadResult(new ReadOnlySequence<byte>(chunk1), isCanceled: false, isCompleted: false));
-                }
-                else
-                {
-                    core.SetResult(new ReadResult(new ReadOnlySequence<byte>(combined), isCanceled: false, isCompleted: true));
-                }
-            }, testCt);
-            return new ValueTask<ReadResult>(this, token);
+            Interlocked.Increment(ref step);
+            return new ValueTask<ReadResult>(this, core.Version);
         }
 
         public override void AdvanceTo(SequencePosition consumed) { }
@@ -1154,8 +1146,24 @@ public class FixedWidthAndJsonlPipeAllocationTests
         public override void Complete(Exception? exception = null) { }
         public ReadResult GetResult(short token) => core.GetResult(token);
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => core.OnCompleted(continuation, state, token, flags);
+        {
+            core.OnCompleted(continuation, state, token, flags);
+            int currentStep = Volatile.Read(ref step);
+            Interlocked.Increment(ref suspendedReads);
+            ThreadPool.UnsafeQueueUserWorkItem(_ =>
+            {
+                if (currentStep == 1)
+                {
+                    core.SetResult(new ReadResult(new ReadOnlySequence<byte>(chunk1), isCanceled: false, isCompleted: false));
+                }
+                else
+                {
+                    core.SetResult(new ReadResult(new ReadOnlySequence<byte>(combined), isCanceled: false, isCompleted: true));
+                }
+            }, state: null);
+        }
     }
 
     private sealed class InlineAfterSuspendPipeReader : PipeReader, IValueTaskSource<ReadResult>
@@ -2009,6 +2017,31 @@ public class FixedWidthAndJsonlPipeAllocationTests
             disposeBeforeMoveNext: true,
             ct);
 
+        // Also verify direct CsvPipeSequenceReader.DisposeAsync() isolates caller context on pending CompleteAsync.
+        var directPriorSync = SynchronizationContext.Current;
+        var directOrigSync = new SynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(directOrigSync);
+        try
+        {
+            ambient.Value = "caller-pending-seq-dispose";
+            var seqPipe = new PendingCompleteMutatingPipeReader(ambient, "a,b\n"u8.ToArray());
+            var seqReader = Csv.CreatePipeSequenceReader(seqPipe);
+            Assert.True(await seqReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            ValueTask pendingSeqDispose = seqReader.DisposeAsync();
+            Assert.False(pendingSeqDispose.IsCompleted);
+            Assert.Equal("caller-pending-seq-dispose", ambient.Value);
+            Assert.Same(directOrigSync, SynchronizationContext.Current);
+
+            seqPipe.TriggerComplete();
+            await pendingSeqDispose.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal("caller-pending-seq-dispose", ambient.Value);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(directPriorSync);
+        }
+
         static async Task AssertPendingCompleteIsolatedAsync<T>(
             AsyncLocal<string?> ambientLocal,
             byte[] payload,
@@ -2022,7 +2055,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
             try
             {
                 ambientLocal.Value = "caller-pending-dispose";
-                var pipeReader = new PendingCompleteMutatingPipeReader(ambientLocal, payload, token);
+                var pipeReader = new PendingCompleteMutatingPipeReader(ambientLocal, payload);
 
                 if (disposeBeforeMoveNext)
                 {
@@ -2037,6 +2070,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
                     Assert.False(pendingDispose.IsCompleted);
                     Assert.Equal("caller-pending-dispose", ambientLocal.Value);
                     Assert.Same(origSync, SynchronizationContext.Current);
+                    pipeReader.TriggerComplete();
                     await pendingDispose.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
                 }
                 else
@@ -2052,6 +2086,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
                         Assert.False(pendingDispose.IsCompleted);
                         Assert.Equal("caller-pending-dispose", ambientLocal.Value);
                         Assert.Same(origSync, SynchronizationContext.Current);
+                        pipeReader.TriggerComplete();
                         await pendingDispose.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
                     }
                 }
@@ -2063,6 +2098,50 @@ public class FixedWidthAndJsonlPipeAllocationTests
                 SynchronizationContext.SetSynchronizationContext(priorSync);
             }
         }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_ThrowingAdvanceToOnDispose_StillCompletesPipeReader()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var csvPipe = new ThrowingAdvanceOnDisposePipeReader("a,b\n1,2\n"u8.ToArray());
+        var csvReader = Csv.CreatePipeSequenceReader(csvPipe);
+        Assert.True(await csvReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        csvPipe.ThrowOnAdvanceTo = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await csvReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal(1, csvPipe.CompleteCalls);
+
+        var fwPipe = new ThrowingAdvanceOnDisposePipeReader("ROW1\nROW2\n"u8.ToArray());
+        var fwEnum = FixedWidth.ReadFromPipeReaderAsync(fwPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+        Assert.True(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        fwPipe.ThrowOnAdvanceTo = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await fwEnum.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal(1, fwPipe.CompleteCalls);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_DisposedFreshEnumerator_DoesNotStartReading()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var csvPipe = new Pipe();
+        await csvPipe.Writer.WriteAsync("a\n"u8.ToArray(), ct);
+        await csvPipe.Writer.CompleteAsync();
+        var csvEnum = Csv.ReadFromPipeReaderAsync(csvPipe.Reader, cancellationToken: ct).GetAsyncEnumerator(ct);
+        await csvEnum.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(await csvEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        var fwPipe = new Pipe();
+        await fwPipe.Writer.WriteAsync("A\n"u8.ToArray(), ct);
+        await fwPipe.Writer.CompleteAsync();
+        var fwEnum = FixedWidth.ReadFromPipeReaderAsync(fwPipe.Reader, cancellationToken: ct).GetAsyncEnumerator(ct);
+        await fwEnum.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
     }
 
     [Fact(Timeout = 15_000)]
@@ -2092,10 +2171,56 @@ public class FixedWidthAndJsonlPipeAllocationTests
         Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
     }
 
+    private sealed class ThrowingAdvanceOnDisposePipeReader(byte[] payload) : PipeReader
+    {
+        private bool served;
+        private int completeCalls;
+
+        public bool ThrowOnAdvanceTo { get; set; }
+        public int CompleteCalls => Volatile.Read(ref completeCalls);
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!served)
+            {
+                served = true;
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: false));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            if (ThrowOnAdvanceTo)
+            {
+                throw new InvalidOperationException("AdvanceTo failed");
+            }
+        }
+
+        public override void CancelPendingRead() { }
+
+        public override void Complete(Exception? exception = null) => Interlocked.Increment(ref completeCalls);
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            Interlocked.Increment(ref completeCalls);
+            return default;
+        }
+    }
+
     private sealed class PendingCompleteMutatingPipeReader(
         AsyncLocal<string?> ambient,
-        byte[] payload,
-        CancellationToken testCt)
+        byte[] payload)
         : PipeReader, IValueTaskSource
     {
         private ManualResetValueTaskSourceCore<bool> completeCore;
@@ -2127,14 +2252,10 @@ public class FixedWidthAndJsonlPipeAllocationTests
         public override ValueTask CompleteAsync(Exception? exception = null)
         {
             completeCore.Reset();
-            short token = completeCore.Version;
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(10, testCt).ConfigureAwait(false);
-                completeCore.SetResult(true);
-            }, testCt);
-            return new ValueTask(this, token);
+            return new ValueTask(this, completeCore.Version);
         }
+
+        public void TriggerComplete() => completeCore.SetResult(true);
 
         void IValueTaskSource.GetResult(short token)
         {

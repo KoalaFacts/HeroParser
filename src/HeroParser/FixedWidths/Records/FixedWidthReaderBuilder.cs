@@ -495,8 +495,21 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
 
     private static string? ExtractHeaderRowText(string text, FixedWidthReadOptions options)
     {
-        // Advance past SkipRows lines, then return the next line as the header
+        // Advance past SkipRows records/lines, then return the header row
         var span = text.AsSpan();
+        if (options.RecordLength is { } fixedLength)
+        {
+            long skipChars = (long)options.SkipRows * fixedLength;
+            if (skipChars >= span.Length)
+            {
+                return null;
+            }
+
+            int start = (int)skipChars;
+            int headerLength = Math.Min(fixedLength, span.Length - start);
+            return span.Slice(start, headerLength).ToString();
+        }
+
         int pos = 0;
 
         for (int i = 0; i < options.SkipRows; i++)

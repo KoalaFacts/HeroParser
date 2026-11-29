@@ -419,6 +419,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
         private ValueTask DisposeCore()
         {
+            completed = true;
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {

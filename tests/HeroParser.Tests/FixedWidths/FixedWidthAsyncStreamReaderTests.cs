@@ -936,6 +936,44 @@ public class FixedWidthAsyncStreamReaderTests
         Assert.Equal(syncEx.Message, asyncEx.Message);
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FromText_And_FromStreamAsync_FixedLengthSkipRowsWithHeaderName_Agree()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var builder = FixedWidth.Read<PartialHeaderRecord>()
+            .WithRecordLength(4)
+            .SkipRows(1)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        var syncValid = builder.FromText("PREANameData").Records;
+        Assert.Single(syncValid);
+        Assert.Equal("Data", syncValid[0].Name);
+
+        await using (var validStream = CreateStream("PREANameData"))
+        {
+            var asyncValid = new List<PartialHeaderRecord>();
+            await foreach (var item in builder.FromStreamAsync(validStream, ct).WithCancellation(ct))
+            {
+                asyncValid.Add(item);
+            }
+
+            Assert.Single(asyncValid);
+            Assert.Equal("Data", asyncValid[0].Name);
+        }
+
+        var syncEx = Assert.Throws<InvalidOperationException>(() => builder.FromText("P\nName  Data"));
+        await using var invalidStream = CreateStream("P\nName  Data");
+        var asyncEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in builder.FromStreamAsync(invalidStream, ct).WithCancellation(ct))
+            {
+            }
+        });
+        Assert.Equal(syncEx.Message, asyncEx.Message);
+    }
+
     private sealed class PartialHeaderRecord
     {
         public string? Name { get; set; }

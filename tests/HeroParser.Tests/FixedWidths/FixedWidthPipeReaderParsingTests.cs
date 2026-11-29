@@ -1035,6 +1035,172 @@ public class FixedWidthPipeReaderParsingTests
 
         Assert.Equal("ABCD", Assert.Single(multiRecords).Name);
         Assert.Equal(payload.Length, multiSegmentPipe.ReadCalls);
+
+        // Verify segment traversal itself is O(N) rather than rescanning prior segments on each 1-byte refill.
+        var directPipe = new MultiSegmentFragmentedPipeReader(payload);
+        await using var directSeq = new FixedWidthPipeSequenceReader(directPipe, options, customEncoding);
+        Assert.True(await directSeq.MoveNextAsync(ct));
+        Assert.Equal("ABCD", Encoding.ASCII.GetString(directSeq.Current.ToOwnedRow().RawRecord));
+        Assert.False(await directSeq.MoveNextAsync(ct));
+        Assert.InRange(directSeq.NonUtf8BomSegmentsVisited, 1, payload.Length * 4L);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_Latin1WithUtf8BomAndMultibyteHeader_MatchesStreamCharOffsets()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes("éName\néJOHN!\n")];
+
+        var matchingBuilder = FixedWidth.Read<GeneratedFourCharRecord>()
+            .WithEncoding(Encoding.Latin1)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(1).Length(4).WithHeaderName("Name"));
+
+        var streamRows = new List<string?>();
+        await using (var ms = new MemoryStream(payload, writable: false))
+        {
+            await foreach (var item in matchingBuilder.FromStreamAsync(ms, ct).WithCancellation(ct))
+            {
+                streamRows.Add(item.Name);
+            }
+        }
+
+        var pipeRows = new List<string?>();
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(payload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await foreach (var item in matchingBuilder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+            {
+                pipeRows.Add(item.Name);
+            }
+        }
+
+        Assert.Equal(["JOHN"], streamRows);
+        Assert.Equal(streamRows, pipeRows);
+
+        var mismatchedBuilder = FixedWidth.Read<GeneratedFourCharRecord>()
+            .WithEncoding(Encoding.Latin1)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(2).Length(4).WithHeaderName("Name"));
+
+        await using (var mismatchStream = new MemoryStream(payload, writable: false))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                await foreach (var _ in mismatchedBuilder.FromStreamAsync(mismatchStream, ct).WithCancellation(ct))
+                {
+                }
+            });
+        }
+
+        {
+            var mismatchPipe = new Pipe();
+            await mismatchPipe.Writer.WriteAsync(payload, ct);
+            await mismatchPipe.Writer.CompleteAsync();
+
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                await foreach (var _ in mismatchedBuilder.FromPipeReaderAsync(mismatchPipe.Reader, ct).WithCancellation(ct))
+                {
+                }
+            });
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_Utf16AndCustomPreambleWithUtf8Bom_StripsUtf8BomAndDecodesUtf8()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = [0xEF, 0xBB, 0xBF, .. "ABCD"u8];
+        var options = new FixedWidthReadOptions { RecordLength = 4 };
+
+        var streamRecords = new List<string?>();
+        await using (var ms = new MemoryStream(payload, writable: false))
+        {
+            await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedFourCharRecord>(
+                ms,
+                options,
+                Encoding.Unicode,
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                streamRecords.Add(item.Name);
+            }
+        }
+
+        var unicodePipeRecords = new List<string?>();
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(payload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedFourCharRecord>(
+                pipe.Reader,
+                options,
+                Encoding.Unicode,
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                unicodePipeRecords.Add(item.Name);
+            }
+        }
+
+        Assert.Equal(["ABCD"], streamRecords);
+        Assert.Equal(streamRecords, unicodePipeRecords);
+
+        var customPreambleRecords = new List<string?>();
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(payload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedFourCharRecord>(
+                pipe.Reader,
+                options,
+                new LongPreambleNonUtf8Encoding([0xAA, 0xBB]),
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                customPreambleRecords.Add(item.Name);
+            }
+        }
+
+        Assert.Equal(["ABCD"], customPreambleRecords);
+
+        // Also confirm >16-byte custom preamble still ignores rebuilt tail segments cleanly.
+        var rebuiltPipe = new RebuiltTailSplitUtf32BomPipeReader([0xFF], [0xFE], [0xFE, 0x00, 0x00, (byte)'A', 0x00, 0x00, 0x00]);
+        var utf32Records = new List<string?>();
+        await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedSplitUtf8Record>(
+            rebuiltPipe,
+            options,
+            Encoding.UTF32,
+            cancellationToken: ct).WithCancellation(ct))
+        {
+            utf32Records.Add(item.Name);
+        }
+
+        Assert.Equal(["A"], utf32Records);
+
+        byte[] longPreamble = new byte[32];
+        Array.Fill(longPreamble, (byte)'P');
+        byte[] longSeg2 = new byte[10];
+        Array.Fill(longSeg2, (byte)'P');
+        byte[] longTail = new byte[35];
+        Array.Fill(longTail, (byte)'P');
+        "ABCD"u8.CopyTo(longTail.AsSpan(31));
+        var rebuiltLongPipe = new RebuiltTailSplitUtf32BomPipeReader([.. longPreamble[..1]], longSeg2, longTail);
+        var longPreambleRecords = new List<string?>();
+        await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedFourCharRecord>(
+            rebuiltLongPipe,
+            options,
+            new LongPreambleNonUtf8Encoding(longPreamble),
+            cancellationToken: ct).WithCancellation(ct))
+        {
+            longPreambleRecords.Add(item.Name);
+        }
+
+        Assert.Equal(["ABCD"], longPreambleRecords);
     }
 
     [Fact(Timeout = 15_000)]
@@ -1577,10 +1743,15 @@ public class FixedWidthPipeReaderParsingTests
         public override int GetMaxCharCount(int byteCount) => byteCount;
     }
 
-    private sealed class RebuiltTailSplitUtf32BomPipeReader : PipeReader
+    private sealed class RebuiltTailSplitUtf32BomPipeReader(byte[] firstSeg, byte[] secondSeg, byte[] rebuiltTail) : PipeReader
     {
-        private readonly MutableSegment head = new([0xFF], 0);
+        private readonly MutableSegment head = new(firstSeg, 0);
         private int readCount;
+
+        public RebuiltTailSplitUtf32BomPipeReader()
+            : this([0xFF], [0xFE], [0xFE, 0x00, 0x00, (byte)'A', 0x00, 0x00, 0x00])
+        {
+        }
 
         public override bool TryRead(out ReadResult result)
         {
@@ -1593,12 +1764,12 @@ public class FixedWidthPipeReaderParsingTests
             readCount++;
             if (readCount == 1)
             {
-                var seg2 = new MutableSegment([0xFE], 1);
+                var seg2 = new MutableSegment(secondSeg, firstSeg.Length);
                 head.SetNext(seg2);
-                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, seg2, 1), isCanceled: false, isCompleted: false));
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, seg2, secondSeg.Length), isCanceled: false, isCompleted: false));
             }
 
-            var tail = new MutableSegment([0xFE, 0x00, 0x00, (byte)'A', 0x00, 0x00, 0x00], 1);
+            var tail = new MutableSegment(rebuiltTail, firstSeg.Length);
             head.SetNext(tail);
             return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length), isCanceled: false, isCompleted: true));
         }

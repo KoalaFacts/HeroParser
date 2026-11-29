@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.IO.Pipelines;
@@ -710,6 +711,48 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         return readMapSource!.BuildReadDescriptor();
     }
 
+    private static FixedWidthRecordDescriptor<T> BuildPipeHeaderDescriptor(
+        InlineFixedWidthMapWrapper<T> inlineWrapper,
+        ReadOnlySequence<byte> headerSequence,
+        Encoding configuredEncoding,
+        bool utf8BomDetected,
+        bool caseSensitiveHeaders)
+    {
+        Encoding effectiveEncoding = FixedWidthRecordBinder<T>.ResolveEffectivePipeEncoding(configuredEncoding, utf8BomDetected);
+        if (Utf8SpanParser.IsUtf8Encoding(configuredEncoding))
+        {
+            return inlineWrapper.BuildReadDescriptor(headerSequence, effectiveEncoding, caseSensitiveHeaders);
+        }
+
+        string decodedHeader = DecodeHeaderRow(headerSequence, effectiveEncoding);
+        return inlineWrapper.BuildReadDescriptor(decodedHeader, caseSensitiveHeaders);
+    }
+
+    private static string DecodeHeaderRow(ReadOnlySequence<byte> headerSequence, Encoding encoding)
+    {
+        if (headerSequence.IsEmpty)
+        {
+            return string.Empty;
+        }
+
+        if (headerSequence.IsSingleSegment)
+        {
+            return encoding.GetString(headerSequence.FirstSpan);
+        }
+
+        int byteLength = checked((int)headerSequence.Length);
+        byte[] rented = ArrayPool<byte>.Shared.Rent(byteLength);
+        try
+        {
+            headerSequence.CopyTo(rented);
+            return encoding.GetString(rented.AsSpan(0, byteLength));
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
+
     /// <summary>
     /// Reads records from a <see cref="PipeReader"/> asynchronously.
     /// </summary>
@@ -750,9 +793,11 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
                 && inlineWrapper.HasHeaderNames
                 && options.HasHeaderRow
                 && await sequenceReader.TryReadHeaderRowAsync(cancellationToken).ConfigureAwait(false)
-                ? inlineWrapper.BuildReadDescriptor(
+                ? BuildPipeHeaderDescriptor(
+                    inlineWrapper,
                     sequenceReader.ConsumeCapturedHeaderRow(),
-                    FixedWidthRecordBinder<T>.ResolveEffectivePipeEncoding(encoding, sequenceReader.Utf8BomDetected),
+                    encoding,
+                    sequenceReader.Utf8BomDetected,
                     options.CaseSensitiveHeaders)
                 : readMapSource.BuildReadDescriptor();
 

@@ -27,9 +27,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private bool deferredResult;
     private bool lastMoveNextAbortedForRetry;
     private bool bomProcessed;
+    private bool nonUtf8BomChecked;
     private int nonUtf8BomMatched;
+    private SequencePosition nonUtf8BomStartPosition;
+    private SequencePosition nonUtf8BomResumePosition;
 
     internal bool Utf8BomDetected { get; private set; }
+    internal long NonUtf8BomSegmentsVisited { get; private set; }
     private bool hasCurrent;
     private bool hasBufferedRead;
     private bool bufferedIsTrustedMemory;
@@ -178,21 +182,55 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         bool isCompleted,
         byte[] bom,
         ref int bomMatched,
-        ref bool bomProcessed)
+        ref SequencePosition bomStartPos,
+        ref SequencePosition bomResumePos,
+        ref bool preambleChecked,
+        out bool preambleMatched,
+        ref long segmentsVisited)
     {
-        if (bomProcessed)
+        if (preambleChecked)
         {
+            preambleMatched = false;
             return true;
         }
 
-        var probe = new SequenceReader<byte>(buffer);
-        long advance = Math.Min(bomMatched, buffer.Length);
-        if (advance > 0)
+        SequenceReader<byte> probe;
+        int startIndex;
+        if (bom.Length > 16 && TryGetValidatedResumeSequence(
+            buffer,
+            bomMatched,
+            bomStartPos,
+            bomResumePos,
+            out ReadOnlySequence<byte> resumedSlice,
+            out long tailSegmentsWalked))
         {
-            probe.Advance(advance);
+            probe = new SequenceReader<byte>(resumedSlice);
+            startIndex = bomMatched;
+            segmentsVisited += tailSegmentsWalked;
+        }
+        else
+        {
+            probe = new SequenceReader<byte>(buffer);
+            long advance = Math.Min(bomMatched, buffer.Length);
+            if (advance > 0)
+            {
+                probe.Advance(advance);
+            }
+
+            startIndex = (int)advance;
+            if (!buffer.IsSingleSegment)
+            {
+                foreach (var _ in buffer.Slice(buffer.Start, probe.Position))
+                {
+                    segmentsVisited++;
+                }
+            }
+            else if (!buffer.IsEmpty)
+            {
+                segmentsVisited++;
+            }
         }
 
-        int startIndex = (int)advance;
         for (int i = startIndex; i < bom.Length; i++)
         {
             if (!probe.TryRead(out byte b))
@@ -200,23 +238,99 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 if (!isCompleted)
                 {
                     bomMatched = i;
+                    bomStartPos = buffer.Start;
+                    bomResumePos = probe.Position;
+                    preambleMatched = false;
                     return false;
                 }
 
-                bomProcessed = true;
+                bomStartPos = default;
+                bomResumePos = default;
+                preambleChecked = true;
+                preambleMatched = false;
                 return true;
             }
 
             if (b != bom[i])
             {
-                bomProcessed = true;
+                bomStartPos = default;
+                bomResumePos = default;
+                preambleChecked = true;
+                preambleMatched = false;
                 return true;
             }
         }
 
         buffer = buffer.Slice(probe.Position);
-        bomProcessed = true;
+        bomStartPos = default;
+        bomResumePos = default;
+        preambleChecked = true;
+        preambleMatched = true;
         return true;
+    }
+
+    private static bool TryGetValidatedResumeSequence(
+        ReadOnlySequence<byte> buffer,
+        int bomMatched,
+        SequencePosition bomStartPos,
+        SequencePosition bomResumePos,
+        out ReadOnlySequence<byte> resumedSlice,
+        out long tailSegmentsWalked)
+    {
+        resumedSlice = default;
+        tailSegmentsWalked = 0;
+        if (bomMatched <= 0
+            || buffer.IsSingleSegment
+            || !buffer.Start.Equals(bomStartPos)
+            || bomResumePos.GetObject() is not ReadOnlySequenceSegment<byte> resumeSeg
+            || buffer.End.GetObject() is not ReadOnlySequenceSegment<byte> endSeg)
+        {
+            return false;
+        }
+
+        int resumeIdx = bomResumePos.GetInteger();
+        int endIdx = buffer.End.GetInteger();
+        if ((uint)resumeIdx > (uint)resumeSeg.Memory.Length || (uint)endIdx > (uint)endSeg.Memory.Length)
+        {
+            return false;
+        }
+
+        long expectedTailBytes = buffer.Length - bomMatched;
+        long tailBytes = 0;
+        long segmentsWalked = 0;
+        ReadOnlySequenceSegment<byte>? current = resumeSeg;
+        while (current is not null)
+        {
+            segmentsWalked++;
+            int segStart = ReferenceEquals(current, resumeSeg) ? resumeIdx : 0;
+            int segEnd = ReferenceEquals(current, endSeg) ? endIdx : current.Memory.Length;
+            if (segEnd < segStart)
+            {
+                return false;
+            }
+
+            tailBytes += segEnd - segStart;
+            if (tailBytes > expectedTailBytes)
+            {
+                return false;
+            }
+
+            if (ReferenceEquals(current, endSeg))
+            {
+                if (tailBytes != expectedTailBytes)
+                {
+                    return false;
+                }
+
+                resumedSlice = buffer.Slice(bomResumePos);
+                tailSegmentsWalked = segmentsWalked;
+                return true;
+            }
+
+            current = current.Next;
+        }
+
+        return false;
     }
 
     internal FixedWidthPipeSequenceRow Current
@@ -404,21 +518,34 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
 
         var buffer = originalBuffer;
-        if (nonUtf8Bom is not null)
+        if (nonUtf8Bom is not null && !nonUtf8BomChecked)
         {
-            if (!TryProcessNonUtf8Bom(
+            long segmentsVisited = NonUtf8BomSegmentsVisited;
+            bool finishedCustomCheck = TryProcessNonUtf8Bom(
                 ref buffer,
                 result.IsCompleted,
                 nonUtf8Bom,
                 ref nonUtf8BomMatched,
-                ref bomProcessed))
+                ref nonUtf8BomStartPosition,
+                ref nonUtf8BomResumePosition,
+                ref nonUtf8BomChecked,
+                out bool customBomMatched,
+                ref segmentsVisited);
+            NonUtf8BomSegmentsVisited = segmentsVisited;
+            if (!finishedCustomCheck)
             {
                 reader.AdvanceTo(buffer.Start, buffer.End);
                 previousUnreadBytes = buffer.Length;
                 return;
             }
+
+            if (customBomMatched)
+            {
+                bomProcessed = true;
+            }
         }
-        else
+
+        if (!bomProcessed)
         {
             if (!FixedWidth.TryProcessUtf8Bom(ref buffer, result.IsCompleted, ref bomProcessed, out bool bomDetected))
             {
@@ -740,7 +867,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private bool StartsWithComment(ReadOnlySequence<byte> rowData, char commentChar)
     {
-        if (commentPrefix is null || (Utf8BomDetected && nonUtf8Bom is null))
+        if (commentPrefix is null || Utf8BomDetected)
         {
             return new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
         }
@@ -892,6 +1019,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         try
         {
             abandonedPendingRead = null;
+            nonUtf8BomStartPosition = default;
+            nonUtf8BomResumePosition = default;
             ExceptionDispatchInfo? releaseFailure = null;
             if (hasBufferedRead)
             {

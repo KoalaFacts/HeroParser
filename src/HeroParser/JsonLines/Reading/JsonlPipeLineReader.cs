@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 
 namespace HeroParser.JsonLines.Reading;
@@ -27,6 +28,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         Completed
     }
 
+    private enum TakeBufferedResult
+    {
+        Produced,
+        OversizedTerminated,
+        IncompleteOrEof
+    }
+
     private sealed class LineAsyncEnumerable(
         PipeReader reader,
         JsonlReadOptions options,
@@ -49,6 +57,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         private SequencePosition bufferedExamined;
         private long lineNumber;
         private bool hasBufferedRead;
+        private bool bufferedIsTrustedMemory;
         private bool bufferedIsCompleted;
         private bool firstLineEmitted;
         private bool validated;
@@ -102,7 +111,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
-            if (hasBufferedRead && TryTakeBufferedLine(out JsonlLine next))
+            if (hasBufferedRead && bufferedIsTrustedMemory && TryTakeBufferedLine(out JsonlLine next) == TakeBufferedResult.Produced)
             {
                 Current = next;
                 return ValueTask.FromResult(true);
@@ -197,7 +206,26 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             bufferedData = result.Buffer;
             bufferedExamined = result.Buffer.End;
             bufferedIsCompleted = result.IsCompleted;
+            bufferedIsTrustedMemory = IsTrustedSingleSegment(result.Buffer);
             hasBufferedRead = true;
+        }
+
+        private static bool IsTrustedSingleSegment(ReadOnlySequence<byte> buffer)
+        {
+            if (!buffer.IsSingleSegment)
+            {
+                return false;
+            }
+
+            if (!MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer.First, out var manager))
+            {
+                return true;
+            }
+
+            var assembly = manager.GetType().Assembly;
+            return assembly == typeof(Pipe).Assembly
+                || assembly == typeof(MemoryPool<byte>).Assembly
+                || assembly == typeof(byte[]).Assembly;
         }
 
         private sealed class PendingRead : IValueTaskSource<bool>
@@ -233,6 +261,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             public ValueTask<bool> Start(ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter awaiter)
             {
                 core.Reset();
+                core.RunContinuationsAsynchronously = false;
                 readAwaiter = awaiter;
                 pendingExecutionContext = null;
                 pendingFlowSuppressed = false;
@@ -274,7 +303,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
                     if (state == HANDOFF_DONE_RESULT)
                     {
-                        core.SetResult(pendingResult);
+                        CompleteResult(pendingResult);
                         return;
                     }
 
@@ -282,7 +311,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     {
                         Exception ex = pendingException!;
                         pendingException = null;
-                        core.SetException(ex);
+                        CompleteException(ex);
                         return;
                     }
 
@@ -310,7 +339,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                                 return;
                             }
 
-                            core.SetResult(true);
+                            CompleteResult(true);
                             return;
                         }
 
@@ -322,7 +351,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                                 return;
                             }
 
-                            core.SetResult(false);
+                            CompleteResult(false);
                             return;
                         }
 
@@ -356,8 +385,20 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     }
 
                     pendingException = null;
-                    core.SetException(ex);
+                    CompleteException(ex);
                 }
+            }
+
+            private void CompleteResult(bool result)
+            {
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetResult(result);
+            }
+
+            private void CompleteException(Exception exception)
+            {
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetException(exception);
             }
 
             public bool GetResult(short token) => core.GetResult(token);
@@ -366,22 +407,23 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 => core.OnCompleted(continuation, state, token, flags);
         }
 
-        private bool TryTakeBufferedLine(out JsonlLine nextLine)
+        private TakeBufferedResult TryTakeBufferedLine(out JsonlLine nextLine)
         {
             var candidate = bufferedData;
             if (TryReadLine(ref candidate, out ReadOnlySequence<byte> lineSeq))
             {
                 if (lineSeq.Length > options.MaxLineSizeBytes)
                 {
+                    bufferedData = candidate;
                     nextLine = default;
-                    return false;
+                    return TakeBufferedResult.OversizedTerminated;
                 }
 
                 bufferedData = candidate;
                 ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, ref firstLineEmitted, ref rentedLineBuffer);
                 lineNumber++;
                 nextLine = new JsonlLine(utf8, lineNumber);
-                return true;
+                return TakeBufferedResult.Produced;
             }
 
             if (bufferedIsCompleted && !bufferedData.IsEmpty && bufferedData.Length <= options.MaxLineSizeBytes)
@@ -391,21 +433,22 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 bufferedData = bufferedData.Slice(bufferedData.Length);
                 lineNumber++;
                 nextLine = new JsonlLine(utf8, lineNumber);
-                return true;
+                return TakeBufferedResult.Produced;
             }
 
             nextLine = default;
-            return false;
+            return TakeBufferedResult.IncompleteOrEof;
         }
 
         private BufferedStep TryAdvanceBuffered(out JsonlLine nextLine)
         {
-            if (TryTakeBufferedLine(out nextLine))
+            TakeBufferedResult takeResult = TryTakeBufferedLine(out nextLine);
+            if (takeResult == TakeBufferedResult.Produced)
             {
                 return BufferedStep.Produced;
             }
 
-            if (TryReadLine(ref bufferedData, out _))
+            if (takeResult == TakeBufferedResult.OversizedTerminated)
             {
                 ReleaseBufferedRead(bufferedData.Start, bufferedExamined);
                 throw new JsonlException(
@@ -456,35 +499,67 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 return;
             }
 
-            reader.AdvanceTo(consumed, examined);
             hasBufferedRead = false;
+            bufferedIsTrustedMemory = false;
             bufferedIsCompleted = false;
             bufferedData = default;
             bufferedExamined = default;
+            reader.AdvanceTo(consumed, examined);
         }
 
         public ValueTask DisposeAsync()
         {
+            var scope = new DisposeScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+            return scope.Result;
+        }
+
+        private ValueTask DisposeCore()
+        {
             completed = true;
             Current = default;
 
-            if (hasBufferedRead)
-            {
-                ReleaseBufferedRead(bufferedData.Start, bufferedData.Start);
-            }
-
-            if (rentedLineBuffer is { } bufferToReturn)
-            {
-                rentedLineBuffer = null;
-                ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
-            }
-
             CancellationTokenSource? ctsToDispose = linkedCancellationSource;
             linkedCancellationSource = null;
-            using (ctsToDispose)
+
+            try
             {
+                if (hasBufferedRead)
+                {
+                    ReleaseBufferedRead(bufferedData.Start, bufferedData.Start);
+                }
+
                 return default;
             }
+            catch (OperationCanceledException oce)
+            {
+                var builder = AsyncValueTaskMethodBuilder.Create();
+                builder.SetException(oce);
+                return builder.Task;
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                return ValueTask.FromException(ex);
+            }
+            finally
+            {
+                if (rentedLineBuffer is { } bufferToReturn)
+                {
+                    rentedLineBuffer = null;
+                    ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
+                }
+
+                ctsToDispose?.Dispose();
+            }
+        }
+
+        private struct DisposeScope(Enumerator owner) : IAsyncStateMachine
+        {
+            public ValueTask Result;
+
+            public void MoveNext() => Result = owner.DisposeCore();
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
     }
 

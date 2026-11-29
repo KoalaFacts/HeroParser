@@ -228,9 +228,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             {
                 if (!endOfStream)
                 {
-                    scanned = available;
-                    await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                    continue;
+                    if (available >= maxBufferSize)
+                    {
+                        await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        scanned = available;
+                        await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
                 }
             }
             else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
@@ -304,6 +311,17 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 {
                     offset = length;
                     return;
+                }
+
+                if (available >= maxBufferSize)
+                {
+                    await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
+                    offset = length;
+                    scanned = 0;
+                    if (trackLineNumbers)
+                        sourceLineNumber++;
+                    initialRowsSkipped++;
+                    continue;
                 }
 
                 scanned = available;
@@ -442,9 +460,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             {
                 if (!endOfStream)
                 {
-                    scanned = available;
-                    await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                    continue;
+                    if (available >= maxBufferSize)
+                    {
+                        await ResolveStagedTerminatorAtCapAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        scanned = available;
+                        await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                        continue;
+                    }
                 }
             }
             else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
@@ -724,11 +749,42 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private async ValueTask<bool> TryResolveTrailingCrAtCapAsync(CancellationToken cancellationToken)
     {
-        await FillStagedForCrLookaheadAsync(cancellationToken).ConfigureAwait(false);
+        await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
         return TryResolveTrailingCrFromStaged() || endOfStream;
     }
 
-    private async ValueTask FillStagedForCrLookaheadAsync(CancellationToken cancellationToken)
+    private async ValueTask ResolveStagedTerminatorAtCapAsync(CancellationToken cancellationToken)
+    {
+        await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
+        if (endOfStream)
+        {
+            return;
+        }
+
+        char next = stagedChars![stagedOffset];
+        if (next == '\n')
+        {
+            ConsumeStagedChar();
+            return;
+        }
+
+        if (next == '\r')
+        {
+            ConsumeStagedChar();
+            if (stagedOffset >= stagedLength && !endOfStream)
+            {
+                await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            TryResolveTrailingCrFromStaged();
+            return;
+        }
+
+        // Next character belongs to the same record beyond maxBufferSize; reuse the standard exception.
+        GrowCharBuffer();
+    }
+
+    private async ValueTask FillStagedForLookaheadAsync(CancellationToken cancellationToken)
     {
         while (stagedOffset >= stagedLength && !endOfStream)
         {
@@ -809,15 +865,20 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         if (stagedChars![stagedOffset] == '\n')
         {
-            stagedOffset++;
-            if (stagedOffset == stagedLength)
-            {
-                stagedOffset = 0;
-                stagedLength = 0;
-            }
+            ConsumeStagedChar();
         }
 
         return true;
+    }
+
+    private void ConsumeStagedChar()
+    {
+        stagedOffset++;
+        if (stagedOffset == stagedLength)
+        {
+            stagedOffset = 0;
+            stagedLength = 0;
+        }
     }
 
     private void EnsureStagedBuffer(int requiredChars)

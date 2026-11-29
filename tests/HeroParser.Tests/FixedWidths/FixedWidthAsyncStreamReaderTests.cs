@@ -809,6 +809,82 @@ public class FixedWidthAsyncStreamReaderTests
         Assert.False(await headerReader.MoveNextAsync(ct));
     }
 
+    [Theory(Timeout = 15_000)]
+    [InlineData("\nDATA\n", "DATA")]
+    [InlineData("\rDATA\n", "DATA")]
+    [InlineData("\r\nDATA\n", "DATA")]
+    [InlineData("", null)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task MoveNextAndSkipAndHeader_RecordExactlyAtMaxBufferSize_ReadsCleanly(string tailChunk, string? expectedSecond)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string maxLine = new('M', 4096);
+        byte[] firstChunk = Encoding.UTF8.GetBytes(maxLine);
+        byte[] secondChunk = Encoding.UTF8.GetBytes(tailChunk);
+
+        foreach (bool singleStream in (bool[])[true, false])
+        {
+            await using Stream stream = singleStream
+                ? new MemoryStream([.. firstChunk, .. secondChunk], writable: false)
+                : new TwoChunkStream(firstChunk, secondChunk);
+            await using var reader = new FixedWidthAsyncStreamReader(
+                stream,
+                FixedWidthReadOptions.Default,
+                Encoding.UTF8,
+                leaveOpen: true,
+                initialBufferSize: 128,
+                maxBufferSize: 4096);
+
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal(maxLine, new string(reader.Current.RawRecord));
+            if (expectedSecond is not null)
+            {
+                Assert.True(await reader.MoveNextAsync(ct));
+                Assert.Equal(expectedSecond, new string(reader.Current.RawRecord));
+            }
+
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        if (expectedSecond is not null)
+        {
+            await using var skipStream = new TwoChunkStream(firstChunk, secondChunk);
+            await using var skipReader = new FixedWidthAsyncStreamReader(
+                skipStream,
+                new FixedWidthReadOptions { SkipRows = 1 },
+                Encoding.UTF8,
+                leaveOpen: true,
+                initialBufferSize: 128,
+                maxBufferSize: 4096);
+            Assert.True(await skipReader.MoveNextAsync(ct));
+            Assert.Equal(expectedSecond, new string(skipReader.Current.RawRecord));
+            Assert.False(await skipReader.MoveNextAsync(ct));
+
+            await using var headerStream = new TwoChunkStream(firstChunk, secondChunk);
+            await using var headerReader = new FixedWidthAsyncStreamReader(
+                headerStream,
+                FixedWidthReadOptions.Default,
+                Encoding.UTF8,
+                leaveOpen: true,
+                initialBufferSize: 128,
+                maxBufferSize: 4096);
+            Assert.Equal(maxLine, await headerReader.ReadHeaderRowTextAsync(ct));
+            Assert.True(await headerReader.MoveNextAsync(ct));
+            Assert.Equal(expectedSecond, new string(headerReader.Current.RawRecord));
+            Assert.False(await headerReader.MoveNextAsync(ct));
+        }
+
+        await using var overLimitStream = new MemoryStream(Encoding.UTF8.GetBytes(new string('M', 4097) + "\n"), writable: false);
+        await using var overLimitReader = new FixedWidthAsyncStreamReader(
+            overLimitStream,
+            FixedWidthReadOptions.Default,
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 4096);
+        await Assert.ThrowsAsync<FixedWidthException>(async () => await overLimitReader.MoveNextAsync(ct));
+    }
+
     private sealed class TwoChunkStream(byte[] firstChunk, byte[] secondChunk) : Stream
     {
         private int stage;

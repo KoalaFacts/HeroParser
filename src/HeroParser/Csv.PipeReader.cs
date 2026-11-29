@@ -161,6 +161,11 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                     return ValueTask.FromResult(false);
                 }
 
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return ValueTask.FromCanceled<bool>(cancellationToken);
+                }
+
                 Current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
                 return ValueTask.FromResult(true);
             }
@@ -184,6 +189,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
             public ValueTask<bool> Start(ValueTask<bool> pending)
             {
                 core.Reset();
+                core.RunContinuationsAsynchronously = false;
                 moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
                 short token = core.Version;
                 moveNextAwaiter.OnCompleted(onMoveNextCompleted);
@@ -199,19 +205,31 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                     if (!hasRow)
                     {
                         owner.completed = true;
-                        core.SetResult(false);
+                        CompleteResult(false);
                         return;
                     }
 
                     owner.cancellationToken.ThrowIfCancellationRequested();
                     owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
-                    core.SetResult(true);
+                    CompleteResult(true);
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
                     moveNextAwaiter = default;
-                    core.SetException(ex);
+                    CompleteException(ex);
                 }
+            }
+
+            private void CompleteResult(bool result)
+            {
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetResult(result);
+            }
+
+            private void CompleteException(Exception exception)
+            {
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetException(exception);
             }
 
             public bool GetResult(short token) => core.GetResult(token);

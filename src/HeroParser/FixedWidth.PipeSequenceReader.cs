@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 
@@ -17,6 +18,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
     private bool bomProcessed;
     private bool hasCurrent;
     private bool hasBufferedRead;
+    private bool bufferedIsTrustedMemory;
     private bool bufferedIsCompleted;
     private SequencePosition bufferedExamined;
     private ReadOnlySequence<byte> bufferedData;
@@ -74,7 +76,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             return ValueTask.FromCanceled<bool>(cancellationToken);
         }
 
-        if (hasBufferedRead)
+        if (hasBufferedRead && bufferedIsTrustedMemory)
         {
             try
             {
@@ -187,7 +189,26 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         bufferedData = buffer;
         bufferedExamined = buffer.End;
         bufferedIsCompleted = result.IsCompleted;
+        bufferedIsTrustedMemory = IsTrustedSingleSegment(buffer);
         hasBufferedRead = true;
+    }
+
+    private static bool IsTrustedSingleSegment(ReadOnlySequence<byte> buffer)
+    {
+        if (!buffer.IsSingleSegment)
+        {
+            return false;
+        }
+
+        if (!MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer.First, out var manager))
+        {
+            return true;
+        }
+
+        var assembly = manager.GetType().Assembly;
+        return assembly == typeof(Pipe).Assembly
+            || assembly == typeof(MemoryPool<byte>).Assembly
+            || assembly == typeof(byte[]).Assembly;
     }
 
     private sealed class PendingRead : IValueTaskSource<bool>
@@ -226,6 +247,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             CancellationToken cancellationToken)
         {
             core.Reset();
+            core.RunContinuationsAsynchronously = false;
             this.cancellationToken = cancellationToken;
             readAwaiter = awaiter;
             pendingExecutionContext = null;
@@ -268,7 +290,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
                 if (state == HANDOFF_DONE_RESULT)
                 {
-                    core.SetResult(pendingResult);
+                    CompleteResult(pendingResult);
                     return;
                 }
 
@@ -276,7 +298,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 {
                     Exception ex = pendingException!;
                     pendingException = null;
-                    core.SetException(ex);
+                    CompleteException(ex);
                     return;
                 }
 
@@ -303,7 +325,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                             return;
                         }
 
-                        core.SetResult(hasMore);
+                        CompleteResult(hasMore);
                         return;
                     }
 
@@ -338,8 +360,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 }
 
                 pendingException = null;
-                core.SetException(ex);
+                CompleteException(ex);
             }
+        }
+
+        private void CompleteResult(bool result)
+        {
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetResult(result);
+        }
+
+        private void CompleteException(Exception exception)
+        {
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetException(exception);
         }
 
         public bool GetResult(short token) => core.GetResult(token);
@@ -474,6 +508,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
     internal FixedWidthPipeRow CreateBorrowedCurrentRow(ref byte[]? rentedBuffer)
     {
+        if (bufferedIsTrustedMemory)
+        {
+            return CreateBorrowedCurrentRowCore(ref rentedBuffer);
+        }
+
+        var scope = new CreateRowScope(this, rentedBuffer);
+        var builder = AsyncValueTaskMethodBuilder.Create();
+        builder.Start(ref scope);
+        rentedBuffer = scope.RentedBuffer;
+        return scope.Result;
+    }
+
+    private FixedWidthPipeRow CreateBorrowedCurrentRowCore(ref byte[]? rentedBuffer)
+    {
         if (currentRowData.IsEmpty)
         {
             return new FixedWidthPipeRow(ReadOnlyMemory<byte>.Empty, currentRecordNumber, currentSourceLineNumber, options);
@@ -490,6 +538,15 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             : GrowRentedBuffer(ref rentedBuffer, rowLength);
         currentRowData.CopyTo(buffer.AsSpan(0, rowLength));
         return new FixedWidthPipeRow(buffer.AsMemory(0, rowLength), currentRecordNumber, currentSourceLineNumber, options);
+    }
+
+    private struct CreateRowScope(FixedWidthPipeSequenceReader owner, byte[]? rentedBuffer) : IAsyncStateMachine
+    {
+        public byte[]? RentedBuffer = rentedBuffer;
+        public FixedWidthPipeRow Result;
+
+        public void MoveNext() => Result = owner.CreateBorrowedCurrentRowCore(ref RentedBuffer);
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -513,12 +570,41 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         }
 
         disposed = true;
-        if (hasBufferedRead)
-        {
-            ReleaseBufferedRead(bufferedData.Start, bufferedData.Length);
-        }
+        var scope = new DisposeScope(this);
+        var builder = AsyncValueTaskMethodBuilder.Create();
+        builder.Start(ref scope);
+        return scope.Result;
+    }
 
-        return reader.CompleteAsync();
+    private ValueTask DisposeCore()
+    {
+        try
+        {
+            if (hasBufferedRead)
+            {
+                ReleaseBufferedRead(bufferedData.Start, bufferedData.Length);
+            }
+
+            return reader.CompleteAsync();
+        }
+        catch (OperationCanceledException oce)
+        {
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.SetException(oce);
+            return builder.Task;
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            return ValueTask.FromException(ex);
+        }
+    }
+
+    private struct DisposeScope(FixedWidthPipeSequenceReader owner) : IAsyncStateMachine
+    {
+        public ValueTask Result;
+
+        public void MoveNext() => Result = owner.DisposeCore();
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
     private void ReleaseBufferedRead(SequencePosition consumed, long unreadBytes)
@@ -528,12 +614,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             return;
         }
 
-        reader.AdvanceTo(consumed, bufferedExamined);
+        SequencePosition examined = bufferedExamined;
         previousUnreadBytes = unreadBytes;
         hasBufferedRead = false;
+        bufferedIsTrustedMemory = false;
         bufferedIsCompleted = false;
         bufferedData = default;
         bufferedExamined = default;
+        reader.AdvanceTo(consumed, examined);
     }
 
     private void ThrowIfDisposed()

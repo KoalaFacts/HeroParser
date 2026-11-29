@@ -724,10 +724,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     // EOF arrived mid-preamble; keep the configured decoder so EOF flushing runs its fallback.
                     detectEncoding = false;
                 }
-                else
-                {
-                    DetectStandardBom();
-                }
+            }
+
+            if (detectEncoding && byteOffset < byteLength)
+            {
+                await ResolveStandardBomAsync(cancellationToken).ConfigureAwait(false);
             }
 
             if (byteOffset < byteLength)
@@ -922,6 +923,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     {
         while (stagedOffset >= stagedLength && !endOfStream)
         {
+            if (detectEncoding && byteOffset < byteLength)
+            {
+                await ResolveStandardBomAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             if (byteOffset < byteLength)
             {
                 int availableBytes = byteLength - byteOffset;
@@ -987,11 +993,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
 
         byteLength = read;
-        if (detectEncoding)
-        {
-            DetectStandardBom();
-        }
-
         cancellationToken.ThrowIfCancellationRequested();
     }
 
@@ -1101,11 +1102,78 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         return true;
     }
 
-    private void DetectStandardBom()
+    private async ValueTask ResolveStandardBomAsync(CancellationToken cancellationToken)
+    {
+        while (detectEncoding && byteOffset < byteLength)
+        {
+            DetectStandardBom(streamEof);
+            if (!detectEncoding)
+            {
+                return;
+            }
+
+            if (streamEof)
+            {
+                detectEncoding = false;
+                return;
+            }
+
+            if (!IsAmbiguousStandardBomPrefix(byteBuffer.AsSpan(byteOffset, byteLength - byteOffset), !options.RecordLength.HasValue))
+            {
+                // Preserve non-blocking StreamReader behavior for non-BOM 1-byte/2-byte chunks
+                // while keeping detection armed if an unrecognized 1/2-byte chunk is followed by a BOM.
+                return;
+            }
+
+            if (byteOffset > 0)
+            {
+                var unread = byteBuffer.AsSpan(byteOffset, byteLength - byteOffset);
+                unread.CopyTo(byteBuffer);
+                byteLength = unread.Length;
+                byteOffset = 0;
+            }
+
+            if (byteLength == byteBuffer.Length)
+            {
+                GrowByteBuffer();
+            }
+
+            int bytesToRead = Math.Min(readChunkSize, byteBuffer.Length - byteLength);
+            cancellationToken.ThrowIfCancellationRequested();
+            int moreRead = await ReadIntoByteBufferAsync(byteLength, bytesToRead, cancellationToken).ConfigureAwait(false);
+            if (moreRead == 0)
+            {
+                streamEof = true;
+                cancellationToken.ThrowIfCancellationRequested();
+                continue;
+            }
+
+            byteLength += moreRead;
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+    }
+
+    private static bool IsAmbiguousStandardBomPrefix(ReadOnlySpan<byte> available, bool allowNullByteBomPrefix) => available.Length switch
+    {
+        1 => available[0] is 0xEF or 0xFE or 0xFF || (allowNullByteBomPrefix && available[0] == 0x00),
+        2 => (available[0] == 0xEF && available[1] == 0xBB)
+            || (available[0] == 0xFF && available[1] == 0xFE)
+            || (allowNullByteBomPrefix && available[0] == 0x00 && available[1] == 0x00),
+        3 => (available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00)
+            || (available[0] == 0x00 && available[1] == 0x00 && available[2] == 0xFE),
+        _ => false
+    };
+
+    private void DetectStandardBom(bool isEof)
     {
         int count = byteLength - byteOffset;
         if (count < 2)
         {
+            if (isEof)
+            {
+                detectEncoding = false;
+            }
+
             // Like StreamReader.DetectEncoding(), keep detection armed across a 1-byte read without blocking.
             return;
         }
@@ -1126,13 +1194,17 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             {
                 SwitchEncoding(Encoding.UTF32);
                 byteOffset += 4;
-            }
-            else
-            {
-                SwitchEncoding(Encoding.Unicode);
-                byteOffset += 2;
+                detectEncoding = false;
+                return;
             }
 
+            if (!isEof && (count == 2 || (count == 3 && available[2] == 0x00)))
+            {
+                return;
+            }
+
+            SwitchEncoding(Encoding.Unicode);
+            byteOffset += 2;
             detectEncoding = false;
             return;
         }
@@ -1153,10 +1225,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             return;
         }
 
-        if (count == 2)
+        if (count == 2 && !isEof)
         {
             // Match StreamReader.DetectEncoding(): decode unrecognized 2-byte chunks immediately
             // while keeping detection armed on the following read.
+            return;
+        }
+
+        if (count == 3 && !isEof && IsAmbiguousStandardBomPrefix(available, !options.RecordLength.HasValue))
+        {
             return;
         }
 

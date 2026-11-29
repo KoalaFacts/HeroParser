@@ -75,7 +75,10 @@ public class JsonlPipeBoundaryTests
         var pipe = new Pipe();
         try
         {
-            await pipe.Writer.WriteAsync("{\"k\":1}\n12345678\n{\"k\":3}\n"u8.ToArray(), ct);
+            byte[] initialPayload = newlineTerminated
+                ? "{\"k\":1}\n12345678\n{\"k\":3}\n"u8.ToArray()
+                : "{\"k\":1}\n12345678"u8.ToArray();
+            await pipe.Writer.WriteAsync(initialPayload, ct);
             if (!newlineTerminated)
             {
                 await pipe.Writer.CompleteAsync();

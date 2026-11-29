@@ -62,15 +62,30 @@ public class FixedWidthPipeReaderParsingTests
         var singleBlank = Assert.Single(blankRecords);
         Assert.Equal("JOHN", singleBlank.Name);
 
+        var blankHeaderPayload = "\nName\nJOHN\n";
+        var blankHeaderTextEx = Assert.Throws<InvalidOperationException>(() => blankLineBuilder.FromText(blankHeaderPayload));
+
+        await using (var blankHeaderStream = new MemoryStream(Encoding.UTF8.GetBytes(blankHeaderPayload), writable: false))
+        {
+            var blankHeaderStreamEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                await foreach (var _ in blankLineBuilder.FromStreamAsync(blankHeaderStream, ct).WithCancellation(ct))
+                {
+                }
+            });
+            Assert.Equal(blankHeaderTextEx.Message, blankHeaderStreamEx.Message);
+        }
+
         var blankHeaderPipe = new Pipe();
-        await blankHeaderPipe.Writer.WriteAsync("\nName\nJOHN\n"u8.ToArray(), ct);
+        await blankHeaderPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes(blankHeaderPayload), ct);
         await blankHeaderPipe.Writer.CompleteAsync();
-        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var blankHeaderPipeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
         {
             await foreach (var _ in blankLineBuilder.FromPipeReaderAsync(blankHeaderPipe.Reader, ct).WithCancellation(ct))
             {
             }
         });
+        Assert.Equal(blankHeaderTextEx.Message, blankHeaderPipeEx.Message);
     }
 
     [Fact(Timeout = 15_000)]
@@ -1322,6 +1337,33 @@ public class FixedWidthPipeReaderParsingTests
         // Second row stays on the buffered fast path; uncanceled OCE from comment decoding must surface directly.
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
             await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_EncodingUnicodeSplitUtf8Bom_StripsBomAndDecodesUtf8()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(new byte[] { 0xEF }, ct);
+        await pipe.Writer.FlushAsync(ct);
+        await pipe.Writer.WriteAsync(new byte[] { 0xBB }, ct);
+        await pipe.Writer.FlushAsync(ct);
+        await pipe.Writer.WriteAsync(new byte[] { 0xBF }, ct);
+        await pipe.Writer.FlushAsync(ct);
+        await pipe.Writer.WriteAsync(Encoding.UTF8.GetBytes("éA\nAB\n"), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var names = new List<string?>();
+        await foreach (var record in FixedWidth.Read<GeneratedPipeNameRecord>()
+            .WithEncoding(Encoding.Unicode)
+            .FromPipeReaderAsync(pipe.Reader, ct)
+            .WithCancellation(ct))
+        {
+            names.Add(record.Name);
+        }
+
+        Assert.Equal(["éA", "AB"], names);
     }
 
     [Fact(Timeout = 15_000)]

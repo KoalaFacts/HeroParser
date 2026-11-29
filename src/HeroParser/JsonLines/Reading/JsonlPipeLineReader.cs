@@ -473,6 +473,12 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
         private ValueTask DisposeCore()
         {
+            if (pendingRead is { IsInFlight: true })
+            {
+                return ValueTask.FromException(
+                    new NotSupportedException("Cannot dispose an async enumerator while MoveNextAsync is still in progress."));
+            }
+
             completed = true;
             hasDeferredResult = false;
             deferredResult = false;

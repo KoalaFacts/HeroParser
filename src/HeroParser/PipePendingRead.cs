@@ -59,12 +59,15 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private bool pendingResult;
     private Exception? pendingException;
     private Exception? abortedException;
+    private int inFlight;
 
     public PipePendingRead(TOwner owner)
     {
         this.owner = owner;
         onReadCompleted = OnReadCompleted;
     }
+
+    internal bool IsInFlight => Volatile.Read(ref inFlight) != 0;
 
     public ValueTask<bool> Start(
         ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter awaiter,
@@ -80,6 +83,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         registeringThreadId = 0;
         abortedException = null;
         Volatile.Write(ref handoffState, HANDOFF_NONE);
+        Volatile.Write(ref inFlight, 1);
         short token = core.Version;
         if (TryRegisterAwaiterLoop(out bool result, out Exception? exception))
         {
@@ -637,12 +641,14 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
 
     private void CompleteResult(bool result)
     {
+        Volatile.Write(ref inFlight, 0);
         core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
         core.SetResult(result);
     }
 
     private void CompleteException(Exception exception)
     {
+        Volatile.Write(ref inFlight, 0);
         core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
         core.SetException(exception);
     }

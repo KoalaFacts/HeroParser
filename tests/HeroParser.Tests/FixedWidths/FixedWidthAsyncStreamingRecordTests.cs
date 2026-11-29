@@ -321,6 +321,92 @@ public sealed class FixedWidthAsyncStreamingRecordTests
     }
 
     [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_SplitOneByteStandardBoms_StripsBomAndSwitchesEncoding()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Split UTF-8 BOM [EF] [BB] [BF] across 1-byte reads on Encoding.Unicode and Encoding.Latin1.
+        await using (var unicodeBomStream = new MultiChunkReadStream([0xEF], [0xBB], [0xBF], [(byte)'A'], [(byte)'B'], [(byte)'\n']))
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(unicodeBomStream, encoding: Encoding.Unicode, leaveOpen: true))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("AB", reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        await using (var latin1BomStream = new MultiChunkReadStream([0xEF], [0xBB], [0xBF], [0xC3], [0xA9], [(byte)'\n']))
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(latin1BomStream, encoding: Encoding.Latin1, leaveOpen: true))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("é", reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        // Split UTF-16LE, UTF-16BE, UTF-32LE, and UTF-32BE BOMs when configured with Encoding.UTF8.
+        await using (var utf16LeStream = new MultiChunkReadStream([0xFF], [0xFE], [(byte)'A', 0x00, (byte)'\n', 0x00]))
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(utf16LeStream, encoding: Encoding.UTF8, leaveOpen: true))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("A", reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        await using (var utf16BeStream = new MultiChunkReadStream([0xFE], [0xFF], [0x00, (byte)'B', 0x00, (byte)'\n']))
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(utf16BeStream, encoding: Encoding.UTF8, leaveOpen: true))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("B", reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        await using (var utf32LeStream = new MultiChunkReadStream([0xFF], [0xFE], [0x00], [0x00], [(byte)'C', 0x00, 0x00, 0x00]))
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(utf32LeStream, encoding: Encoding.UTF8, leaveOpen: true))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("C", reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        await using (var utf32BeStream = new MultiChunkReadStream([0x00], [0x00], [0xFE], [0xFF], [0x00, 0x00, 0x00, (byte)'D']))
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(utf32BeStream, encoding: Encoding.UTF8, leaveOpen: true))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("D", reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        // Exact UTF-16LE BOM alone at EOF must strip the 2-byte BOM rather than yielding garbage.
+        await using (var eofBomOnly = new MultiChunkReadStream([0xFF], [0xFE]))
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(eofBomOnly, encoding: Encoding.UTF8, leaveOpen: true))
+        {
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        // Non-BOM chunks must still yield without blocking on the next read.
+        var unicodeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var unicodeLiveStream = new LiveChunkStream([(byte)'A', 0x00, (byte)'\n', 0x00], unicodeGate.Task);
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(unicodeLiveStream, encoding: Encoding.Unicode, leaveOpen: true))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("A", reader.Current.RawRecord.ToString());
+            Assert.Equal(1, unicodeLiveStream.ReadCount);
+            unicodeGate.SetResult();
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+
+        var latin1Gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var latin1LiveStream = new LiveChunkStream([(byte)'A', (byte)'\n'], latin1Gate.Task);
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(latin1LiveStream, encoding: Encoding.Latin1, leaveOpen: true))
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("A", reader.Current.RawRecord.ToString());
+            Assert.Equal(1, latin1LiveStream.ReadCount);
+            latin1Gate.SetResult();
+            Assert.False(await reader.MoveNextAsync(ct));
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
     public async Task CreateAsyncStreamReader_LongConfiguredPreambleExceeding16KiB_ReadsFullPayload()
     {
         var ct = TestContext.Current.CancellationToken;

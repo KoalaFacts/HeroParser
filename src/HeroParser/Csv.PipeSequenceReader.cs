@@ -328,6 +328,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     private readonly CsvRowBatchCursor? cursor;   // scan-ahead over a single-segment buffer; null when the options need the per-row path
     private readonly MaxInputSizeState? maxInputSizeState;
     private PipePendingRead<CsvPipeSequenceReader>? pendingRead;
+    private PipePendingRead<CsvPipeSequenceReader>? abandonedPendingRead;
 
     private bool disposed;
     private bool hasDeferredResult;
@@ -480,6 +481,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             {
                 if (!hasBufferedRead)
                 {
+                    DrainAbandonedPendingReadIfCompleted();
                     ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
@@ -892,7 +894,19 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     PipeReader IPipePendingReadHost.PipeReader => reader;
     bool IPipePendingReadHost.HasCompletedPipeReader => Volatile.Read(ref disposed);
 
-    void IPipePendingReadHost.DetachPendingRead() => pendingRead = null;
+    void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
+    {
+        abandonedPendingRead = keepForDeferredDrain ? pendingRead : null;
+        pendingRead = null;
+    }
+
+    private void DrainAbandonedPendingReadIfCompleted()
+    {
+        if (abandonedPendingRead is { } abandoned && abandoned.TryDrainCompleted())
+        {
+            abandonedPendingRead = null;
+        }
+    }
 
     void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
     {
@@ -1147,6 +1161,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
         finally
         {
+            abandonedPendingRead = null;
             cursor?.Dispose();
             if (cursor is null && columnEndsBuffer is { } rentedEnds)
             {

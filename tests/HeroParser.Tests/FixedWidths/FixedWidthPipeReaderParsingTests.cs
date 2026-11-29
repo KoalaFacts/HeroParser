@@ -639,6 +639,145 @@ public class FixedWidthPipeReaderParsingTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_FixedLengthUtf16WithBom_StripsBomAndPreservesByteFraming()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(Encoding.Unicode)
+            .WithRecordLength(6)
+            .Map(x => x.Name, f => f.Start(0).Length(3));
+
+        byte[] payload = [0xFF, 0xFE, .. Encoding.Unicode.GetBytes("ABCDEF")];
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(payload.AsMemory(0, 1), ct);
+        await pipe.Writer.FlushAsync(ct);
+        await pipe.Writer.WriteAsync(payload.AsMemory(1), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        Assert.Equal(["ABC", "DEF"], records.Select(r => r.Name).ToArray());
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_DecoderOnlyEncoding_RoutesToStreamAndCompletesPipe()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var decoderOnly = new DecoderOnlyLatin1TestEncoding();
+        var builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(decoderOnly)
+            .Map(x => x.Name, f => f.Start(0).Length(2));
+
+        var pipe = new TrackingAsyncCompletePipeReader("AB\n"u8.ToArray());
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in builder.FromPipeReaderAsync(pipe, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        Assert.Equal("AB", Assert.Single(records).Name);
+        Assert.Equal(1, pipe.CompleteAsyncCalls);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_MidMultibyteUtf8Slice_AppliesFallbackPerMappedField()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var bangUtf8 = Encoding.GetEncoding(
+            Encoding.UTF8.CodePage,
+            EncoderFallback.ReplacementFallback,
+            new DecoderReplacementFallback("!"));
+
+        byte[] validMultibyteRow = [0xC3, 0xA9, (byte)'A', (byte)'\n'];
+
+        var fluentBangBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(bangUtf8)
+            .Map(x => x.Name, f => f.Start(0).Length(1));
+        var fluentPipe = new Pipe();
+        await fluentPipe.Writer.WriteAsync(validMultibyteRow, ct);
+        await fluentPipe.Writer.CompleteAsync();
+        var fluentRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in fluentBangBuilder.FromPipeReaderAsync(fluentPipe.Reader, ct).WithCancellation(ct))
+        {
+            fluentRecords.Add(item);
+        }
+
+        Assert.Equal("!", Assert.Single(fluentRecords).Name);
+
+        var genBangBuilder = FixedWidth.Read<GeneratedSplitUtf8Record>().WithEncoding(bangUtf8);
+        var genPipe = new Pipe();
+        await genPipe.Writer.WriteAsync(validMultibyteRow, ct);
+        await genPipe.Writer.CompleteAsync();
+        var genRecords = new List<GeneratedSplitUtf8Record>();
+        await foreach (var item in genBangBuilder.FromPipeReaderAsync(genPipe.Reader, ct).WithCancellation(ct))
+        {
+            genRecords.Add(item);
+        }
+
+        Assert.Equal("!", Assert.Single(genRecords).Name);
+
+        var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        var strictPipe = new Pipe();
+        await strictPipe.Writer.WriteAsync(validMultibyteRow, ct);
+        await strictPipe.Writer.CompleteAsync();
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+        {
+            await foreach (var _ in FixedWidth.Read<GeneratedSplitUtf8Record>()
+                .WithEncoding(strictUtf8)
+                .FromPipeReaderAsync(strictPipe.Reader, ct)
+                .WithCancellation(ct))
+            {
+            }
+        });
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_SpaceReplacementFallback_TrimsDecodedPaddingAfterReplacement()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var spaceFallbackUtf8 = Encoding.GetEncoding(
+            Encoding.UTF8.CodePage,
+            EncoderFallback.ReplacementFallback,
+            new DecoderReplacementFallback(" "));
+
+        byte[] payload = [(byte)'A', 0xFF, (byte)'\n'];
+
+        var fluentBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(spaceFallbackUtf8)
+            .Map(x => x.Name, f => f.Start(0).Length(2));
+        var fluentPipe = new Pipe();
+        await fluentPipe.Writer.WriteAsync(payload, ct);
+        await fluentPipe.Writer.CompleteAsync();
+        var fluentRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in fluentBuilder.FromPipeReaderAsync(fluentPipe.Reader, ct).WithCancellation(ct))
+        {
+            fluentRecords.Add(item);
+        }
+
+        Assert.Equal("A", Assert.Single(fluentRecords).Name);
+
+        var genBuilder = FixedWidth.Read<GeneratedPipeNameRecord>().WithEncoding(spaceFallbackUtf8);
+        var genPipe = new Pipe();
+        await genPipe.Writer.WriteAsync(payload, ct);
+        await genPipe.Writer.CompleteAsync();
+        var genRecords = new List<GeneratedPipeNameRecord>();
+        await foreach (var item in genBuilder.FromPipeReaderAsync(genPipe.Reader, ct).WithCancellation(ct))
+        {
+            genRecords.Add(item);
+        }
+
+        Assert.Equal("A", Assert.Single(genRecords).Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task FixedWidthPipeReader_StrictUtf8WithCustomNonUtf8Preamble_MatchesStreamBomBehavior()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -711,6 +850,33 @@ public class FixedWidthPipeReaderParsingTests
     {
         [PositionalMap(Start = 0, Length = 2)]
         public string? Name { get; set; }
+    }
+
+    [GenerateBinder]
+    public sealed class GeneratedSplitUtf8Record
+    {
+        [PositionalMap(Start = 0, Length = 1)]
+        public string? Name { get; set; }
+    }
+
+    private sealed class DecoderOnlyLatin1TestEncoding : Encoding
+    {
+        public override int GetByteCount(char[] chars, int index, int count) => throw new NotSupportedException();
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex) => throw new NotSupportedException();
+        public override int GetCharCount(byte[] bytes, int index, int count) => count;
+
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+        {
+            for (int i = 0; i < byteCount; i++)
+            {
+                chars[charIndex + i] = (char)bytes[byteIndex + i];
+            }
+
+            return byteCount;
+        }
+
+        public override int GetMaxByteCount(int charCount) => throw new NotSupportedException();
+        public override int GetMaxCharCount(int byteCount) => byteCount;
     }
 
     [GenerateBinder]

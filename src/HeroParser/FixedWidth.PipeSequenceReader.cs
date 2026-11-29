@@ -5,6 +5,7 @@ using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using HeroParser.FixedWidths;
+using HeroParser.Internal;
 
 namespace HeroParser;
 
@@ -13,7 +14,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private readonly PipeReader reader;
     private readonly FixedWidthReadOptions options;
     private readonly bool trackSourceLineNumbers;
+    private readonly bool useUtf8Bom;
+    private readonly byte[]? nonUtf8Bom;
     private PipePendingRead<FixedWidthPipeSequenceReader>? pendingRead;
+    private PipePendingRead<FixedWidthPipeSequenceReader>? abandonedPendingRead;
 
     private bool disposed;
     private bool completed;
@@ -40,7 +44,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private int currentRecordNumber;
     private int currentSourceLineNumber;
 
-    internal FixedWidthPipeSequenceReader(PipeReader reader, FixedWidthReadOptions options)
+    internal FixedWidthPipeSequenceReader(PipeReader reader, FixedWidthReadOptions options, Encoding? encoding = null)
     {
         this.reader = reader;
         this.options = options;
@@ -49,6 +53,59 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         pendingHeaderRow = options.HasHeaderRow;
         sourceLineNumber = trackSourceLineNumbers ? 1 : 0;
         previousRecordEndedWithCr = false;
+        useUtf8Bom = encoding is null || Utf8SpanParser.IsUtf8Encoding(encoding);
+        nonUtf8Bom = useUtf8Bom ? null : ResolveNonUtf8Bom(encoding!);
+    }
+
+    private static byte[]? ResolveNonUtf8Bom(Encoding encoding)
+    {
+        byte[] preamble = encoding.GetPreamble();
+        if (preamble.Length > 0)
+        {
+            return preamble;
+        }
+
+        return encoding.CodePage switch
+        {
+            1200 => [0xFF, 0xFE],
+            1201 => [0xFE, 0xFF],
+            12000 => [0xFF, 0xFE, 0x00, 0x00],
+            12001 => [0x00, 0x00, 0xFE, 0xFF],
+            _ => null
+        };
+    }
+
+    private static bool TryProcessNonUtf8Bom(ref ReadOnlySequence<byte> buffer, bool isCompleted, byte[] bom, ref bool bomProcessed)
+    {
+        if (bomProcessed)
+        {
+            return true;
+        }
+
+        var probe = new SequenceReader<byte>(buffer);
+        for (int i = 0; i < bom.Length; i++)
+        {
+            if (!probe.TryRead(out byte b))
+            {
+                if (!isCompleted)
+                {
+                    return false;
+                }
+
+                bomProcessed = true;
+                return true;
+            }
+
+            if (b != bom[i])
+            {
+                bomProcessed = true;
+                return true;
+            }
+        }
+
+        buffer = buffer.Slice(bom.Length);
+        bomProcessed = true;
+        return true;
     }
 
     internal FixedWidthPipeSequenceRow Current
@@ -155,6 +212,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 if (!hasBufferedRead)
                 {
+                    DrainAbandonedPendingReadIfCompleted();
                     ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
@@ -229,16 +287,32 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
 
         var buffer = originalBuffer;
-        if (!FixedWidth.TryProcessUtf8Bom(ref buffer, result.IsCompleted, ref bomProcessed, out bool bomDetected))
+        if (nonUtf8Bom is not null)
         {
-            reader.AdvanceTo(buffer.Start, buffer.End);
-            previousUnreadBytes = buffer.Length;
-            return;
+            if (!TryProcessNonUtf8Bom(ref buffer, result.IsCompleted, nonUtf8Bom, ref bomProcessed))
+            {
+                reader.AdvanceTo(buffer.Start, buffer.End);
+                previousUnreadBytes = buffer.Length;
+                return;
+            }
         }
-
-        if (bomDetected)
+        else if (useUtf8Bom)
         {
-            Utf8BomDetected = true;
+            if (!FixedWidth.TryProcessUtf8Bom(ref buffer, result.IsCompleted, ref bomProcessed, out bool bomDetected))
+            {
+                reader.AdvanceTo(buffer.Start, buffer.End);
+                previousUnreadBytes = buffer.Length;
+                return;
+            }
+
+            if (bomDetected)
+            {
+                Utf8BomDetected = true;
+            }
+        }
+        else
+        {
+            bomProcessed = true;
         }
 
         bufferedData = buffer;
@@ -269,7 +343,19 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     PipeReader IPipePendingReadHost.PipeReader => reader;
     bool IPipePendingReadHost.HasCompletedPipeReader => Volatile.Read(ref disposed);
 
-    void IPipePendingReadHost.DetachPendingRead() => pendingRead = null;
+    void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
+    {
+        abandonedPendingRead = keepForDeferredDrain ? pendingRead : null;
+        pendingRead = null;
+    }
+
+    private void DrainAbandonedPendingReadIfCompleted()
+    {
+        if (abandonedPendingRead is { } abandoned && abandoned.TryDrainCompleted())
+        {
+            abandonedPendingRead = null;
+        }
+    }
 
     void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
     {
@@ -612,6 +698,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     {
         try
         {
+            abandonedPendingRead = null;
             ExceptionDispatchInfo? releaseFailure = null;
             if (hasBufferedRead)
             {

@@ -691,11 +691,18 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             return true;
         }
 
-        Span<byte> lf = stackalloc byte[4];
-        Span<byte> cr = stackalloc byte[4];
-        return encoding.GetMaxByteCount(1) <= 4
-            && encoding.GetBytes("\n".AsSpan(), lf) == 1 && lf[0] == (byte)'\n'
-            && encoding.GetBytes("\r".AsSpan(), cr) == 1 && cr[0] == (byte)'\r';
+        try
+        {
+            Span<byte> lf = stackalloc byte[4];
+            Span<byte> cr = stackalloc byte[4];
+            return encoding.GetMaxByteCount(1) <= 4
+                && encoding.GetBytes("\n".AsSpan(), lf) == 1 && lf[0] == (byte)'\n'
+                && encoding.GetBytes("\r".AsSpan(), cr) == 1 && cr[0] == (byte)'\r';
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            return false;
+        }
     }
 
     private async ValueTask<FixedWidthRecordDescriptor<T>> BuildDescriptorAsync(
@@ -745,7 +752,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             yield break;
         }
 
-        var sequenceReader = new FixedWidthPipeSequenceReader(reader, options);
+        var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
         await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
 
         if (readMapSource is not null)

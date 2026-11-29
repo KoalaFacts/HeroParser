@@ -405,8 +405,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
             FixedWidthRecordBinderFactory.TryCreateGeneratedByteBinder<T>(culture, nullValues, out var generatedByteBinder))
         {
             FixedWidthDescriptorBinder<T>? fallbackDescriptorBinder = null;
-            if (!Utf8SpanParser.SupportsDirectUtf8Bytes(encoding) &&
-                encoding.DecoderFallback is not DecoderExceptionFallback)
+            if (!Utf8SpanParser.SupportsDirectUtf8Bytes(encoding))
             {
                 fallbackDescriptorBinder =
                     FixedWidthRecordBinderFactory.TryCreateDescriptorBinder<T>(culture, nullValues, out var descriptorCharBinder)
@@ -513,9 +512,13 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     contiguousRow = row.CreateContiguousRow(rawSpan);
                 }
 
-                if (validateUtf8Fallback && !Utf8.IsValid(rawSpan))
+                if (validateUtf8Fallback)
                 {
-                    _ = effectiveEncoding.GetCharCount(rawSpan);
+                    if (!Utf8.IsValid(rawSpan))
+                    {
+                        _ = effectiveEncoding.GetCharCount(rawSpan);
+                    }
+
                     bound = fallbackDescriptorBinder is not null
                         ? fallbackDescriptorBinder.TryBindWithEncoding(contiguousRow, effectiveEncoding, out record, errors: null)
                         : binder.TryBind(contiguousRow, out record, errors: null);

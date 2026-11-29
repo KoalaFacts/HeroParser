@@ -2581,6 +2581,80 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_OnCompletedThrowsBeforeRegistering_DrainsWhenCompletedForRetryAndJsonlReopen()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Case A: One-shot throw before registering on OnCompleted (JSONL disposed before delivery, then reopened).
+        using (var jsonlPipe = new ThrowBeforeRegisterRealPipeReader("{\"k\":1}\n{\"k\":2}\n"u8.ToArray(), throwOnlyFirstRegistration: true))
+        {
+            var faulted = Jsonl.ReadLinesAsync(jsonlPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await faulted.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("oncompleted-before-register", ex.Message);
+
+            await faulted.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await jsonlPipe.DeliverDelayedReadAsync(ct);
+
+            var reopenedActual = new List<string>();
+            await foreach (var line in Jsonl.ReadLinesAsync(jsonlPipe, cancellationToken: ct).WithCancellation(ct))
+            {
+                reopenedActual.Add(line.ToString());
+            }
+
+            Assert.Equal(["{\"k\":1}", "{\"k\":2}"], reopenedActual);
+        }
+
+        // Case B: Unconditional throw before registering on OnCompleted (retry after result arrives drains via abandoned awaiter).
+        await AssertUnconditionalThrowBeforeRegisterRetryAsync(
+            "a,b\nc,d\n"u8.ToArray(),
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ["a", "c"],
+            row => row[0].ToString(),
+            ct);
+
+        await AssertUnconditionalThrowBeforeRegisterRetryAsync(
+            "ROW1\nROW2\n"u8.ToArray(),
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ["ROW1", "ROW2"],
+            row => row.ToDecodedString(),
+            ct);
+
+        await AssertUnconditionalThrowBeforeRegisterRetryAsync(
+            "{\"k\":1}\n{\"k\":2}\n"u8.ToArray(),
+            (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ["{\"k\":1}", "{\"k\":2}"],
+            line => line.ToString(),
+            ct);
+
+        static async Task AssertUnconditionalThrowBeforeRegisterRetryAsync<T>(
+            byte[] payload,
+            Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            string[] expectedRows,
+            Func<T, string> formatRow,
+            CancellationToken token)
+        {
+            using var pipe = new ThrowBeforeRegisterRealPipeReader(payload, throwOnlyFirstRegistration: false);
+            await using var enumerator = createEnumerator(pipe, token);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal("oncompleted-before-register", ex.Message);
+
+            await pipe.DeliverDelayedReadAsync(token);
+
+            var actual = new List<string>();
+            while (await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token))
+            {
+                actual.Add(formatRow(enumerator.Current));
+            }
+
+            Assert.Equal(expectedRows, actual);
+        }
+    }
+
     private sealed class DispatchThenThrowOnCompletedPipeReader(byte[] firstChunk)
         : PipeReader, IValueTaskSource<ReadResult>, IDisposable
     {
@@ -2965,6 +3039,95 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             }
 
             throw new InvalidOperationException("drain-oncompleted-delayed-failed");
+        }
+    }
+
+    private sealed class ThrowBeforeRegisterRealPipeReader(byte[] payload, bool throwOnlyFirstRegistration)
+        : PipeReader, IDisposable
+    {
+        private readonly Pipe innerPipe = new();
+        private readonly bool throwOnlyFirstRegistration = throwOnlyFirstRegistration;
+        private int registrationAttempts;
+        private int interceptRead = 1;
+        private int pendingDelivered;
+        private bool disposed;
+
+        public async Task DeliverDelayedReadAsync(CancellationToken token)
+        {
+            await innerPipe.Writer.WriteAsync(payload, token);
+            await innerPipe.Writer.CompleteAsync();
+
+            if (throwOnlyFirstRegistration)
+            {
+                SpinWait.SpinUntil(() => Volatile.Read(ref pendingDelivered) != 0, 5000);
+            }
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            disposed = true;
+            innerPipe.Writer.Complete();
+            innerPipe.Reader.Complete();
+        }
+
+        public override bool TryRead(out ReadResult result) => innerPipe.Reader.TryRead(out result);
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref interceptRead, 0) == 1)
+            {
+                ValueTask<ReadResult> innerRead = innerPipe.Reader.ReadAsync(cancellationToken);
+                return new ValueTask<ReadResult>(new InterceptingSource(this, innerRead), token: 0);
+            }
+
+            return innerPipe.Reader.ReadAsync(cancellationToken);
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => innerPipe.Reader.AdvanceTo(consumed);
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => innerPipe.Reader.AdvanceTo(consumed, examined);
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) => innerPipe.Reader.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => innerPipe.Reader.CompleteAsync(exception);
+
+        private sealed class InterceptingSource(ThrowBeforeRegisterRealPipeReader owner, ValueTask<ReadResult> innerRead)
+            : IValueTaskSource<ReadResult>
+        {
+            private readonly ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter innerAwaiter =
+                innerRead.ConfigureAwait(false).GetAwaiter();
+
+            public ReadResult GetResult(short token)
+            {
+                ReadResult result = innerAwaiter.GetResult();
+                Volatile.Write(ref owner.pendingDelivered, 1);
+                return result;
+            }
+
+            public ValueTaskSourceStatus GetStatus(short token)
+            {
+                if (innerAwaiter.IsCompleted)
+                {
+                    Volatile.Write(ref owner.pendingDelivered, 1);
+                    return ValueTaskSourceStatus.Succeeded;
+                }
+
+                return ValueTaskSourceStatus.Pending;
+            }
+
+            public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            {
+                int attempt = Interlocked.Increment(ref owner.registrationAttempts);
+                if (attempt == 1 || !owner.throwOnlyFirstRegistration)
+                {
+                    throw new InvalidOperationException("oncompleted-before-register");
+                }
+
+                innerAwaiter.OnCompleted(() => continuation(state));
+            }
         }
     }
 

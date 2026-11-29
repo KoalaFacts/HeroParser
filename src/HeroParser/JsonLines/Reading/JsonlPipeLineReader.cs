@@ -52,6 +52,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         private readonly CancellationToken cancellationToken;
 
         private PipePendingRead<Enumerator>? pendingRead;
+        private PipePendingRead<Enumerator>? abandonedPendingRead;
         private byte[]? rentedLineBuffer;
         private ReadOnlySequence<byte> bufferedData;
         private SequencePosition bufferedExamined;
@@ -188,6 +189,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     {
                         if (!hasBufferedRead)
                         {
+                            DrainAbandonedPendingReadIfCompleted();
                             ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                             if (!readTask.IsCompleted)
                             {
@@ -284,7 +286,19 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         PipeReader IPipePendingReadHost.PipeReader => reader;
         bool IPipePendingReadHost.HasCompletedPipeReader => false;
 
-        void IPipePendingReadHost.DetachPendingRead() => pendingRead = null;
+        void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
+        {
+            abandonedPendingRead = keepForDeferredDrain ? pendingRead : null;
+            pendingRead = null;
+        }
+
+        private void DrainAbandonedPendingReadIfCompleted()
+        {
+            if (abandonedPendingRead is { } abandoned && abandoned.TryDrainCompleted())
+            {
+                abandonedPendingRead = null;
+            }
+        }
 
         void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
         {
@@ -465,6 +479,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             try
             {
+                DrainAbandonedPendingReadIfCompleted();
                 if (hasBufferedRead)
                 {
                     ReleaseBufferedRead(bufferedData.Start, bufferedData.Start);

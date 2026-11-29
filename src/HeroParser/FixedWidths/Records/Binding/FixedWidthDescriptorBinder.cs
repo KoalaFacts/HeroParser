@@ -89,8 +89,16 @@ public sealed class FixedWidthDescriptorBinder<T> : IFixedWidthSourceBinder<T>, 
         for (int i = 0; i < props.Length; i++)
         {
             var prop = props[i];
-            var field = row.GetField(prop.Start, prop.Length, prop.PadChar, prop.Alignment);
-            ReadOnlySpan<char> span = encoding.GetString(field.ByteSpan).AsSpan();
+            var rawField = row.GetRawField(prop.Start, prop.Length);
+            ReadOnlySpan<char> decoded = encoding.GetString(rawField.ByteSpan).AsSpan();
+            ReadOnlySpan<char> span = prop.Alignment switch
+            {
+                FieldAlignment.Left => decoded.TrimEnd(prop.PadChar),
+                FieldAlignment.Right => decoded.TrimStart(prop.PadChar),
+                FieldAlignment.Center => decoded.Trim(prop.PadChar),
+                FieldAlignment.None => decoded,
+                _ => decoded
+            };
             hasErrors |= BindCharField(ref instance, prop, span, row.RecordNumber, row.SourceLineNumber, errors);
         }
 

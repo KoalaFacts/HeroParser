@@ -24,7 +24,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
     private SequencePosition bufferedExamined;
     private ReadOnlySequence<byte> bufferedData;
     private ReadOnlySequence<byte> currentRowData;
-    private long remainingRowsToSkip;
+    private long remainingSkipRows;
+    private bool pendingHeaderRow;
     private int recordCount;
     private int sourceLineNumber;
     private bool previousRecordEndedWithCr;
@@ -38,7 +39,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         this.reader = reader;
         this.options = options;
         trackSourceLineNumbers = options.TrackSourceLineNumbers;
-        remainingRowsToSkip = (long)options.SkipRows + (options.HasHeaderRow ? 1 : 0);
+        remainingSkipRows = options.SkipRows;
+        pendingHeaderRow = options.HasHeaderRow;
         sourceLineNumber = trackSourceLineNumbers ? 1 : 0;
         previousRecordEndedWithCr = false;
     }
@@ -332,6 +334,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
         private void OnReadCompletedCore()
         {
+            bool hasResult = false;
+            bool completionResult = false;
+            bool continueLoop = false;
+            Exception? failure = null;
             try
             {
                 ReadResult result = readAwaiter.GetResult();
@@ -349,8 +355,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                             return;
                         }
 
-                        CompleteResult(hasMore);
-                        return;
+                        hasResult = true;
+                        completionResult = hasMore;
+                        break;
                     }
 
                     ValueTask<ReadResult> nextRead = owner.reader.ReadAsync(cancellationToken);
@@ -366,8 +373,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
                         pendingExecutionContext = null;
                         pendingFlowSuppressed = false;
-                        RegisterAwaiterLoop();
-                        return;
+                        continueLoop = true;
+                        break;
                     }
 
                     owner.ProcessReadResult(nextRead.Result, cancellationToken);
@@ -384,7 +391,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 }
 
                 pendingException = null;
-                CompleteException(ex);
+                failure = ex;
+            }
+
+            if (continueLoop)
+            {
+                RegisterAwaiterLoop();
+            }
+            else if (failure is not null)
+            {
+                CompleteException(failure);
+            }
+            else if (hasResult)
+            {
+                CompleteResult(completionResult);
             }
         }
 
@@ -421,14 +441,22 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (remainingRowsToSkip > 0)
+                if (remainingSkipRows > 0 || pendingHeaderRow)
                 {
                     if (trackSourceLineNumbers)
                     {
                         sourceLineNumber += new FixedWidthLineScanner().CountNewlines(rowData, ref previousRecordEndedWithCr);
                     }
 
-                    remainingRowsToSkip--;
+                    if (remainingSkipRows > 0)
+                    {
+                        remainingSkipRows--;
+                    }
+                    else
+                    {
+                        pendingHeaderRow = false;
+                    }
+
                     continue;
                 }
 
@@ -450,7 +478,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 return true;
             }
 
-            if (bufferedIsCompleted && unreadBuffer.Length > 0 && remainingRowsToSkip <= 0)
+            if (bufferedIsCompleted && unreadBuffer.Length > 0 && remainingSkipRows <= 0 && !pendingHeaderRow)
             {
                 FixedWidth.ThrowInvalidPipeRecordLength(
                     recordLength,
@@ -467,9 +495,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 cancellationToken.ThrowIfCancellationRequested();
                 int rowStartLine = trackSourceLineNumbers ? sourceLineNumber : 0;
 
-                if (remainingRowsToSkip > 0)
+                if (remainingSkipRows > 0)
                 {
-                    remainingRowsToSkip--;
+                    remainingSkipRows--;
                     if (trackSourceLineNumbers)
                     {
                         sourceLineNumber++;
@@ -480,6 +508,17 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
                 if (rowData.Length == 0 && options.SkipEmptyLines)
                 {
+                    if (trackSourceLineNumbers)
+                    {
+                        sourceLineNumber++;
+                    }
+
+                    continue;
+                }
+
+                if (pendingHeaderRow)
+                {
+                    pendingHeaderRow = false;
                     if (trackSourceLineNumbers)
                     {
                         sourceLineNumber++;

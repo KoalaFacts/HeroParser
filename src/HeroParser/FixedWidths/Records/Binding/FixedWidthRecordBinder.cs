@@ -358,6 +358,8 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                 });
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (bound)
             {
                 yield return record;
@@ -481,6 +483,8 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     });
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
+
                 if (bound)
                 {
                     yield return record;
@@ -593,6 +597,8 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                         RecordsProcessed = recordsProcessed
                     });
                 }
+
+                cancellationToken.ThrowIfCancellationRequested();
 
                 if (bound)
                 {

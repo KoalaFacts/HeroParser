@@ -970,6 +970,10 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
         private void OnReadCompletedCore()
         {
+            bool hasResult = false;
+            bool completionResult = false;
+            bool continueLoop = false;
+            Exception? failure = null;
             try
             {
                 ReadResult result = readAwaiter.GetResult();
@@ -987,8 +991,9 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                             return;
                         }
 
-                        CompleteResult(hasRow);
-                        return;
+                        hasResult = true;
+                        completionResult = hasRow;
+                        break;
                     }
 
                     ValueTask<ReadResult> nextRead = owner.reader.ReadAsync(cancellationToken);
@@ -1004,8 +1009,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
                         pendingExecutionContext = null;
                         pendingFlowSuppressed = false;
-                        RegisterAwaiterLoop();
-                        return;
+                        continueLoop = true;
+                        break;
                     }
 
                     owner.ProcessReadResult(nextRead.Result, cancellationToken);
@@ -1022,7 +1027,20 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 }
 
                 pendingException = null;
-                CompleteException(ex);
+                failure = ex;
+            }
+
+            if (continueLoop)
+            {
+                RegisterAwaiterLoop();
+            }
+            else if (failure is not null)
+            {
+                CompleteException(failure);
+            }
+            else if (hasResult)
+            {
+                CompleteResult(completionResult);
             }
         }
 

@@ -2278,4 +2278,135 @@ public class FixedWidthAndJsonlPipeAllocationTests
             SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_ThrowingSynchronizationContextPostOnInlineScheduler_DoesNotDoubleComplete()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await AssertSingleCompletionFailureAsync(
+            "a,b\n"u8.ToArray(),
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct);
+
+        await AssertSingleCompletionFailureAsync(
+            "ALICE\n"u8.ToArray(),
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct);
+
+        await AssertSingleCompletionFailureAsync(
+            "{\"id\":1}\n"u8.ToArray(),
+            (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct);
+
+        static async Task AssertSingleCompletionFailureAsync<T>(
+            byte[] rowBytes,
+            Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            CancellationToken token)
+        {
+            var pipe = new Pipe(new PipeOptions(readerScheduler: PipeScheduler.Inline, writerScheduler: PipeScheduler.Inline));
+            await using var enumerator = createEnumerator(pipe.Reader, token);
+
+            var priorSync = SynchronizationContext.Current;
+            Task<bool> pendingMoveTask;
+            try
+            {
+                SynchronizationContext.SetSynchronizationContext(new ThrowingPostSyncContext());
+                pendingMoveTask = AwaitMoveNextAsync(enumerator);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(priorSync);
+            }
+
+            Assert.False(pendingMoveTask.IsCompleted);
+            var writerEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await pipe.Writer.WriteAsync(rowBytes, token));
+            Assert.Equal("sync-post-failed", writerEx.Message);
+
+            await pipe.Writer.CompleteAsync();
+        }
+
+        static async Task<bool> AwaitMoveNextAsync<T>(IAsyncEnumerator<T> enumerator)
+            => await enumerator.MoveNextAsync();
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task JsonlPipeReader_CancellationRequestedDuringRead_ThrowsOnSyncAndSuspendedReads()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Synchronous read cancels token inside ReadAsync before returning valid line.
+        using (var syncCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            var syncPipe = new CancelDuringReadJsonlPipeReader(syncCts, suspendFirstRead: false);
+            await using var enumerator = Jsonl.ReadLinesAsync(syncPipe, cancellationToken: syncCts.Token).GetAsyncEnumerator(syncCts.Token);
+            ValueTask<bool> moveTask = enumerator.MoveNextAsync();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await moveTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        // Suspended read cancels token before completing ReadResult.
+        using (var asyncCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            var asyncPipe = new CancelDuringReadJsonlPipeReader(asyncCts, suspendFirstRead: true);
+            await using var enumerator = Jsonl.ReadLinesAsync(asyncPipe, cancellationToken: asyncCts.Token).GetAsyncEnumerator(asyncCts.Token);
+            ValueTask<bool> pendingMove = enumerator.MoveNextAsync();
+            Assert.False(pendingMove.IsCompleted);
+
+            asyncCts.Cancel();
+            asyncPipe.CompleteFirstRead();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+    }
+
+    private sealed class ThrowingPostSyncContext : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state)
+            => throw new InvalidOperationException("sync-post-failed");
+    }
+
+    private sealed class CancelDuringReadJsonlPipeReader(
+        CancellationTokenSource ctsToCancel,
+        bool suspendFirstRead)
+        : PipeReader, IValueTaskSource<ReadResult>
+    {
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+        private readonly byte[] line = "{}\n"u8.ToArray();
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!suspendFirstRead)
+            {
+                ctsToCancel.Cancel();
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(line), isCanceled: false, isCompleted: true));
+            }
+
+            core.Reset();
+            return new ValueTask<ReadResult>(this, core.Version);
+        }
+
+        public void CompleteFirstRead()
+            => core.SetResult(new ReadResult(new ReadOnlySequence<byte>(line), isCanceled: false, isCompleted: true));
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+        public ReadResult GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => core.OnCompleted(continuation, state, token, flags);
+    }
 }

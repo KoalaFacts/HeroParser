@@ -974,6 +974,143 @@ public class FixedWidthAsyncStreamReaderTests
         Assert.Equal(syncEx.Message, asyncEx.Message);
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task DisposeAsync_WhileReadSuspended_DefersByteBufferReturnUntilReadCompletes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var stream = new GatedFirstReadStream(ct);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(stream);
+
+        ValueTask<bool> pendingMove = reader.MoveNextAsync(ct);
+        Memory<byte> inFlightDest = await stream.EnteredFirstRead.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.True(System.Runtime.InteropServices.MemoryMarshal.TryGetArray<byte>(inFlightDest, out var segment));
+        byte[] rentedByteBuffer = segment.Array!;
+
+        await reader.DisposeAsync();
+
+        var probedBuffers = new List<byte[]>();
+        try
+        {
+            for (int i = 0; i < 32; i++)
+            {
+                byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(rentedByteBuffer.Length);
+                probedBuffers.Add(rented);
+                Assert.NotSame(rentedByteBuffer, rented);
+            }
+        }
+        finally
+        {
+            foreach (var b in probedBuffers)
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(b, clearArray: false);
+            }
+        }
+
+        Encoding.UTF8.GetBytes("ALICE", inFlightDest.Span);
+        stream.ReleaseFirstRead(5);
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
+            await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task HeaderWithSkipEmptyLines_LeadingBlankLine_AgreesAcrossSyncStreamAndPipe()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const string payload = "\nName\nJOHN\n";
+        var builder = FixedWidth.Read<PartialHeaderRecord>()
+            .WithHeader()
+            .SkipEmptyLines()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        var syncRecords = builder.FromText(payload).Records;
+        var singleSync = Assert.Single(syncRecords);
+        Assert.Equal("JOHN", singleSync.Name);
+
+        await using var stream = CreateStream(payload);
+        var asyncRecords = new List<PartialHeaderRecord>();
+        await foreach (var item in builder.FromStreamAsync(stream, ct).WithCancellation(ct))
+        {
+            asyncRecords.Add(item);
+        }
+
+        var singleAsync = Assert.Single(asyncRecords);
+        Assert.Equal("JOHN", singleAsync.Name);
+
+        var options = new FixedWidthReadOptions { HasHeaderRow = true, SkipEmptyLines = true };
+        var spanReader = FixedWidth.ReadFromUtf8ByteSpan(Encoding.UTF8.GetBytes(payload), options);
+        Assert.True(spanReader.MoveNext());
+        Assert.Equal("JOHN", Encoding.UTF8.GetString(spanReader.Current.RawRecord));
+        Assert.False(spanReader.MoveNext());
+
+        var pipe = new System.IO.Pipelines.Pipe();
+        await pipe.Writer.WriteAsync(Encoding.UTF8.GetBytes(payload), ct);
+        await pipe.Writer.CompleteAsync();
+        await using var pipeEnum = FixedWidth.ReadFromPipeReaderAsync(pipe.Reader, options, ct).GetAsyncEnumerator(ct);
+        Assert.True(await pipeEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("JOHN", Encoding.UTF8.GetString(pipeEnum.Current.RawRecord));
+        Assert.False(await pipeEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FromStreamAsync_ProgressReportCancelsToken_StopsBeforeYieldingRecord()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var progress = new SyncCancelProgress(cts);
+        var builder = FixedWidth.Read<PartialHeaderRecord>()
+            .WithProgress(progress, intervalRows: 1)
+            .Map(x => x.Name, f => f.Start(0).Length(4));
+
+        await using var stream = CreateStream("JOHN\nJANE\n");
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var _ in builder.FromStreamAsync(stream, cts.Token).WithCancellation(cts.Token))
+            {
+            }
+        });
+    }
+
+    private sealed class SyncCancelProgress(CancellationTokenSource cts) : IProgress<HeroParser.FixedWidths.Records.FixedWidthProgress>
+    {
+        public void Report(HeroParser.FixedWidths.Records.FixedWidthProgress value) => cts.Cancel();
+    }
+
+    private sealed class GatedFirstReadStream(CancellationToken testCt) : Stream
+    {
+        private readonly TaskCompletionSource<Memory<byte>> entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<int> release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int calls;
+
+        public Task<Memory<byte>> EnteredFirstRead => entered.Task;
+        public void ReleaseFirstRead(int bytesRead) => release.TrySetResult(bytesRead);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                entered.TrySetResult(buffer);
+                return await release.Task.WaitAsync(TimeSpan.FromSeconds(5), testCt).ConfigureAwait(false);
+            }
+
+            return 0;
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed class PartialHeaderRecord
     {
         public string? Name { get; set; }

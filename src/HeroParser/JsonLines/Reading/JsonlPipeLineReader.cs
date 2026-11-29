@@ -231,6 +231,12 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
             }
 
+            if (cancellationToken.IsCancellationRequested)
+            {
+                reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
             bufferedData = result.Buffer;
             bufferedExamined = result.Buffer.End;
             bufferedIsCompleted = result.IsCompleted;
@@ -356,6 +362,10 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             private void OnReadCompletedCore()
             {
+                bool hasResult = false;
+                bool completionResult = false;
+                bool continueLoop = false;
+                Exception? failure = null;
                 try
                 {
                     ReadResult result = readAwaiter.GetResult();
@@ -374,8 +384,9 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                                 return;
                             }
 
-                            CompleteResult(true);
-                            return;
+                            hasResult = true;
+                            completionResult = true;
+                            break;
                         }
 
                         if (step == BufferedStep.Completed)
@@ -386,8 +397,9 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                                 return;
                             }
 
-                            CompleteResult(false);
-                            return;
+                            hasResult = true;
+                            completionResult = false;
+                            break;
                         }
 
                         ValueTask<ReadResult> nextRead = owner.reader.ReadAsync(owner.cancellationToken);
@@ -403,8 +415,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
                             pendingExecutionContext = null;
                             pendingFlowSuppressed = false;
-                            RegisterAwaiterLoop();
-                            return;
+                            continueLoop = true;
+                            break;
                         }
 
                         owner.ProcessReadResult(nextRead.Result);
@@ -420,7 +432,20 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     }
 
                     pendingException = null;
-                    CompleteException(ex);
+                    failure = ex;
+                }
+
+                if (continueLoop)
+                {
+                    RegisterAwaiterLoop();
+                }
+                else if (failure is not null)
+                {
+                    CompleteException(failure);
+                }
+                else if (hasResult)
+                {
+                    CompleteResult(completionResult);
                 }
             }
 

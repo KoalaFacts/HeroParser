@@ -363,6 +363,8 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
             private void OnMoveNextCompletedCore()
             {
+                bool result = false;
+                Exception? failure = null;
                 try
                 {
                     bool hasRow = moveNextAwaiter.GetResult();
@@ -370,18 +372,27 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     if (!hasRow)
                     {
                         owner.completed = true;
-                        CompleteResult(false);
-                        return;
                     }
-
-                    owner.cancellationToken.ThrowIfCancellationRequested();
-                    owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
-                    CompleteResult(true);
+                    else
+                    {
+                        owner.cancellationToken.ThrowIfCancellationRequested();
+                        owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
+                        result = true;
+                    }
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
                     moveNextAwaiter = default;
-                    CompleteException(ex);
+                    failure = ex;
+                }
+
+                if (failure is not null)
+                {
+                    CompleteException(failure);
+                }
+                else
+                {
+                    CompleteResult(result);
                 }
             }
 

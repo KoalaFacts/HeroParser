@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using System.Text;
 using HeroParser.FixedWidths;
 using System.Globalization;
@@ -148,6 +149,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns><see langword="true"/> when another record was parsed; otherwise, <see langword="false"/>.</returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<bool> MoveNextAsync(CancellationToken cancellationToken = default)
     {
         EnterActiveOperation();
@@ -243,6 +245,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SkipHeaderRowAsync(CancellationToken cancellationToken)
     {
         if (options.RecordLength is { } fixedLength)
@@ -254,6 +257,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         _ = await ConsumeHeaderLineAsync(cancellationToken, allocateString: false).ConfigureAwait(false);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<string?> ConsumeHeaderLineAsync(CancellationToken cancellationToken, bool allocateString)
     {
         int scanned = 0;
@@ -338,6 +342,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SkipInitialRowsAsync(long rowsToSkip, CancellationToken cancellationToken)
     {
         if (options.RecordLength is { } fixedLength)
@@ -421,6 +426,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask SkipInitialFixedLengthRowsAsync(long rowsToSkip, int recordLength, CancellationToken cancellationToken)
     {
         while (initialRowsSkipped < rowsToSkip)
@@ -458,6 +464,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> MoveNextFixedLengthAsync(int recordLength, CancellationToken cancellationToken)
     {
         while (true)
@@ -519,6 +526,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> MoveNextLineBasedAsync(CancellationToken cancellationToken)
     {
         int scanned = 0;
@@ -637,6 +645,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FillBufferAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -857,6 +866,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         return TryResolveTrailingCrAtCapAsync(cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> TryResolveTrailingCrAtCapAsync(CancellationToken cancellationToken)
     {
         await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
@@ -868,6 +878,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         return endOfStream ? 0 : -1;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> ResolveStagedTerminatorAtCapAsync(CancellationToken cancellationToken)
     {
         if (pendingCapCrConsumed)
@@ -927,6 +938,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FillStagedForLookaheadAsync(CancellationToken cancellationToken)
     {
         while (stagedOffset >= stagedLength && !endOfStream)
@@ -988,6 +1000,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ReadNextByteChunkAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -1005,12 +1018,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> ReadIntoByteBufferAsync(int destinationOffset, int count, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
-        int read = await countingStream.ReadAsync(byteBuffer.AsMemory(destinationOffset, count), cancellationToken).ConfigureAwait(false);
+        ValueTask<int> readTask = countingStream.ReadAsync(byteBuffer.AsMemory(destinationOffset, count), cancellationToken);
+        int read = readTask.IsCompletedSuccessfully
+            ? readTask.Result
+            : await readTask.ConfigureAwait(false);
         ThrowIfDisposed();
         return read;
     }
@@ -1122,6 +1139,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         return true;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ResolveStandardBomAsync(CancellationToken cancellationToken)
     {
         while (detectEncoding && byteOffset < byteLength)
@@ -1138,7 +1156,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return;
             }
 
-            if (!IsAmbiguousStandardBomPrefix(byteBuffer.AsSpan(byteOffset, byteLength - byteOffset), !options.RecordLength.HasValue))
+            bool allowNullByteBomPrefix = !options.RecordLength.HasValue || activeEncoding.CodePage == 12001;
+            bool allowUtf32LeDisambiguation = activeEncoding.CodePage != Encoding.Unicode.CodePage;
+            if (!IsAmbiguousStandardBomPrefix(
+                byteBuffer.AsSpan(byteOffset, byteLength - byteOffset),
+                allowNullByteBomPrefix,
+                allowUtf32LeDisambiguation))
             {
                 // Initial bytes cannot start any standard BOM; stop detection before payload reaches the decoder.
                 detectEncoding = false;
@@ -1173,24 +1196,34 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
-    private static bool IsAmbiguousStandardBomPrefix(ReadOnlySpan<byte> available, bool allowNullByteBomPrefix) => available.Length switch
+    private static bool IsAmbiguousStandardBomPrefix(
+        ReadOnlySpan<byte> available,
+        bool allowNullByteBomPrefix,
+        bool allowUtf32LeDisambiguation)
     {
-        1 => available[0] is 0xEF or 0xFE or 0xFF || (allowNullByteBomPrefix && available[0] == 0x00),
-        2 => (available[0] == 0xEF && available[1] == 0xBB)
-            || (available[0] == 0xFF && available[1] == 0xFE)
-            || (allowNullByteBomPrefix && available[0] == 0x00 && available[1] == 0x00),
-        3 => (available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00)
-            || (available[0] == 0x00 && available[1] == 0x00 && available[2] == 0xFE),
-        _ => false
-    };
+        return available.Length switch
+        {
+            1 => available[0] is 0xEF or 0xFE or 0xFF || (allowNullByteBomPrefix && available[0] == 0x00),
+            2 => (available[0] == 0xEF && available[1] == 0xBB)
+                || (allowUtf32LeDisambiguation && available[0] == 0xFF && available[1] == 0xFE)
+                || (allowNullByteBomPrefix && available[0] == 0x00 && available[1] == 0x00),
+            3 => (allowUtf32LeDisambiguation && available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00)
+                || (available[0] == 0x00 && available[1] == 0x00 && available[2] == 0xFE),
+            _ => false
+        };
+    }
 
     private void DetectStandardBom(bool isEof)
     {
         int count = byteLength - byteOffset;
-        bool allowNullByteBomPrefix = !options.RecordLength.HasValue;
+        bool allowNullByteBomPrefix = !options.RecordLength.HasValue || activeEncoding.CodePage == 12001;
+        bool allowUtf32LeDisambiguation = activeEncoding.CodePage != Encoding.Unicode.CodePage;
         if (count < 2)
         {
-            if (isEof || !IsAmbiguousStandardBomPrefix(byteBuffer.AsSpan(byteOffset, count), allowNullByteBomPrefix))
+            if (isEof || !IsAmbiguousStandardBomPrefix(
+                byteBuffer.AsSpan(byteOffset, count),
+                allowNullByteBomPrefix,
+                allowUtf32LeDisambiguation))
             {
                 detectEncoding = false;
             }
@@ -1210,6 +1243,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         if (available[0] == 0xFF && available[1] == 0xFE)
         {
+            if (!allowUtf32LeDisambiguation)
+            {
+                byteOffset += 2;
+                detectEncoding = false;
+                return;
+            }
+
             if (count >= 4 && available[2] == 0x00 && available[3] == 0x00)
             {
                 SwitchEncoding(Encoding.UTF32);
@@ -1245,12 +1285,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             return;
         }
 
-        if (count == 2 && !isEof && IsAmbiguousStandardBomPrefix(available, allowNullByteBomPrefix))
+        if (count == 2 && !isEof && IsAmbiguousStandardBomPrefix(available, allowNullByteBomPrefix, allowUtf32LeDisambiguation))
         {
             return;
         }
 
-        if (count == 3 && !isEof && IsAmbiguousStandardBomPrefix(available, allowNullByteBomPrefix))
+        if (count == 3 && !isEof && IsAmbiguousStandardBomPrefix(available, allowNullByteBomPrefix, allowUtf32LeDisambiguation))
         {
             return;
         }

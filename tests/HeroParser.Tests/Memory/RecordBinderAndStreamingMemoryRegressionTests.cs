@@ -600,4 +600,103 @@ public sealed class RecordBinderAndStreamingMemoryRegressionTests
         }
         return 0;
     }
+
+    [Fact(Timeout = 15_000)]
+    public async Task AsyncStreamReaders_File_AllocateConstantO1MemoryAcross50kRows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string csvPath = Path.Combine(Path.GetTempPath(), $"heroparser-csv-alloc-{Guid.NewGuid():N}.csv");
+        string fwPath = Path.Combine(Path.GetTempPath(), $"heroparser-fw-alloc-{Guid.NewGuid():N}.txt");
+        try
+        {
+            var csvBuilder = new StringBuilder(50_000 * 16);
+            var fwBuilder = new StringBuilder(50_000 * 18);
+            for (int r = 0; r < 50_000; r++)
+            {
+                csvBuilder.Append("100,200,300,400\n");
+                fwBuilder.Append("0000010000000200\n");
+            }
+
+            await File.WriteAllBytesAsync(csvPath, Encoding.UTF8.GetBytes(csvBuilder.ToString()), ct);
+            await File.WriteAllBytesAsync(fwPath, Encoding.UTF8.GetBytes(fwBuilder.ToString()), ct);
+
+            var csvOptions = new CsvReadOptions { MaxRowCount = 60_000, MaxColumnCount = 8 };
+            var fwOptions = new FixedWidthReadOptions { MaxRecordCount = 60_000 };
+
+            async Task<long> ReadCsvAsync()
+            {
+                long columns = 0;
+                await using var reader = Csv.CreateAsyncStreamReader(csvPath, csvOptions);
+                while (await reader.MoveNextAsync(ct))
+                {
+                    columns += reader.Current.ColumnCount;
+                }
+
+                return columns;
+            }
+
+            async Task<long> ReadFixedWidthAsync()
+            {
+                long rows = 0;
+                await using var reader = FixedWidth.CreateAsyncStreamReader(fwPath, fwOptions);
+                while (await reader.MoveNextAsync(ct))
+                {
+                    rows++;
+                }
+
+                return rows;
+            }
+
+            for (int i = 0; i < 2; i++)
+            {
+                Assert.Equal(200_000, await ReadCsvAsync());
+                Assert.Equal(50_000, await ReadFixedWidthAsync());
+            }
+
+#if !DEBUG
+            long minCsvAllocated = long.MaxValue;
+            long minFwAllocated = long.MaxValue;
+            for (int i = 0; i < 8; i++)
+            {
+                long csvBefore = GC.GetTotalAllocatedBytes(precise: true);
+                Assert.Equal(200_000, await ReadCsvAsync());
+                long csvDelta = GC.GetTotalAllocatedBytes(precise: true) - csvBefore;
+                if (csvDelta < minCsvAllocated)
+                {
+                    minCsvAllocated = csvDelta;
+                }
+
+                long fwBefore = GC.GetTotalAllocatedBytes(precise: true);
+                Assert.Equal(50_000, await ReadFixedWidthAsync());
+                long fwDelta = GC.GetTotalAllocatedBytes(precise: true) - fwBefore;
+                if (fwDelta < minFwAllocated)
+                {
+                    minFwAllocated = fwDelta;
+                }
+            }
+
+            // Directory.Build.props enables runtime-async=on on net11.0, where async methods bypass
+            // PoolingAsyncValueTaskMethodBuilder and allocate ~200-350 B per OS file suspension (~50 chunks).
+#if NET11_0_OR_GREATER
+            const long maxAllowedBytes = 65_536;
+#else
+            const long maxAllowedBytes = 8_192;
+#endif
+            Assert.True(minCsvAllocated < maxAllowedBytes, $"Expected bounded allocation (< {maxAllowedBytes:N0} B) across 50k CSV file rows, got {minCsvAllocated} B.");
+            Assert.True(minFwAllocated < maxAllowedBytes, $"Expected bounded allocation (< {maxAllowedBytes:N0} B) across 50k FixedWidth file rows, got {minFwAllocated} B.");
+#endif
+        }
+        finally
+        {
+            if (File.Exists(csvPath))
+            {
+                File.Delete(csvPath);
+            }
+
+            if (File.Exists(fwPath))
+            {
+                File.Delete(fwPath);
+            }
+        }
+    }
 }

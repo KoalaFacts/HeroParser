@@ -783,6 +783,60 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_DisposeDuringPendingTerminalCompletion_RejectsOverlapAndCompletesCleanly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pipeReader = new GatedCompleteOnEofPipeReader("ROW1\n"u8.ToArray(), gate.Task);
+
+        var enumerator = FixedWidth.ReadFromPipeReaderAsync(pipeReader, cancellationToken: ct).GetAsyncEnumerator(ct);
+        Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("ROW1", Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+
+        Task<bool> eofMoveNext = enumerator.MoveNextAsync().AsTask();
+        Assert.False(eofMoveNext.IsCompleted);
+
+        await Assert.ThrowsAsync<NotSupportedException>(async () =>
+            await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        gate.SetResult();
+        Assert.False(await eofMoveNext.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+    }
+
+    private sealed class GatedCompleteOnEofPipeReader(byte[] payload, Task completeGate) : PipeReader
+    {
+        private bool readOnce;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!readOnce)
+            {
+                readOnce = true;
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        public override async ValueTask CompleteAsync(Exception? exception = null)
+            => await completeGate.ConfigureAwait(false);
+    }
+
     private sealed class PreCanceledPipeReader : PipeReader
     {
         public override bool TryRead(out ReadResult result)

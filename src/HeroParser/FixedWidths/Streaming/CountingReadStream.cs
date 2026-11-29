@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using HeroParser.FixedWidths;
 
 namespace HeroParser.FixedWidths.Streaming;
@@ -42,9 +43,13 @@ internal sealed class CountingReadStream(Stream inner, FixedWidthReadOptions opt
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
-        int read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+        ValueTask<int> readTask = inner.ReadAsync(buffer, cancellationToken);
+        int read = readTask.IsCompletedSuccessfully
+            ? readTask.Result
+            : await readTask.ConfigureAwait(false);
         Track(read);
         return read;
     }

@@ -250,9 +250,7 @@ public static partial class FixedWidth
         if (!file.IsCompressed)
             options.ValidateInputSize(new FileInfo(path).Length);
 
-        var stream = file.OpenRead(
-            bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var stream = file.OpenAsyncSequentialRead();
 
         try
         {

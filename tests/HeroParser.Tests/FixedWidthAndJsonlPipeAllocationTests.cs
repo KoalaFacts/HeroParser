@@ -235,6 +235,37 @@ public class FixedWidthAndJsonlPipeAllocationTests
         Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_SecondGetAsyncEnumerator_ReturnsDistinctEnumerator()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        var csvPipe = new Pipe();
+        await csvPipe.Writer.CompleteAsync();
+        var csvEnumerable = Csv.ReadFromPipeReaderAsync(csvPipe.Reader, cancellationToken: ct);
+        await using var csvFirst = await Task.Run(() => csvEnumerable.GetAsyncEnumerator(ct), ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await using var csvSecond = csvEnumerable.GetAsyncEnumerator(ct);
+        Assert.Same(csvEnumerable, csvFirst);
+        Assert.NotSame(csvFirst, csvSecond);
+
+        var fwPipe = new Pipe();
+        await fwPipe.Writer.CompleteAsync();
+        var fwEnumerable = FixedWidth.ReadFromPipeReaderAsync(fwPipe.Reader, cancellationToken: ct);
+        await using var fwFirst = await Task.Run(() => fwEnumerable.GetAsyncEnumerator(ct), ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await using var fwSecond = fwEnumerable.GetAsyncEnumerator(ct);
+        Assert.Same(fwEnumerable, fwFirst);
+        Assert.NotSame(fwFirst, fwSecond);
+
+        var jsonlPipe = new Pipe();
+        await jsonlPipe.Writer.CompleteAsync();
+        var jsonlEnumerable = Jsonl.ReadLinesAsync(jsonlPipe.Reader, cancellationToken: ct);
+        await using var jsonlFirst = await Task.Run(() => jsonlEnumerable.GetAsyncEnumerator(ct), ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await using var jsonlSecond = jsonlEnumerable.GetAsyncEnumerator(ct);
+        Assert.Same(jsonlEnumerable, jsonlFirst);
+        Assert.NotSame(jsonlFirst, jsonlSecond);
+    }
+
 
     private sealed class CountingMemoryManager(byte[] data) : MemoryManager<byte>
     {

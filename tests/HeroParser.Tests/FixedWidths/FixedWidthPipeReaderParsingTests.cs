@@ -835,6 +835,54 @@ public class FixedWidthPipeReaderParsingTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_CustomUtf8PreambleWithNamedHeader_StripsPreambleBeforeHeaderValidation()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await AssertCaseAsync("XX"u8.ToArray(), "XXID\nAB\n", "ID", "AB", ct);
+        await AssertCaseAsync("MAGIC"u8.ToArray(), "MAGICName\nBill\n", "Name", "Bill", ct);
+
+        static async Task AssertCaseAsync(
+            byte[] preamble,
+            string payloadText,
+            string headerName,
+            string expectedValue,
+            CancellationToken token)
+        {
+            var encoding = new CustomPreambleStrictUtf8Encoding(preamble);
+            byte[] payload = Encoding.UTF8.GetBytes(payloadText);
+
+            var builder = FixedWidth.Read<PipeHeaderRecord>()
+                .WithEncoding(encoding)
+                .WithHeader()
+                .Map(x => x.Name, f => f.Start(0).Length(headerName.Length).WithHeaderName(headerName));
+
+            var streamNames = new List<string?>();
+            await using (var stream = new MemoryStream(payload, writable: false))
+            {
+                await foreach (var item in builder.FromStreamAsync(stream, token).WithCancellation(token))
+                {
+                    streamNames.Add(item.Name);
+                }
+            }
+
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(payload, token);
+            await pipe.Writer.CompleteAsync();
+
+            var pipeNames = new List<string?>();
+            await foreach (var item in builder.FromPipeReaderAsync(pipe.Reader, token).WithCancellation(token))
+            {
+                pipeNames.Add(item.Name);
+            }
+
+            Assert.Equal([expectedValue], streamNames);
+            Assert.Equal(streamNames, pipeNames);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task FixedWidthPipeReader_DerivedUtf8EncodingWithBom_CachesEffectiveEncodingPerInput()
     {
         var ct = TestContext.Current.CancellationToken;

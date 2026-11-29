@@ -1,8 +1,50 @@
+using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 
 namespace HeroParser;
+
+/// <summary>
+/// Shared trust check verifying all segments of a <see cref="ReadOnlySequence{T}"/> come from trusted pools/pipes
+/// rather than a caller-provided custom <see cref="MemoryManager{T}"/> that could mutate ambient async state.
+/// </summary>
+internal static class PipeMemoryTrust
+{
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrusted(ReadOnlySequence<byte> buffer)
+    {
+        if (buffer.IsSingleSegment)
+        {
+            return IsTrustedSegment(buffer.First);
+        }
+
+        foreach (ReadOnlyMemory<byte> segment in buffer)
+        {
+            if (!IsTrustedSegment(segment))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsTrustedSegment(ReadOnlyMemory<byte> memory)
+    {
+        if (!MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(memory, out MemoryManager<byte>? manager))
+        {
+            return true;
+        }
+
+        var assembly = manager.GetType().Assembly;
+        return assembly == typeof(Pipe).Assembly
+            || assembly == typeof(MemoryPool<byte>).Assembly
+            || assembly == typeof(byte[]).Assembly;
+    }
+}
 
 /// <summary>
 /// Host contract implemented by sequential pipe readers that drive <see cref="PipePendingRead{TOwner}"/>.

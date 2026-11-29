@@ -2,7 +2,6 @@ using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
-using System.Runtime.InteropServices;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Shared;
 using HeroParser.SeparatedValues.Reading.Rows;
@@ -310,10 +309,14 @@ public static partial class Csv
 /// </remarks>
 public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHost
 {
-    private sealed class MaxInputSizeState
+    private sealed class AuxState
     {
         public long TotalBytesConsumed;
         public long BufferedReadLength;
+        public PipePendingRead<CsvPipeSequenceReader>? AbandonedPendingRead;
+        public bool HasDeferredResult;
+        public bool DeferredResult;
+        public bool DeferredFromBatch;
     }
 
     private readonly PipeReader reader;
@@ -324,16 +327,11 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     private readonly bool enableQuotes;
     private readonly bool trackLineNumbers;
     private readonly int skipRows;
-    private readonly int? maxRowSize;
     private readonly CsvRowBatchCursor? cursor;   // scan-ahead over a single-segment buffer; null when the options need the per-row path
-    private readonly MaxInputSizeState? maxInputSizeState;
     private PipePendingRead<CsvPipeSequenceReader>? pendingRead;
-    private PipePendingRead<CsvPipeSequenceReader>? abandonedPendingRead;
+    private AuxState? auxState;
 
     private bool disposed;
-    private bool hasDeferredResult;
-    private bool deferredResult;
-    private bool deferredFromBatch;
     private int windowConsumed;                   // offset into the buffered first segment the cursor has consumed
     private bool currentFromBatch;
     private CsvBatchRow currentBatchRow;
@@ -343,7 +341,6 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     private bool bufferedIsTrustedMemory;
     private bool bufferedIsCompleted;
     private SequencePosition bufferedExamined;
-    private ReadOnlyMemory<byte> bufferedFirstMemory;
     private ReadOnlySequence<byte> bufferedData;
     private ReadOnlySequence<byte> currentRowData;
     private int currentColumnCount;
@@ -362,8 +359,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         enableQuotes = options.EnableQuotedFields;
         trackLineNumbers = options.TrackSourceLineNumbers;
         this.skipRows = skipRows;
-        maxRowSize = options.MaxRowSize;
-        maxInputSizeState = options.MaxInputSize.HasValue ? new MaxInputSizeState() : null;
+        auxState = options.MaxInputSize.HasValue ? new AuxState() : null;
         sourceLineNumber = 1;
         cursor = CsvRowBatchCursor.TryCreate(options);
         columnEndsBuffer = cursor is not null
@@ -388,7 +384,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 // Batch rows point into the cursor's ends buffer; slice lazily only when Current is accessed.
                 var row = currentBatchRow;
                 return new CsvPipeSequenceRow(
-                    new ReadOnlySequence<byte>(bufferedData.First.Slice(cursor!.WindowBase + row.RowStart, row.Length)),
+                    new ReadOnlySequence<byte>(GetBufferedFirstMemory().Slice(cursor!.WindowBase + row.RowStart, row.Length)),
                     cursor!.EndsOf(row),
                     row.ColumnCount,
                     currentRowNumber,
@@ -431,18 +427,18 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<bool>(cancellationToken);
 
-        if (hasDeferredResult)
+        if (auxState is { HasDeferredResult: true } cold)
         {
-            hasDeferredResult = false;
-            if (deferredResult)
+            cold.HasDeferredResult = false;
+            if (cold.DeferredResult)
             {
                 hasCurrent = true;
-                currentFromBatch = deferredFromBatch;
-                deferredFromBatch = false;
+                currentFromBatch = cold.DeferredFromBatch;
+                cold.DeferredFromBatch = false;
                 return ValueTask.FromResult(true);
             }
 
-            deferredFromBatch = false;
+            cold.DeferredFromBatch = false;
             return ValueTask.FromResult(false);
         }
 
@@ -545,10 +541,11 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             cancellationToken.ThrowIfCancellationRequested();
         }
 
-        if (maxInputSizeState is not null)
+        if (options.MaxInputSize is { } maxInputSize)
         {
-            long totalSeen = maxInputSizeState.TotalBytesConsumed + result.Buffer.Length;
-            if (totalSeen > options.MaxInputSize!.Value)
+            AuxState sizeState = auxState ??= new AuxState();
+            long totalSeen = sizeState.TotalBytesConsumed + result.Buffer.Length;
+            if (totalSeen > maxInputSize)
             {
                 reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
                 options.ValidateInputSize(totalSeen);
@@ -566,32 +563,16 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
 
         bomProcessed = bomHandled;
-        maxInputSizeState?.BufferedReadLength = bufferedReadLength;
+        if (options.MaxInputSize.HasValue)
+        {
+            (auxState ??= new AuxState()).BufferedReadLength = bufferedReadLength;
+        }
 
-        bufferedFirstMemory = readBuffer.IsSingleSegment ? readBuffer.First : default;
-        bufferedIsTrustedMemory = IsTrustedSingleSegment(readBuffer);
+        bufferedIsTrustedMemory = PipeMemoryTrust.IsTrusted(readBuffer);
         bufferedData = readBuffer;
         bufferedExamined = readBuffer.End;
         bufferedIsCompleted = result.IsCompleted;
         hasBufferedRead = true;
-    }
-
-    private static bool IsTrustedSingleSegment(ReadOnlySequence<byte> buffer)
-    {
-        if (!buffer.IsSingleSegment)
-        {
-            return false;
-        }
-
-        if (!MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer.First, out var manager))
-        {
-            return true;
-        }
-
-        var assembly = manager.GetType().Assembly;
-        return assembly == typeof(Pipe).Assembly
-            || assembly == typeof(MemoryPool<byte>).Assembly
-            || assembly == typeof(byte[]).Assembly;
     }
 
     private bool TryProcessBuffered(out bool hasRow)
@@ -621,13 +602,12 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     switch (cursor.Advance(window, ref windowConsumed, window.Length, bufferedIsCompleted, ref sourceLineNumber))
                     {
                         case CsvBatchStep.Continue:
-                            bufferedFirstMemory = buffer.First;
                             continue;
 
                         case CsvBatchStep.RefillNeeded:
                             // A partial row (or nothing) remains: give the consumed prefix back to the pipe and
                             // read more; the partial row is re-scanned from its start with the next buffer.
-                            Csv.EnsureRowSize(window.Length - windowConsumed, maxRowSize);
+                            Csv.EnsureRowSize(window.Length - windowConsumed, options.MaxRowSize);
                             ReleaseBufferedRead(buffer.GetPosition(windowConsumed));
                             windowConsumed = 0;
                             hasRow = false;
@@ -675,7 +655,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 }
                 catch (CsvException ex) when (!bufferedIsCompleted && ex.QuoteStartPosition.HasValue)
                 {
-                    Csv.EnsureRowSize(buffer.Length, maxRowSize);
+                    Csv.EnsureRowSize(buffer.Length, options.MaxRowSize);
                     ReleaseBufferedRead(buffer.Start);
                     hasRow = false;
                     return false;
@@ -695,7 +675,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     return true;
                 }
 
-                Csv.EnsureRowSize(parseResult.RowLength, maxRowSize);
+                Csv.EnsureRowSize(parseResult.RowLength, options.MaxRowSize);
                 if (options.CommentCharacter is not null &&
                     parseResult.RowLength == 0 &&
                     parseResult.CharsConsumed > 0 &&
@@ -718,7 +698,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 // read, and closing now would turn that LF into a phantom blank line. Read more first.
                 if (!bufferedIsCompleted && parseResult.CharsConsumed == span.Length && parseResult.CharsConsumed > parseResult.RowLength && span[^1] == (byte)'\r')
                 {
-                    Csv.EnsureRowSize(buffer.Length, maxRowSize);
+                    Csv.EnsureRowSize(buffer.Length, options.MaxRowSize);
                     ReleaseBufferedRead(buffer.Start);
                     hasRow = false;
                     return false;
@@ -806,7 +786,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                         : 0;
                 }
 
-                Csv.EnsureRowSize(rowData.Length, maxRowSize);
+                Csv.EnsureRowSize(rowData.Length, options.MaxRowSize);
 
                 int rowSourceLineNumber = trackLineNumbers ? sourceLineNumber : 0;
                 if (trackLineNumbers)
@@ -840,7 +820,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
 
             if (!bufferedIsCompleted)
             {
-                Csv.EnsureRowSize(buffer.Length, maxRowSize);
+                Csv.EnsureRowSize(buffer.Length, options.MaxRowSize);
                 ReleaseBufferedRead(buffer.Start);
                 hasRow = false;
                 return false;
@@ -848,7 +828,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
 
             if (buffer.Length > 0)
             {
-                Csv.EnsureRowSize(buffer.Length, maxRowSize);
+                Csv.EnsureRowSize(buffer.Length, options.MaxRowSize);
 
                 int rowSourceLineNumber = trackLineNumbers ? sourceLineNumber : 0;
                 if (trackLineNumbers)
@@ -896,15 +876,23 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
 
     void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
     {
-        abandonedPendingRead = keepForDeferredDrain ? pendingRead : null;
+        if (keepForDeferredDrain)
+        {
+            (auxState ??= new AuxState()).AbandonedPendingRead = pendingRead;
+        }
+        else
+        {
+            auxState?.AbandonedPendingRead = null;
+        }
+
         pendingRead = null;
     }
 
     private void DrainAbandonedPendingReadIfCompleted()
     {
-        if (abandonedPendingRead is { } abandoned && abandoned.TryDrainCompleted())
+        if (auxState is { AbandonedPendingRead: { } abandoned } cold && abandoned.TryDrainCompleted())
         {
-            abandonedPendingRead = null;
+            cold.AbandonedPendingRead = null;
         }
     }
 
@@ -912,15 +900,16 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     {
         if (preserveRowResult)
         {
-            hasDeferredResult = true;
-            deferredResult = pendingResult;
-            deferredFromBatch = currentFromBatch;
+            AuxState cold = auxState ??= new AuxState();
+            cold.HasDeferredResult = true;
+            cold.DeferredResult = pendingResult;
+            cold.DeferredFromBatch = currentFromBatch;
         }
-        else
+        else if (auxState is not null)
         {
-            hasDeferredResult = false;
-            deferredResult = false;
-            deferredFromBatch = false;
+            auxState.HasDeferredResult = false;
+            auxState.DeferredResult = false;
+            auxState.DeferredFromBatch = false;
         }
 
         hasCurrent = false;
@@ -949,14 +938,14 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryMoveNextBorrowedRow(out CsvPipeRow row)
     {
-        if (!disposed && !hasDeferredResult && cursor is not null)
+        if (!disposed && auxState is not { HasDeferredResult: true } && cursor is not null)
         {
             hasCurrent = false;
             currentFromBatch = false;
 
             while (cursor.TryTake(out var batchRow))
             {
-                Csv.EnsureRowSize(batchRow.Length, maxRowSize);
+                Csv.EnsureRowSize(batchRow.Length, options.MaxRowSize);
 
                 rowNumber++;
                 Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
@@ -968,7 +957,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 }
 
                 row = new CsvPipeRow(
-                    bufferedFirstMemory.Slice(cursor.WindowBase + batchRow.RowStart, batchRow.Length),
+                    GetBufferedFirstMemory().Slice(cursor.WindowBase + batchRow.RowStart, batchRow.Length),
                     cursor.ScratchEnds,
                     batchRow.EndsStart,
                     batchRow.RowStart,
@@ -987,9 +976,30 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ReadOnlyMemory<byte> GetBufferedFirstMemory()
+        => bufferedIsTrustedMemory ? bufferedData.First : GetBufferedFirstMemoryIsolated();
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ReadOnlyMemory<byte> GetBufferedFirstMemoryIsolated()
+    {
+        var scope = new FirstMemoryScope(this);
+        var builder = AsyncValueTaskMethodBuilder.Create();
+        builder.Start(ref scope);
+        return scope.Result;
+    }
+
+    private struct FirstMemoryScope(CsvPipeSequenceReader owner) : IAsyncStateMachine
+    {
+        public ReadOnlyMemory<byte> Result;
+
+        public void MoveNext() => Result = owner.bufferedData.First;
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+
     internal CsvPipeRow CreateBorrowedCurrentRow(ref byte[]? rentedBuffer)
     {
-        if (currentFromBatch || bufferedIsTrustedMemory)
+        if (bufferedIsTrustedMemory)
         {
             return CreateBorrowedCurrentRowCore(ref rentedBuffer);
         }
@@ -1013,7 +1023,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         {
             var batchRow = currentBatchRow;
             return new CsvPipeRow(
-                bufferedFirstMemory.Slice(cursor!.WindowBase + batchRow.RowStart, batchRow.Length),
+                bufferedData.First.Slice(cursor!.WindowBase + batchRow.RowStart, batchRow.Length),
                 cursor.ScratchEnds,
                 batchRow.EndsStart,
                 batchRow.RowStart,
@@ -1082,7 +1092,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     /// </summary>
     private bool EmitBatchRow(CsvBatchRow row)
     {
-        Csv.EnsureRowSize(row.Length, maxRowSize);
+        Csv.EnsureRowSize(row.Length, options.MaxRowSize);
 
         rowNumber++;
         Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
@@ -1119,9 +1129,12 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
 
         Volatile.Write(ref disposed, true);
-        hasDeferredResult = false;
-        deferredResult = false;
-        deferredFromBatch = false;
+        if (auxState is not null)
+        {
+            auxState.HasDeferredResult = false;
+            auxState.DeferredResult = false;
+            auxState.DeferredFromBatch = false;
+        }
         var scope = new DisposeScope(this);
         var builder = AsyncValueTaskMethodBuilder.Create();
         builder.Start(ref scope);
@@ -1167,7 +1180,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
         finally
         {
-            abandonedPendingRead = null;
+            auxState?.AbandonedPendingRead = null;
             cursor?.Dispose();
             if (cursor is null && columnEndsBuffer is { } rentedEnds)
             {
@@ -1207,18 +1220,17 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             return;
         }
 
-        if (maxInputSizeState is not null)
+        if (options.MaxInputSize.HasValue && auxState is { } sizeState)
         {
             long remaining = bufferedData.Slice(consumed).Length;
-            maxInputSizeState.TotalBytesConsumed += maxInputSizeState.BufferedReadLength - remaining;
-            maxInputSizeState.BufferedReadLength = 0;
+            sizeState.TotalBytesConsumed += sizeState.BufferedReadLength - remaining;
+            sizeState.BufferedReadLength = 0;
         }
 
         SequencePosition examined = bufferedExamined;
         hasBufferedRead = false;
         bufferedIsTrustedMemory = false;
         bufferedIsCompleted = false;
-        bufferedFirstMemory = default;
         bufferedData = default;
         bufferedExamined = default;
         reader.AdvanceTo(consumed, examined);

@@ -153,6 +153,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         return MoveNextSlowAsync(cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> MoveNextSlowAsync(CancellationToken cancellationToken)
     {
         while (true)
@@ -393,6 +394,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         return true;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FillBufferAsync(CancellationToken cancellationToken)
     {
         if (offset > 0)
@@ -419,7 +421,10 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             capacity = Math.Min(buffer.Length, maxBufferSize);
         }
 
-        int read = await stream.ReadAsync(buffer.AsMemory(length, capacity - length), cancellationToken).ConfigureAwait(false);
+        ValueTask<int> readTask = stream.ReadAsync(buffer.AsMemory(length, capacity - length), cancellationToken);
+        int read = readTask.IsCompletedSuccessfully
+            ? readTask.Result
+            : await readTask.ConfigureAwait(false);
         if (read == 0)
         {
             endOfStream = true;

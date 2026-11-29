@@ -716,9 +716,10 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         ReadOnlySequence<byte> headerSequence,
         Encoding configuredEncoding,
         bool utf8BomDetected,
+        bool configuredHasUtf8Preamble,
         bool caseSensitiveHeaders)
     {
-        Encoding effectiveEncoding = FixedWidthRecordBinder<T>.ResolveEffectivePipeEncoding(configuredEncoding, utf8BomDetected);
+        Encoding effectiveEncoding = FixedWidthRecordBinder<T>.ResolveEffectivePipeEncoding(configuredEncoding, utf8BomDetected, configuredHasUtf8Preamble);
         if (Utf8SpanParser.IsUtf8Encoding(configuredEncoding))
         {
             return inlineWrapper.BuildReadDescriptor(headerSequence, effectiveEncoding, caseSensitiveHeaders);
@@ -798,6 +799,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
                     sequenceReader.ConsumeCapturedHeaderRow(),
                     encoding,
                     sequenceReader.Utf8BomDetected,
+                    sequenceReader.ConfiguredHasUtf8Preamble,
                     options.CaseSensitiveHeaders)
                 : readMapSource.BuildReadDescriptor();
 

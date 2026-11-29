@@ -2,7 +2,6 @@ using System.Buffers;
 using System.Globalization;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 
 namespace HeroParser.JsonLines.Reading;
 
@@ -18,7 +17,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
     private const byte CR = (byte)'\r';
 
     public IAsyncEnumerable<JsonlLine> ReadLinesAsync(CancellationToken cancellationToken = default)
-        => new LineAsyncEnumerable(reader, options, cancellationToken);
+        => new LineEnumerator(reader, options, cancellationToken);
 
     private enum BufferedStep
     {
@@ -35,47 +34,95 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         IncompleteOrEof = 3
     }
 
-    private sealed class LineAsyncEnumerable(
-        PipeReader reader,
-        JsonlReadOptions options,
-        CancellationToken cancellationToken) : IAsyncEnumerable<JsonlLine>
+    private sealed class ColdAbortState
     {
-        public IAsyncEnumerator<JsonlLine> GetAsyncEnumerator(CancellationToken enumeratorCancellationToken = default)
-            => new Enumerator(reader, options, cancellationToken, enumeratorCancellationToken);
+        public PipePendingRead<LineEnumerator>? AbandonedPendingRead;
+        public bool HasDeferredResult;
+        public bool DeferredResult;
+        public JsonlLine DeferredLine;
     }
 
-    private sealed class Enumerator : IAsyncEnumerator<JsonlLine>, IPipePendingReadHost
+    private sealed class LineEnumerator : IAsyncEnumerable<JsonlLine>, IAsyncEnumerator<JsonlLine>, IPipePendingReadHost
     {
+        private const byte FLAG_VALIDATED = 1 << 0;
+        private const byte FLAG_FIRST_LINE_EMITTED = 1 << 1;
+        private const byte FLAG_COMPLETED = 1 << 2;
+
         private readonly PipeReader reader;
         private readonly JsonlReadOptions options;
+        private readonly CancellationToken methodCancellationToken;
         private CancellationTokenSource? linkedCancellationSource;
-        private readonly CancellationToken cancellationToken;
+        private CancellationToken cancellationToken;
 
-        private PipePendingRead<Enumerator>? pendingRead;
-        private PipePendingRead<Enumerator>? abandonedPendingRead;
+        private PipePendingRead<LineEnumerator>? pendingRead;
+        private ColdAbortState? abortState;
         private byte[]? rentedLineBuffer;
         private ReadOnlySequence<byte> bufferedData;
         private SequencePosition bufferedExamined;
         private long lineNumber;
+        private int enumeratorState;
         private bool hasBufferedRead;
         private bool bufferedIsTrustedMemory;
         private bool bufferedIsCompleted;
-        private bool firstLineEmitted;
-        private bool validated;
-        private bool completed;
-        private bool hasDeferredResult;
-        private bool deferredResult;
-        private JsonlLine deferredLine;
+        private byte lifecycleFlags;
 
-        public Enumerator(
+        private bool Validated
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (lifecycleFlags & FLAG_VALIDATED) != 0;
+            set => SetLifecycleFlag(FLAG_VALIDATED, value);
+        }
+
+        private bool FirstLineEmitted
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (lifecycleFlags & FLAG_FIRST_LINE_EMITTED) != 0;
+            set => SetLifecycleFlag(FLAG_FIRST_LINE_EMITTED, value);
+        }
+
+        private bool Completed
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (lifecycleFlags & FLAG_COMPLETED) != 0;
+            set => SetLifecycleFlag(FLAG_COMPLETED, value);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SetLifecycleFlag(byte flag, bool value)
+        {
+            if (value)
+            {
+                lifecycleFlags |= flag;
+            }
+            else
+            {
+                lifecycleFlags &= (byte)~flag;
+            }
+        }
+
+        public LineEnumerator(
             PipeReader reader,
             JsonlReadOptions options,
-            CancellationToken methodCancellationToken,
-            CancellationToken enumeratorCancellationToken)
+            CancellationToken cancellationToken)
         {
             this.reader = reader;
             this.options = options;
+            methodCancellationToken = cancellationToken;
+        }
 
+        public IAsyncEnumerator<JsonlLine> GetAsyncEnumerator(CancellationToken enumeratorCancellationToken = default)
+        {
+            LineEnumerator enumerator =
+                Interlocked.CompareExchange(ref enumeratorState, 1, 0) == 0
+                    ? this
+                    : new LineEnumerator(reader, options, methodCancellationToken) { enumeratorState = 1 };
+
+            enumerator.InitializeCancellation(enumeratorCancellationToken);
+            return enumerator;
+        }
+
+        private void InitializeCancellation(CancellationToken enumeratorCancellationToken)
+        {
             if (!methodCancellationToken.CanBeCanceled)
             {
                 cancellationToken = enumeratorCancellationToken;
@@ -100,12 +147,12 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         {
             Current = default;
 
-            if (completed)
+            if (Completed)
             {
                 return ValueTask.FromResult(false);
             }
 
-            if (!validated)
+            if (!Validated)
             {
                 return MoveNextSlow();
             }
@@ -115,18 +162,18 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
-            if (hasDeferredResult)
+            if (abortState is { HasDeferredResult: true } cold)
             {
-                hasDeferredResult = false;
-                if (deferredResult)
+                cold.HasDeferredResult = false;
+                if (cold.DeferredResult)
                 {
-                    Current = deferredLine;
-                    deferredLine = default;
+                    Current = cold.DeferredLine;
+                    cold.DeferredLine = default;
                     return ValueTask.FromResult(true);
                 }
 
-                deferredLine = default;
-                completed = true;
+                cold.DeferredLine = default;
+                Completed = true;
                 return ValueTask.FromResult(false);
             }
 
@@ -161,14 +208,14 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         {
             try
             {
-                if (!validated)
+                if (!Validated)
                 {
-                    completed = true;
+                    Completed = true;
                     ArgumentNullException.ThrowIfNull(reader);
                     ArgumentNullException.ThrowIfNull(options);
                     options.Validate();
-                    completed = false;
-                    validated = true;
+                    Completed = false;
+                    Validated = true;
                 }
 
                 cancellationToken.ThrowIfCancellationRequested();
@@ -193,7 +240,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                             ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                             if (!readTask.IsCompleted)
                             {
-                                return (pendingRead ??= new PipePendingRead<Enumerator>(this)).Start(
+                                return (pendingRead ??= new PipePendingRead<LineEnumerator>(this)).Start(
                                     readTask.ConfigureAwait(false).GetAwaiter(),
                                     cancellationToken);
                             }
@@ -227,7 +274,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         }
 
         private struct MoveNextSlowScope(
-            Enumerator owner,
+            LineEnumerator owner,
             TakeBufferedResult preScan,
             SequencePosition preScanOversizedNextStart) : IAsyncStateMachine
         {
@@ -261,26 +308,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             bufferedData = result.Buffer;
             bufferedExamined = result.Buffer.End;
             bufferedIsCompleted = result.IsCompleted;
-            bufferedIsTrustedMemory = IsTrustedSingleSegment(result.Buffer);
+            bufferedIsTrustedMemory = PipeMemoryTrust.IsTrusted(result.Buffer);
             hasBufferedRead = true;
-        }
-
-        private static bool IsTrustedSingleSegment(ReadOnlySequence<byte> buffer)
-        {
-            if (!buffer.IsSingleSegment)
-            {
-                return false;
-            }
-
-            if (!MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer.First, out var manager))
-            {
-                return true;
-            }
-
-            var assembly = manager.GetType().Assembly;
-            return assembly == typeof(Pipe).Assembly
-                || assembly == typeof(MemoryPool<byte>).Assembly
-                || assembly == typeof(byte[]).Assembly;
         }
 
         PipeReader IPipePendingReadHost.PipeReader => reader;
@@ -288,15 +317,23 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
         void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
         {
-            abandonedPendingRead = keepForDeferredDrain ? pendingRead : null;
+            if (keepForDeferredDrain)
+            {
+                (abortState ??= new ColdAbortState()).AbandonedPendingRead = pendingRead;
+            }
+            else
+            {
+                abortState?.AbandonedPendingRead = null;
+            }
+
             pendingRead = null;
         }
 
         private void DrainAbandonedPendingReadIfCompleted()
         {
-            if (abandonedPendingRead is { } abandoned && abandoned.TryDrainCompleted())
+            if (abortState is { AbandonedPendingRead: { } abandoned } cold && abandoned.TryDrainCompleted())
             {
-                abandonedPendingRead = null;
+                cold.AbandonedPendingRead = null;
             }
         }
 
@@ -304,15 +341,16 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         {
             if (preserveRowResult)
             {
-                hasDeferredResult = true;
-                deferredResult = pendingResult;
-                deferredLine = pendingResult ? Current : default;
+                ColdAbortState cold = abortState ??= new ColdAbortState();
+                cold.HasDeferredResult = true;
+                cold.DeferredResult = pendingResult;
+                cold.DeferredLine = pendingResult ? Current : default;
             }
-            else
+            else if (abortState is not null)
             {
-                hasDeferredResult = false;
-                deferredResult = false;
-                deferredLine = default;
+                abortState.HasDeferredResult = false;
+                abortState.DeferredResult = false;
+                abortState.DeferredLine = default;
             }
 
             Current = default;
@@ -359,8 +397,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     return TakeBufferedResult.OversizedTerminated;
                 }
 
-                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, stripUtf8Bom: !firstLineEmitted, ref rentedLineBuffer);
-                firstLineEmitted = true;
+                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, stripUtf8Bom: !FirstLineEmitted, ref rentedLineBuffer);
+                FirstLineEmitted = true;
                 bufferedData = candidate;
                 lineNumber++;
                 nextLine = new JsonlLine(utf8, lineNumber);
@@ -370,8 +408,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             if (bufferedIsCompleted && !bufferedData.IsEmpty && bufferedData.Length <= options.MaxLineSizeBytes)
             {
-                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, stripUtf8Bom: !firstLineEmitted, ref rentedLineBuffer);
-                firstLineEmitted = true;
+                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, stripUtf8Bom: !FirstLineEmitted, ref rentedLineBuffer);
+                FirstLineEmitted = true;
                 // Keep hasBufferedRead true until the next MoveNextAsync or DisposeAsync so the borrowed pipe segment stays valid.
                 bufferedData = bufferedData.Slice(bufferedData.Length);
                 lineNumber++;
@@ -403,7 +441,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         {
             if (takeResult == TakeBufferedResult.OversizedTerminated)
             {
-                completed = true;
+                Completed = true;
                 ReleaseBufferedRead(oversizedNextStart, bufferedExamined);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
@@ -415,7 +453,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 if (!bufferedData.IsEmpty)
                 {
-                    completed = true;
+                    Completed = true;
                     ReleaseBufferedRead(bufferedData.End, bufferedData.End);
                     throw new JsonlException(
                         JsonlErrorCode.LineTooLong,
@@ -424,7 +462,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 }
 
                 ReleaseBufferedRead(bufferedData.End, bufferedData.End);
-                completed = true;
+                Completed = true;
                 nextLine = default;
                 return BufferedStep.Completed;
             }
@@ -435,7 +473,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 TryGetLastByte(bufferedData, out byte lastByte) && lastByte == CR;
             if (bufferedData.Length > options.MaxLineSizeBytes && !pendingCrLf)
             {
-                completed = true;
+                Completed = true;
                 ReleaseBufferedRead(bufferedData.Start, bufferedExamined);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
@@ -479,10 +517,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     new NotSupportedException("Cannot dispose an async enumerator while MoveNextAsync is still in progress."));
             }
 
-            completed = true;
-            hasDeferredResult = false;
-            deferredResult = false;
-            deferredLine = default;
+            Completed = true;
+            if (abortState is not null)
+            {
+                abortState.HasDeferredResult = false;
+                abortState.DeferredResult = false;
+                abortState.DeferredLine = default;
+            }
             Current = default;
 
             CancellationTokenSource? ctsToDispose = linkedCancellationSource;
@@ -520,7 +561,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
         }
 
-        private struct DisposeScope(Enumerator owner) : IAsyncStateMachine
+        private struct DisposeScope(LineEnumerator owner) : IAsyncStateMachine
         {
             public ValueTask Result;
 

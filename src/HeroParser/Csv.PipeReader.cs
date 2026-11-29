@@ -54,11 +54,23 @@ public static partial class Csv
     }
 }
 
-internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
+internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>, IAsyncEnumerator<CsvPipeRow>
 {
+    private const int STATE_UNACQUIRED = 0;
+    private const int STATE_IDLE = 1;
+    private const int STATE_TERMINAL_IN_FLIGHT = 2;
+
     private readonly PipeReader reader;
     private readonly CsvReadOptions options;
-    private readonly CancellationToken cancellationToken;
+    private readonly CancellationToken methodCancellationToken;
+    private CancellationTokenSource? linkedCancellationSource;
+    private CancellationToken cancellationToken;
+
+    private CsvPipeSequenceReader? sequenceReader;
+    private PendingMoveNext? pendingMoveNext;
+    private byte[]? rentedRowBuffer;
+    private int state;
+    private bool completed;
 
     public CsvPipeRowAsyncEnumerable(
         PipeReader reader,
@@ -67,59 +79,88 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
     {
         this.reader = reader;
         this.options = options;
-        this.cancellationToken = cancellationToken;
+        methodCancellationToken = cancellationToken;
     }
 
     public IAsyncEnumerator<CsvPipeRow> GetAsyncEnumerator(CancellationToken cancellationToken = default)
-        => new Enumerator(reader, options, this.cancellationToken, cancellationToken);
-
-    private sealed class Enumerator : IAsyncEnumerator<CsvPipeRow>
     {
-        private readonly PipeReader reader;
-        private readonly CsvReadOptions options;
-        private CancellationTokenSource? linkedCancellationSource;
-        private readonly CancellationToken cancellationToken;
+        CsvPipeRowAsyncEnumerable enumerator =
+            Interlocked.CompareExchange(ref state, STATE_IDLE, STATE_UNACQUIRED) == STATE_UNACQUIRED
+                ? this
+                : new CsvPipeRowAsyncEnumerable(reader, options, methodCancellationToken) { state = STATE_IDLE };
 
-        private CsvPipeSequenceReader? sequenceReader;
-        private PendingMoveNext? pendingMoveNext;
-        private byte[]? rentedRowBuffer;
-        private bool completed;
+        enumerator.InitializeCancellation(cancellationToken);
+        return enumerator;
+    }
 
-        public Enumerator(
-            PipeReader reader,
-            CsvReadOptions options,
-            CancellationToken methodCancellationToken,
-            CancellationToken enumeratorCancellationToken)
+    private void InitializeCancellation(CancellationToken enumeratorCancellationToken)
+    {
+        if (!methodCancellationToken.CanBeCanceled)
         {
-            this.reader = reader;
-            this.options = options;
+            cancellationToken = enumeratorCancellationToken;
+        }
+        else if (!enumeratorCancellationToken.CanBeCanceled || enumeratorCancellationToken == methodCancellationToken)
+        {
+            cancellationToken = methodCancellationToken;
+        }
+        else
+        {
+            linkedCancellationSource = CancellationTokenSource.CreateLinkedTokenSource(
+                methodCancellationToken,
+                enumeratorCancellationToken);
+            cancellationToken = linkedCancellationSource.Token;
+        }
+    }
 
-            if (!methodCancellationToken.CanBeCanceled)
-            {
-                cancellationToken = enumeratorCancellationToken;
-            }
-            else if (!enumeratorCancellationToken.CanBeCanceled || enumeratorCancellationToken == methodCancellationToken)
-            {
-                cancellationToken = methodCancellationToken;
-            }
-            else
-            {
-                linkedCancellationSource = CancellationTokenSource.CreateLinkedTokenSource(
-                    methodCancellationToken,
-                    enumeratorCancellationToken);
-                cancellationToken = linkedCancellationSource.Token;
-            }
+    public CsvPipeRow Current { get; private set; }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public ValueTask<bool> MoveNextAsync()
+    {
+        Current = default;
+
+        if (completed)
+        {
+            return ValueTask.FromResult(false);
         }
 
-        public CsvPipeRow Current { get; private set; }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public ValueTask<bool> MoveNextAsync()
+        if (cancellationToken.IsCancellationRequested)
         {
-            Current = default;
+            return ValueTask.FromCanceled<bool>(cancellationToken);
+        }
 
-            if (completed)
+        if (sequenceReader is { } sr)
+        {
+            try
             {
+                if (sr.TryMoveNextBorrowedRow(out var fastRow))
+                {
+                    Current = fastRow;
+                    return ValueTask.FromResult(true);
+                }
+            }
+            catch (CsvException ex)
+            {
+                return DisposeAndRethrowAsync(ex);
+            }
+        }
+        else
+        {
+            sr = new CsvPipeSequenceReader(reader, options);
+            sequenceReader = sr;
+        }
+
+        ValueTask<bool> moveNextTask = sr.MoveNextAsync(cancellationToken);
+        if (!moveNextTask.IsCompleted)
+        {
+            return (pendingMoveNext ??= new PendingMoveNext(this)).Start(moveNextTask);
+        }
+
+        if (moveNextTask.IsCompletedSuccessfully)
+        {
+            if (!moveNextTask.Result)
+            {
+                completed = true;
                 return ValueTask.FromResult(false);
             }
 
@@ -128,111 +169,79 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
-            if (sequenceReader is { } sr)
+            try
             {
-                try
-                {
-                    if (sr.TryMoveNextBorrowedRow(out var fastRow))
-                    {
-                        Current = fastRow;
-                        return ValueTask.FromResult(true);
-                    }
-                }
-                catch (CsvException ex)
-                {
-                    return DisposeAndRethrowAsync(ex);
-                }
+                Current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
+                return ValueTask.FromResult(true);
             }
-            else
+            catch (OperationCanceledException oce)
             {
-                sr = new CsvPipeSequenceReader(reader, options);
-                sequenceReader = sr;
+                var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+                builder.SetException(oce);
+                return builder.Task;
             }
-
-            ValueTask<bool> moveNextTask = sr.MoveNextAsync(cancellationToken);
-            if (!moveNextTask.IsCompleted)
+            catch (Exception ex) when (ex is not StackOverflowException)
             {
-                return (pendingMoveNext ??= new PendingMoveNext(this)).Start(moveNextTask);
+                return ex is CsvException or IOException
+                    ? DisposeAndRethrowAsync(ex)
+                    : ValueTask.FromException<bool>(ex);
             }
-
-            if (moveNextTask.IsCompletedSuccessfully)
-            {
-                if (!moveNextTask.Result)
-                {
-                    completed = true;
-                    return ValueTask.FromResult(false);
-                }
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return ValueTask.FromCanceled<bool>(cancellationToken);
-                }
-
-                try
-                {
-                    Current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
-                    return ValueTask.FromResult(true);
-                }
-                catch (OperationCanceledException oce)
-                {
-                    var builder = AsyncValueTaskMethodBuilder<bool>.Create();
-                    builder.SetException(oce);
-                    return builder.Task;
-                }
-                catch (Exception ex) when (ex is not StackOverflowException)
-                {
-                    return ex is CsvException or IOException
-                        ? DisposeAndRethrowAsync(ex)
-                        : ValueTask.FromException<bool>(ex);
-                }
-            }
-
-            return moveNextTask.IsFaulted
-                ? DisposeOnTerminalFailureAsync(moveNextTask)
-                : moveNextTask;
         }
 
-        private ValueTask CompleteSequenceReaderOnTerminalFailure()
+        return moveNextTask.IsFaulted
+            ? DisposeOnTerminalFailureAsync(moveNextTask)
+            : moveNextTask;
+    }
+
+    private ValueTask CompleteSequenceReaderOnTerminalFailure()
+    {
+        completed = true;
+        Current = default;
+        if (rentedRowBuffer is { } bufferToReturn)
         {
-            completed = true;
-            Current = default;
-            if (rentedRowBuffer is { } bufferToReturn)
-            {
-                rentedRowBuffer = null;
-                ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
-            }
-
-            if (sequenceReader is { } readerToDispose)
-            {
-                sequenceReader = null;
-                return readerToDispose.DisposeAsync();
-            }
-
-            return default;
+            rentedRowBuffer = null;
+            ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
         }
 
-        private async ValueTask<bool> DisposeOnTerminalFailureAsync(ValueTask<bool> failedTask)
+        if (sequenceReader is { } readerToDispose)
+        {
+            sequenceReader = null;
+            return readerToDispose.DisposeAsync();
+        }
+
+        return default;
+    }
+
+    private async ValueTask<bool> DisposeOnTerminalFailureAsync(ValueTask<bool> failedTask)
+    {
+        Volatile.Write(ref state, STATE_TERMINAL_IN_FLIGHT);
+        try
+        {
+            return await failedTask.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is CsvException or IOException)
         {
             try
             {
-                return await failedTask.ConfigureAwait(false);
+                await CompleteSequenceReaderOnTerminalFailure().ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is CsvException or IOException)
+            catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
             {
-                try
-                {
-                    await CompleteSequenceReaderOnTerminalFailure().ConfigureAwait(false);
-                }
-                catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
-                {
-                    // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
-                }
-
-                throw;
+                // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
             }
-        }
 
-        private async ValueTask<bool> DisposeAndRethrowAsync(Exception failure)
+            throw;
+        }
+        finally
+        {
+            Volatile.Write(ref state, STATE_IDLE);
+        }
+    }
+
+    private async ValueTask<bool> DisposeAndRethrowAsync(Exception failure)
+    {
+        Volatile.Write(ref state, STATE_TERMINAL_IN_FLIGHT);
+        try
         {
             try
             {
@@ -246,231 +255,234 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
             ExceptionDispatchInfo.Capture(failure).Throw();
             return false;
         }
-
-        private sealed class PendingMoveNext : IValueTaskSource<bool>
+        finally
         {
-            private readonly Enumerator owner;
-            private readonly Action onMoveNextCompleted;
-            private ManualResetValueTaskSourceCore<bool> core;
-            private ConfiguredValueTaskAwaitable<bool>.ConfiguredValueTaskAwaiter moveNextAwaiter;
-            private int inFlight;
+            Volatile.Write(ref state, STATE_IDLE);
+        }
+    }
 
-            public PendingMoveNext(Enumerator owner)
+    private sealed class PendingMoveNext : IValueTaskSource<bool>
+    {
+        private readonly CsvPipeRowAsyncEnumerable owner;
+        private readonly Action onMoveNextCompleted;
+        private ManualResetValueTaskSourceCore<bool> core;
+        private ConfiguredValueTaskAwaitable<bool>.ConfiguredValueTaskAwaiter moveNextAwaiter;
+        private int inFlight;
+
+        public PendingMoveNext(CsvPipeRowAsyncEnumerable owner)
+        {
+            this.owner = owner;
+            onMoveNextCompleted = OnMoveNextCompleted;
+        }
+
+        internal bool IsInFlight => Volatile.Read(ref inFlight) != 0;
+
+        public ValueTask<bool> Start(ValueTask<bool> pending)
+        {
+            core.Reset();
+            core.RunContinuationsAsynchronously = false;
+            moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
+            short token = core.Version;
+            Volatile.Write(ref inFlight, 1);
+            try
             {
-                this.owner = owner;
-                onMoveNextCompleted = OnMoveNextCompleted;
+                moveNextAwaiter.OnCompleted(onMoveNextCompleted);
+            }
+            catch
+            {
+                Volatile.Write(ref inFlight, 0);
+                throw;
             }
 
-            internal bool IsInFlight => Volatile.Read(ref inFlight) != 0;
+            return new ValueTask<bool>(this, token);
+        }
 
-            public ValueTask<bool> Start(ValueTask<bool> pending)
+        private void OnMoveNextCompleted()
+        {
+            var scope = new CallbackScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+        }
+
+        private void OnMoveNextCompletedCore()
+        {
+            bool result = false;
+            Exception? failure = null;
+            try
             {
-                core.Reset();
-                core.RunContinuationsAsynchronously = false;
-                moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
-                short token = core.Version;
-                Volatile.Write(ref inFlight, 1);
-                try
+                bool hasRow = moveNextAwaiter.GetResult();
+                moveNextAwaiter = default;
+                if (!hasRow)
                 {
-                    moveNextAwaiter.OnCompleted(onMoveNextCompleted);
+                    owner.completed = true;
                 }
-                catch
+                else
                 {
-                    Volatile.Write(ref inFlight, 0);
-                    throw;
+                    owner.cancellationToken.ThrowIfCancellationRequested();
+                    owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
+                    result = true;
                 }
-
-                return new ValueTask<bool>(this, token);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                moveNextAwaiter = default;
+                failure = ex;
             }
 
-            private void OnMoveNextCompleted()
+            if (failure is not null)
             {
-                var scope = new CallbackScope(this);
-                var builder = AsyncValueTaskMethodBuilder.Create();
-                builder.Start(ref scope);
-            }
-
-            private void OnMoveNextCompletedCore()
-            {
-                bool result = false;
-                Exception? failure = null;
-                try
+                if (failure is CsvException or IOException)
                 {
-                    bool hasRow = moveNextAwaiter.GetResult();
-                    moveNextAwaiter = default;
-                    if (!hasRow)
+                    ValueTask disposeTask = owner.CompleteSequenceReaderOnTerminalFailure();
+                    if (disposeTask.IsCompleted)
                     {
-                        owner.completed = true;
-                    }
-                    else
-                    {
-                        owner.cancellationToken.ThrowIfCancellationRequested();
-                        owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
-                        result = true;
-                    }
-                }
-                catch (Exception ex) when (ex is not StackOverflowException)
-                {
-                    moveNextAwaiter = default;
-                    failure = ex;
-                }
-
-                if (failure is not null)
-                {
-                    if (failure is CsvException or IOException)
-                    {
-                        ValueTask disposeTask = owner.CompleteSequenceReaderOnTerminalFailure();
-                        if (disposeTask.IsCompleted)
+                        try
                         {
-                            try
-                            {
-                                disposeTask.GetAwaiter().GetResult();
-                            }
-                            catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
-                            {
-                                // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
-                            }
-
-                            CompleteException(failure);
+                            disposeTask.GetAwaiter().GetResult();
                         }
-                        else
+                        catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
                         {
-                            _ = CompleteAfterFailureDisposeAsync(disposeTask, failure);
+                            // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
                         }
-                    }
-                    else
-                    {
+
                         CompleteException(failure);
+                    }
+                    else
+                    {
+                        _ = CompleteAfterFailureDisposeAsync(disposeTask, failure);
                     }
                 }
                 else
                 {
-                    CompleteResult(result);
+                    CompleteException(failure);
                 }
             }
-
-            private async Task CompleteAfterFailureDisposeAsync(ValueTask disposeTask, Exception failure)
+            else
             {
-                try
-                {
-                    await disposeTask.ConfigureAwait(false);
-                }
-                catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
-                {
-                    // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
-                }
-
-                CompleteException(failure);
-            }
-
-            private void CompleteResult(bool result)
-            {
-                Volatile.Write(ref inFlight, 0);
-                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetResult(result);
-            }
-
-            private void CompleteException(Exception exception)
-            {
-                Volatile.Write(ref inFlight, 0);
-                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetException(exception);
-            }
-
-            public bool GetResult(short token) => core.GetResult(token);
-            public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
-            public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-                => PipeSynchronizationContextContinuation.OnCompleted(ref core, continuation, state, token, flags);
-
-            private struct CallbackScope(PendingMoveNext owner) : IAsyncStateMachine
-            {
-                public readonly void MoveNext() => owner.OnMoveNextCompletedCore();
-                public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+                CompleteResult(result);
             }
         }
 
-        public ValueTask DisposeAsync()
+        private async Task CompleteAfterFailureDisposeAsync(ValueTask disposeTask, Exception failure)
         {
-            var scope = new DisposeScope(this);
-            var builder = AsyncValueTaskMethodBuilder.Create();
-            builder.Start(ref scope);
-            return scope.Result;
-        }
-
-        private ValueTask DisposeCore()
-        {
-            if (pendingMoveNext is { IsInFlight: true })
-            {
-                return ValueTask.FromException(
-                    new NotSupportedException("Cannot dispose an async enumerator while MoveNextAsync is still in progress."));
-            }
-
-            completed = true;
-            Current = default;
-            if (rentedRowBuffer is { } bufferToReturn)
-            {
-                rentedRowBuffer = null;
-                ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
-            }
-
-            CancellationTokenSource? ctsToDispose = linkedCancellationSource;
-            linkedCancellationSource = null;
-            bool handedOff = false;
-
             try
             {
-                if (sequenceReader is { } readerToDispose)
-                {
-                    sequenceReader = null;
-                    ValueTask disposeTask = readerToDispose.DisposeAsync();
-                    if (disposeTask.IsCompleted)
-                    {
-                        disposeTask.GetAwaiter().GetResult();
-                        return default;
-                    }
+                await disposeTask.ConfigureAwait(false);
+            }
+            catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
+            {
+                // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
+            }
 
-                    handedOff = true;
-                    return DisposeSlowAsync(disposeTask, ctsToDispose);
-                }
-
-                return default;
-            }
-            catch (OperationCanceledException oce)
-            {
-                var builder = AsyncValueTaskMethodBuilder.Create();
-                builder.SetException(oce);
-                return builder.Task;
-            }
-            catch (Exception ex) when (ex is not StackOverflowException)
-            {
-                return ValueTask.FromException(ex);
-            }
-            finally
-            {
-                if (!handedOff)
-                {
-                    ctsToDispose?.Dispose();
-                }
-            }
+            CompleteException(failure);
         }
 
-        private struct DisposeScope(Enumerator owner) : IAsyncStateMachine
+        private void CompleteResult(bool result)
         {
-            public ValueTask Result;
+            Volatile.Write(ref inFlight, 0);
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetResult(result);
+        }
 
-            public void MoveNext() => Result = owner.DisposeCore();
+        private void CompleteException(Exception exception)
+        {
+            Volatile.Write(ref inFlight, 0);
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetException(exception);
+        }
+
+        public bool GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => PipeSynchronizationContextContinuation.OnCompleted(ref core, continuation, state, token, flags);
+
+        private struct CallbackScope(PendingMoveNext owner) : IAsyncStateMachine
+        {
+            public readonly void MoveNext() => owner.OnMoveNextCompletedCore();
             public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
+    }
 
-        private static async ValueTask DisposeSlowAsync(ValueTask disposeTask, CancellationTokenSource? ctsToDispose)
+    public ValueTask DisposeAsync()
+    {
+        var scope = new DisposeScope(this);
+        var builder = AsyncValueTaskMethodBuilder.Create();
+        builder.Start(ref scope);
+        return scope.Result;
+    }
+
+    private ValueTask DisposeCore()
+    {
+        if (Volatile.Read(ref state) == STATE_TERMINAL_IN_FLIGHT || pendingMoveNext is { IsInFlight: true })
         {
-            using (ctsToDispose)
+            return ValueTask.FromException(
+                new NotSupportedException("Cannot dispose an async enumerator while MoveNextAsync is still in progress."));
+        }
+
+        completed = true;
+        Current = default;
+        if (rentedRowBuffer is { } bufferToReturn)
+        {
+            rentedRowBuffer = null;
+            ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
+        }
+
+        CancellationTokenSource? ctsToDispose = linkedCancellationSource;
+        linkedCancellationSource = null;
+        bool handedOff = false;
+
+        try
+        {
+            if (sequenceReader is { } readerToDispose)
             {
-                await disposeTask.ConfigureAwait(false);
+                sequenceReader = null;
+                ValueTask disposeTask = readerToDispose.DisposeAsync();
+                if (disposeTask.IsCompleted)
+                {
+                    disposeTask.GetAwaiter().GetResult();
+                    return default;
+                }
+
+                handedOff = true;
+                return DisposeSlowAsync(disposeTask, ctsToDispose);
+            }
+
+            return default;
+        }
+        catch (OperationCanceledException oce)
+        {
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.SetException(oce);
+            return builder.Task;
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            return ValueTask.FromException(ex);
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                ctsToDispose?.Dispose();
             }
         }
     }
 
+    private struct DisposeScope(CsvPipeRowAsyncEnumerable owner) : IAsyncStateMachine
+    {
+        public ValueTask Result;
+
+        public void MoveNext() => Result = owner.DisposeCore();
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+
+    private static async ValueTask DisposeSlowAsync(ValueTask disposeTask, CancellationTokenSource? ctsToDispose)
+    {
+        using (ctsToDispose)
+        {
+            await disposeTask.ConfigureAwait(false);
+        }
+    }
 }
 
 public static partial class Csv

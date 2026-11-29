@@ -407,6 +407,53 @@ public sealed class FixedWidthAsyncStreamingRecordTests
     }
 
     [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_ExplicitUtf16LeAndUtf32BeWithoutPreamble_PreservesRecordsAcrossSplitReads()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var utf16LeNoPreamble = new UnicodeEncoding(bigEndian: false, byteOrderMark: false);
+        await using (var utf16Stream = new MultiChunkReadStream(
+            [0xFF, 0xFE],
+            [0x00, 0x00],
+            [(byte)'A', 0x00],
+            [(byte)'B', 0x00],
+            [(byte)'C', 0x00]))
+        await using (var reader = FixedWidth.CreateAsyncStreamReader(
+            utf16Stream,
+            new FixedWidthReadOptions { RecordLength = 2 },
+            utf16LeNoPreamble,
+            leaveOpen: true))
+        {
+            var rows = new List<string>();
+            while (await reader.MoveNextAsync(ct))
+            {
+                rows.Add(reader.Current.RawRecord.ToString());
+            }
+
+            Assert.Equal(["\0A", "BC"], rows);
+        }
+
+        var utf32Be = new UTF32Encoding(bigEndian: true, byteOrderMark: false);
+        byte[] utf32BePayload = [0x00, 0x00, 0xFE, 0xFF, .. utf32Be.GetBytes("ABCD")];
+        foreach (int chunkSize in new[] { 1, 2, 3, utf32BePayload.Length })
+        {
+            await using var utf32Stream = new ChunkedReadStream(utf32BePayload, chunkSize);
+            await using var reader = FixedWidth.CreateAsyncStreamReader(
+                utf32Stream,
+                new FixedWidthReadOptions { RecordLength = 2 },
+                utf32Be,
+                leaveOpen: true);
+
+            var rows = new List<string>();
+            while (await reader.MoveNextAsync(ct))
+            {
+                rows.Add(reader.Current.RawRecord.ToString());
+            }
+
+            Assert.Equal(["AB", "CD"], rows);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
     public async Task CreateAsyncStreamReader_LongConfiguredPreambleExceeding16KiB_ReadsFullPayload()
     {
         var ct = TestContext.Current.CancellationToken;

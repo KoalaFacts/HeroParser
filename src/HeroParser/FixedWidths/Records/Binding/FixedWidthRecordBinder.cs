@@ -373,15 +373,14 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
         });
     }
 
-    internal static Encoding ResolveEffectivePipeEncoding(Encoding encoding, bool utf8BomDetected)
+    internal static Encoding ResolveEffectivePipeEncoding(Encoding encoding, bool utf8BomDetected, bool configuredHasUtf8Preamble)
     {
-        if (!utf8BomDetected)
+        if (!utf8BomDetected || configuredHasUtf8Preamble)
         {
             return encoding;
         }
 
-        ReadOnlySpan<byte> utf8Bom = [0xEF, 0xBB, 0xBF];
-        return encoding.Preamble.SequenceEqual(utf8Bom) ? encoding : Encoding.UTF8;
+        return Encoding.UTF8;
     }
 
     /// <summary>
@@ -480,7 +479,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
 
                 if (effectiveEncoding is null)
                 {
-                    effectiveEncoding = ResolveEffectivePipeEncoding(encoding, reader.Utf8BomDetected);
+                    effectiveEncoding = ResolveEffectivePipeEncoding(encoding, reader.Utf8BomDetected, reader.ConfiguredHasUtf8Preamble);
                     validateUtf8Fallback = !Utf8SpanParser.SupportsDirectUtf8Bytes(effectiveEncoding);
                 }
 
@@ -628,7 +627,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     rawRecord = contiguousRowBuffer.AsSpan(0, rowLength);
                 }
 
-                effectiveEncoding ??= ResolveEffectivePipeEncoding(encoding, reader.Utf8BomDetected);
+                effectiveEncoding ??= ResolveEffectivePipeEncoding(encoding, reader.Utf8BomDetected, reader.ConfiguredHasUtf8Preamble);
                 int charCount = effectiveEncoding.GetCharCount(rawRecord);
                 if (decodedBuffer is null || decodedBuffer.Length < charCount)
                 {

@@ -2,7 +2,6 @@ using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
-using System.Runtime.InteropServices;
 using System.Text;
 using HeroParser.FixedWidths;
 using HeroParser.Internal;
@@ -11,29 +10,60 @@ namespace HeroParser;
 
 internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePendingReadHost
 {
+    private const byte FLAG_UTF8_BOM_DETECTED = 1 << 0;
+    private const byte FLAG_CONFIGURED_HAS_UTF8_PREAMBLE = 1 << 1;
+    private const byte FLAG_PENDING_HEADER_ROW = 1 << 2;
+    private const byte FLAG_CAPTURE_HEADER_ROW = 1 << 3;
+
+    private sealed class AuxState
+    {
+        public Encoding? Encoding;
+        public byte[]? CommentPrefix;
+        public bool DecodeCommentFallback;
+        public byte[]? Bom;
+        public bool BomChecked;
+        public int BomMatched;
+        public SequencePosition BomStartPosition;
+        public SequencePosition BomResumePosition;
+        public long BomSegmentsVisited;
+        public PipePendingRead<FixedWidthPipeSequenceReader>? AbandonedPendingRead;
+        public bool HasDeferredResult;
+        public bool DeferredResult;
+    }
+
     private readonly PipeReader reader;
     private readonly FixedWidthReadOptions options;
-    private readonly Encoding? encoding;
-    private readonly byte[]? commentPrefix;
-    private readonly bool decodeCommentFallback;
     private readonly bool trackSourceLineNumbers;
-    private readonly byte[]? nonUtf8Bom;
     private PipePendingRead<FixedWidthPipeSequenceReader>? pendingRead;
-    private PipePendingRead<FixedWidthPipeSequenceReader>? abandonedPendingRead;
+    private AuxState? auxState;
 
     private bool disposed;
     private bool completed;
-    private bool hasDeferredResult;
-    private bool deferredResult;
     private bool lastMoveNextAbortedForRetry;
     private bool bomProcessed;
-    private bool nonUtf8BomChecked;
-    private int nonUtf8BomMatched;
-    private SequencePosition nonUtf8BomStartPosition;
-    private SequencePosition nonUtf8BomResumePosition;
+    private byte headerFlags;
 
-    internal bool Utf8BomDetected { get; private set; }
-    internal long NonUtf8BomSegmentsVisited { get; private set; }
+    internal bool Utf8BomDetected
+    {
+        get => (headerFlags & FLAG_UTF8_BOM_DETECTED) != 0;
+        private set => SetHeaderFlag(FLAG_UTF8_BOM_DETECTED, value);
+    }
+
+    internal bool ConfiguredHasUtf8Preamble => (headerFlags & FLAG_CONFIGURED_HAS_UTF8_PREAMBLE) != 0;
+
+    private bool PendingHeaderRow
+    {
+        get => (headerFlags & FLAG_PENDING_HEADER_ROW) != 0;
+        set => SetHeaderFlag(FLAG_PENDING_HEADER_ROW, value);
+    }
+
+    private bool CaptureHeaderRow
+    {
+        get => (headerFlags & FLAG_CAPTURE_HEADER_ROW) != 0;
+        set => SetHeaderFlag(FLAG_CAPTURE_HEADER_ROW, value);
+    }
+
+    internal long NonUtf8BomSegmentsVisited => auxState?.BomSegmentsVisited ?? 0;
     private bool hasCurrent;
     private bool hasBufferedRead;
     private bool bufferedIsTrustedMemory;
@@ -41,9 +71,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private SequencePosition bufferedExamined;
     private ReadOnlySequence<byte> bufferedData;
     private ReadOnlySequence<byte> currentRowData;
-    private long remainingSkipRows;
-    private bool pendingHeaderRow;
-    private bool captureHeaderRow;
+    private int remainingSkipRows;
     private int recordCount;
     private int sourceLineNumber;
     private bool previousRecordEndedWithCr;
@@ -52,21 +80,61 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private int currentRecordNumber;
     private int currentSourceLineNumber;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetHeaderFlag(byte flag, bool value)
+    {
+        if (value)
+        {
+            headerFlags |= flag;
+        }
+        else
+        {
+            headerFlags &= (byte)~flag;
+        }
+    }
+
     internal FixedWidthPipeSequenceReader(PipeReader reader, FixedWidthReadOptions options, Encoding? encoding = null)
     {
         this.reader = reader;
         this.options = options;
-        this.encoding = encoding;
         trackSourceLineNumbers = options.TrackSourceLineNumbers;
         remainingSkipRows = options.SkipRows;
-        pendingHeaderRow = options.HasHeaderRow;
+        if (options.HasHeaderRow)
+        {
+            headerFlags |= FLAG_PENDING_HEADER_ROW;
+        }
         sourceLineNumber = trackSourceLineNumbers ? 1 : 0;
         previousRecordEndedWithCr = false;
         bool isUtf8 = encoding is null || Utf8SpanParser.IsUtf8Encoding(encoding);
-        nonUtf8Bom = isUtf8 ? null : ResolveNonUtf8Bom(encoding!);
-        commentPrefix = !options.RecordLength.HasValue && options.CommentCharacter is { } commentChar && commentChar > 0x7F && !isUtf8
-            ? ResolveCommentPrefix(encoding!, commentChar, out decodeCommentFallback)
+        byte[]? bom;
+        if (encoding is null || ReferenceEquals(encoding, Encoding.UTF8))
+        {
+            headerFlags |= FLAG_CONFIGURED_HAS_UTF8_PREAMBLE;
+            bom = null;
+        }
+        else
+        {
+            bom = ResolveConfiguredBom(encoding, isUtf8, out bool hasUtf8Preamble);
+            if (hasUtf8Preamble)
+            {
+                headerFlags |= FLAG_CONFIGURED_HAS_UTF8_PREAMBLE;
+            }
+        }
+
+        bool decodeFallback = false;
+        byte[]? commentPrefix = !options.RecordLength.HasValue && options.CommentCharacter is { } commentChar && commentChar > 0x7F && !isUtf8
+            ? ResolveCommentPrefix(encoding!, commentChar, out decodeFallback)
             : null;
+        if (bom is not null || commentPrefix is not null)
+        {
+            auxState = new AuxState
+            {
+                Encoding = encoding,
+                Bom = bom,
+                CommentPrefix = commentPrefix,
+                DecodeCommentFallback = decodeFallback
+            };
+        }
     }
 
     private static byte[] ResolveCommentPrefix(Encoding encoding, char commentChar, out bool decodeFallback)
@@ -159,12 +227,25 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
     }
 
-    private static byte[]? ResolveNonUtf8Bom(Encoding encoding)
+    private static byte[]? ResolveConfiguredBom(Encoding encoding, bool isUtf8, out bool hasUtf8Preamble)
     {
-        byte[] preamble = encoding.GetPreamble();
+        ReadOnlySpan<byte> preamble = encoding.Preamble;
+        ReadOnlySpan<byte> utf8Bom = [0xEF, 0xBB, 0xBF];
+        if (preamble.SequenceEqual(utf8Bom))
+        {
+            hasUtf8Preamble = true;
+            return null;
+        }
+
+        hasUtf8Preamble = false;
         if (preamble.Length > 0)
         {
-            return preamble;
+            return preamble.ToArray();
+        }
+
+        if (isUtf8)
+        {
+            return null;
         }
 
         return encoding.CodePage switch
@@ -354,7 +435,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ValueTask<bool> MoveNextAsync(CancellationToken cancellationToken = default)
     {
-        Volatile.Write(ref lastMoveNextAbortedForRetry, false);
+        if (lastMoveNextAbortedForRetry)
+        {
+            Volatile.Write(ref lastMoveNextAbortedForRetry, false);
+        }
+
         if (disposed)
         {
             return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(FixedWidthPipeSequenceReader)));
@@ -368,10 +453,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return ValueTask.FromCanceled<bool>(cancellationToken);
         }
 
-        if (hasDeferredResult)
+        if (auxState is { HasDeferredResult: true } cold)
         {
-            hasDeferredResult = false;
-            if (deferredResult)
+            cold.HasDeferredResult = false;
+            if (cold.DeferredResult)
             {
                 hasCurrent = true;
                 return ValueTask.FromResult(true);
@@ -505,7 +590,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
 
         var originalBuffer = result.Buffer;
-        var newBytes = originalBuffer.Length - previousUnreadBytes;
+        long newBytes = originalBuffer.Length - previousUnreadBytes;
         if (newBytes > 0)
         {
             totalBytesRead += newBytes;
@@ -518,20 +603,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
 
         var buffer = originalBuffer;
-        if (nonUtf8Bom is not null && !nonUtf8BomChecked)
+        if (auxState is { Bom: { } configuredBom, BomChecked: false } state)
         {
-            long segmentsVisited = NonUtf8BomSegmentsVisited;
+            long segmentsVisited = state.BomSegmentsVisited;
             bool finishedCustomCheck = TryProcessNonUtf8Bom(
                 ref buffer,
                 result.IsCompleted,
-                nonUtf8Bom,
-                ref nonUtf8BomMatched,
-                ref nonUtf8BomStartPosition,
-                ref nonUtf8BomResumePosition,
-                ref nonUtf8BomChecked,
+                configuredBom,
+                ref state.BomMatched,
+                ref state.BomStartPosition,
+                ref state.BomResumePosition,
+                ref state.BomChecked,
                 out bool customBomMatched,
                 ref segmentsVisited);
-            NonUtf8BomSegmentsVisited = segmentsVisited;
+            state.BomSegmentsVisited = segmentsVisited;
             if (!finishedCustomCheck)
             {
                 reader.AdvanceTo(buffer.Start, buffer.End);
@@ -563,26 +648,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         bufferedData = buffer;
         bufferedExamined = buffer.End;
         bufferedIsCompleted = result.IsCompleted;
-        bufferedIsTrustedMemory = IsTrustedSingleSegment(buffer);
+        bufferedIsTrustedMemory = PipeMemoryTrust.IsTrusted(buffer);
         hasBufferedRead = true;
-    }
-
-    private static bool IsTrustedSingleSegment(ReadOnlySequence<byte> buffer)
-    {
-        if (!buffer.IsSingleSegment)
-        {
-            return false;
-        }
-
-        if (!MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(buffer.First, out var manager))
-        {
-            return true;
-        }
-
-        var assembly = manager.GetType().Assembly;
-        return assembly == typeof(Pipe).Assembly
-            || assembly == typeof(MemoryPool<byte>).Assembly
-            || assembly == typeof(byte[]).Assembly;
     }
 
     PipeReader IPipePendingReadHost.PipeReader => reader;
@@ -591,7 +658,15 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
     {
         Volatile.Write(ref lastMoveNextAbortedForRetry, true);
-        abandonedPendingRead = keepForDeferredDrain ? pendingRead : null;
+        if (keepForDeferredDrain)
+        {
+            (auxState ??= new AuxState()).AbandonedPendingRead = pendingRead;
+        }
+        else
+        {
+            auxState?.AbandonedPendingRead = null;
+        }
+
         pendingRead = null;
     }
 
@@ -608,9 +683,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private void DrainAbandonedPendingReadIfCompleted()
     {
-        if (abandonedPendingRead is { } abandoned && abandoned.TryDrainCompleted())
+        if (auxState is { AbandonedPendingRead: { } abandoned } cold && abandoned.TryDrainCompleted())
         {
-            abandonedPendingRead = null;
+            cold.AbandonedPendingRead = null;
         }
     }
 
@@ -619,8 +694,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         Volatile.Write(ref lastMoveNextAbortedForRetry, true);
         if (preserveRowResult)
         {
-            hasDeferredResult = true;
-            deferredResult = pendingResult;
+            AuxState cold = auxState ??= new AuxState();
+            cold.HasDeferredResult = true;
+            cold.DeferredResult = pendingResult;
             if (!pendingResult)
             {
                 currentRowData = default;
@@ -628,8 +704,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
         else
         {
-            hasDeferredResult = false;
-            deferredResult = false;
+            if (auxState is not null)
+            {
+                auxState.HasDeferredResult = false;
+                auxState.DeferredResult = false;
+            }
+
             currentRowData = default;
         }
 
@@ -659,7 +739,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (remainingSkipRows > 0 || pendingHeaderRow)
+                if (remainingSkipRows > 0 || PendingHeaderRow)
                 {
                     int rowStartLine = trackSourceLineNumbers ? sourceLineNumber : 0;
                     if (trackSourceLineNumbers)
@@ -674,8 +754,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                         continue;
                     }
 
-                    pendingHeaderRow = false;
-                    if (captureHeaderRow)
+                    PendingHeaderRow = false;
+                    if (CaptureHeaderRow)
                     {
                         currentRowData = rowData;
                         currentRecordNumber = 0;
@@ -712,12 +792,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 cancellationToken.ThrowIfCancellationRequested();
 
-                if (pendingHeaderRow)
+                if (PendingHeaderRow)
                 {
-                    pendingHeaderRow = false;
+                    PendingHeaderRow = false;
                     ReadOnlySequence<byte> partialHeader = unreadBuffer;
                     unreadBuffer = unreadBuffer.Slice(unreadBuffer.End);
-                    if (captureHeaderRow)
+                    if (CaptureHeaderRow)
                     {
                         currentRowData = partialHeader;
                         currentRecordNumber = 0;
@@ -761,15 +841,15 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                     continue;
                 }
 
-                if (pendingHeaderRow)
+                if (PendingHeaderRow)
                 {
-                    pendingHeaderRow = false;
+                    PendingHeaderRow = false;
                     if (trackSourceLineNumbers)
                     {
                         sourceLineNumber++;
                     }
 
-                    if (captureHeaderRow)
+                    if (CaptureHeaderRow)
                     {
                         currentRowData = rowData;
                         currentRecordNumber = 0;
@@ -867,14 +947,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private bool StartsWithComment(ReadOnlySequence<byte> rowData, char commentChar)
     {
-        if (commentPrefix is null || Utf8BomDetected)
+        if (auxState is not { CommentPrefix: { } prefix } state || Utf8BomDetected)
         {
             return new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
         }
 
-        if (commentPrefix.Length == 0)
+        if (prefix.Length == 0)
         {
-            if (!decodeCommentFallback || encoding is null || rowData.IsEmpty)
+            if (!state.DecodeCommentFallback || state.Encoding is null || rowData.IsEmpty)
             {
                 return false;
             }
@@ -882,12 +962,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             int sampleLength = (int)Math.Min(rowData.Length, 16);
             Span<byte> sample = stackalloc byte[sampleLength];
             rowData.Slice(0, sampleLength).CopyTo(sample);
-            int maxChars = encoding.GetMaxCharCount(sampleLength);
+            int maxChars = state.Encoding.GetMaxCharCount(sampleLength);
             char[]? rentedChars = maxChars > 64 ? ArrayPool<char>.Shared.Rent(maxChars) : null;
             try
             {
                 Span<char> decoded = rentedChars is not null ? rentedChars.AsSpan() : stackalloc char[64];
-                int charCount = encoding.GetChars(sample, decoded);
+                int charCount = state.Encoding.GetChars(sample, decoded);
                 return charCount > 0 && decoded[0] == commentChar;
             }
             catch (DecoderFallbackException)
@@ -903,12 +983,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             }
         }
 
-        if (rowData.Length < commentPrefix.Length)
+        if (rowData.Length < prefix.Length)
         {
             return false;
         }
 
-        int prefixLength = commentPrefix.Length;
+        int prefixLength = prefix.Length;
         byte[]? rentedPrefix = prefixLength > 64 ? ArrayPool<byte>.Shared.Rent(prefixLength) : null;
         try
         {
@@ -916,7 +996,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 ? rentedPrefix.AsSpan(0, prefixLength)
                 : stackalloc byte[prefixLength];
             rowData.Slice(0, prefixLength).CopyTo(head);
-            return head.SequenceEqual(commentPrefix);
+            return head.SequenceEqual(prefix);
         }
         finally
         {
@@ -935,14 +1015,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return false;
         }
 
-        captureHeaderRow = true;
+        CaptureHeaderRow = true;
         try
         {
             return await MoveNextAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
-            captureHeaderRow = false;
+            CaptureHeaderRow = false;
         }
     }
 
@@ -1012,8 +1092,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
         Volatile.Write(ref disposed, true);
         completed = true;
-        hasDeferredResult = false;
-        deferredResult = false;
+        if (auxState is not null)
+        {
+            auxState.HasDeferredResult = false;
+            auxState.DeferredResult = false;
+        }
         var scope = new DisposeScope(this);
         var builder = AsyncValueTaskMethodBuilder.Create();
         builder.Start(ref scope);
@@ -1024,9 +1107,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     {
         try
         {
-            abandonedPendingRead = null;
-            nonUtf8BomStartPosition = default;
-            nonUtf8BomResumePosition = default;
+            if (auxState is not null)
+            {
+                auxState.AbandonedPendingRead = null;
+                auxState.BomStartPosition = default;
+                auxState.BomResumePosition = default;
+            }
             ExceptionDispatchInfo? releaseFailure = null;
             if (hasBufferedRead)
             {

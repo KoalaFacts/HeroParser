@@ -58,34 +58,7 @@ public ref struct FixedWidthByteSpanReader
         // Skip header row after any SkipRows (header is not used for binding in fixed-width)
         if (options.HasHeaderRow)
         {
-            if (options.RecordLength is null && options.SkipEmptyLines)
-            {
-                SkipLeadingEmptyLines();
-            }
-
             SkipInitialRows(1);
-        }
-    }
-
-    private void SkipLeadingEmptyLines()
-    {
-        while (position < bytes.Length)
-        {
-            var remaining = bytes[position..];
-            var lineEnd = new FixedWidthLineScanner().FindLineEnd(remaining);
-            if (lineEnd != 0)
-            {
-                break;
-            }
-
-            position++;
-            if (remaining.Length > 1 && remaining[0] == CR && remaining[1] == LF)
-            {
-                position++;
-            }
-
-            if (options.TrackSourceLineNumbers)
-                sourceLineNumber++;
         }
     }
 

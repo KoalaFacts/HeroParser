@@ -40,8 +40,11 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private static readonly ContextCallback registerInContext = static state =>
     {
         var self = (PipePendingRead<TOwner>)state!;
-        self.readAwaiter.OnCompleted(self.onReadCompleted);
+        self.readAwaiter.UnsafeOnCompleted(self.onReadCompleted);
     };
+
+    private static readonly ContextCallback runCallbackInContext = static state =>
+        ((PipePendingRead<TOwner>)state!).OnReadCompletedCore();
 
     private readonly TOwner owner;
     private readonly Action onReadCompleted;
@@ -50,6 +53,8 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private CancellationToken cancellationToken;
     private ExecutionContext? pendingExecutionContext;
     private bool pendingFlowSuppressed;
+    private ExecutionContext? callbackExecutionContext;
+    private int registeringThreadId;
     private int handoffState;
     private bool pendingResult;
     private Exception? pendingException;
@@ -71,6 +76,8 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         readAwaiter = awaiter;
         pendingExecutionContext = null;
         pendingFlowSuppressed = false;
+        callbackExecutionContext = null;
+        registeringThreadId = 0;
         abortedException = null;
         Volatile.Write(ref handoffState, HANDOFF_NONE);
         short token = core.Version;
@@ -97,7 +104,9 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             bool suppressFlow = pendingFlowSuppressed;
             pendingExecutionContext = null;
             pendingFlowSuppressed = false;
+            callbackExecutionContext = context ?? (suppressFlow || ExecutionContext.IsFlowSuppressed() ? null : ExecutionContext.Capture());
             Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
+            Volatile.Write(ref registeringThreadId, Environment.CurrentManagedThreadId);
             try
             {
                 if (context is not null)
@@ -108,16 +117,17 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 {
                     using (ExecutionContext.SuppressFlow())
                     {
-                        readAwaiter.OnCompleted(onReadCompleted);
+                        readAwaiter.UnsafeOnCompleted(onReadCompleted);
                     }
                 }
                 else
                 {
-                    readAwaiter.OnCompleted(onReadCompleted);
+                    readAwaiter.UnsafeOnCompleted(onReadCompleted);
                 }
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
+                Volatile.Write(ref registeringThreadId, 0);
                 int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_REGISTERING);
                 if (failedState == HANDOFF_REGISTERING)
                 {
@@ -171,6 +181,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 return true;
             }
 
+            Volatile.Write(ref registeringThreadId, 0);
             int state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_REGISTERING);
             if (state == HANDOFF_REGISTERING)
             {
@@ -230,6 +241,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         owner.OnPendingReadAborted(preserveRowResult, pendingResult);
         readAwaiter = default;
         cancellationToken = default;
+        callbackExecutionContext = null;
         Exception abortEx = abortedException!;
         abortedException = null;
         Volatile.Write(ref handoffState, HANDOFF_ABORTED);
@@ -256,6 +268,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         finally
         {
             readAwaiter = default;
+            callbackExecutionContext = null;
             Volatile.Write(ref handoffState, HANDOFF_ABORTED);
         }
     }
@@ -314,7 +327,8 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 return true;
             }
 
-            readAwaiter.OnCompleted(onReadCompleted);
+            callbackExecutionContext = null;
+            readAwaiter.UnsafeOnCompleted(onReadCompleted);
             abortFailure = null;
             return false;
         }
@@ -627,7 +641,21 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
 
     private struct CallbackScope(PipePendingRead<TOwner> owner) : IAsyncStateMachine
     {
-        public readonly void MoveNext() => owner.OnReadCompletedCore();
+        public readonly void MoveNext()
+        {
+            ExecutionContext? context = owner.callbackExecutionContext;
+            owner.callbackExecutionContext = null;
+            bool isInlineOnRegisteringThread = Volatile.Read(ref owner.registeringThreadId) == Environment.CurrentManagedThreadId;
+            if (context is not null && !isInlineOnRegisteringThread)
+            {
+                ExecutionContext.Run(context, runCallbackInContext, owner);
+            }
+            else
+            {
+                owner.OnReadCompletedCore();
+            }
+        }
+
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 }

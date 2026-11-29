@@ -51,7 +51,7 @@ public class FixedWidthPipeReaderParsingTests
             .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
 
         var blankPipe = new Pipe();
-        await blankPipe.Writer.WriteAsync("\nName\nJOHN\n"u8.ToArray(), ct);
+        await blankPipe.Writer.WriteAsync("Name\n\nJOHN\n"u8.ToArray(), ct);
         await blankPipe.Writer.CompleteAsync();
         var blankRecords = new List<PipeHeaderRecord>();
         await foreach (var item in blankLineBuilder.FromPipeReaderAsync(blankPipe.Reader, ct).WithCancellation(ct))
@@ -61,6 +61,16 @@ public class FixedWidthPipeReaderParsingTests
 
         var singleBlank = Assert.Single(blankRecords);
         Assert.Equal("JOHN", singleBlank.Name);
+
+        var blankHeaderPipe = new Pipe();
+        await blankHeaderPipe.Writer.WriteAsync("\nName\nJOHN\n"u8.ToArray(), ct);
+        await blankHeaderPipe.Writer.CompleteAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in blankLineBuilder.FromPipeReaderAsync(blankHeaderPipe.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
     }
 
     [Fact(Timeout = 15_000)]
@@ -1010,6 +1020,100 @@ public class FixedWidthPipeReaderParsingTests
 
         Assert.Equal("ABCD", Assert.Single(records).Name);
         Assert.Equal(payload.Length, fragmentedPipe.ReadCalls);
+
+        // Also verify a genuinely multi-segment ReadOnlySequenceSegment chain delivering 1 byte per refill completes linearly.
+        var multiSegmentPipe = new MultiSegmentFragmentedPipeReader(payload);
+        var multiRecords = new List<GeneratedFourCharRecord>();
+        await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedFourCharRecord>(
+            multiSegmentPipe,
+            options,
+            customEncoding,
+            cancellationToken: ct).WithCancellation(ct))
+        {
+            multiRecords.Add(item);
+        }
+
+        Assert.Equal("ABCD", Assert.Single(multiRecords).Name);
+        Assert.Equal(payload.Length, multiSegmentPipe.ReadCalls);
+    }
+
+    private sealed class PreambleSegment : ReadOnlySequenceSegment<byte>
+    {
+        public PreambleSegment(ReadOnlyMemory<byte> memory, long runningIndex)
+        {
+            Memory = memory;
+            RunningIndex = runningIndex;
+        }
+
+        public PreambleSegment Append(ReadOnlyMemory<byte> nextMemory)
+        {
+            var next = new PreambleSegment(nextMemory, RunningIndex + Memory.Length);
+            Next = next;
+            return next;
+        }
+    }
+
+    private sealed class MultiSegmentFragmentedPipeReader(byte[] payload) : PipeReader
+    {
+        private PreambleSegment? head;
+        private PreambleSegment? tail;
+        private int count;
+        public int ReadCalls { get; private set; }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReadCalls++;
+            if (count < payload.Length)
+            {
+                ReadOnlyMemory<byte> nextByte = payload.AsMemory(count, 1);
+                if (head is null)
+                {
+                    head = new PreambleSegment(nextByte, 0);
+                    tail = head;
+                }
+                else
+                {
+                    tail = tail!.Append(nextByte);
+                }
+
+                count++;
+            }
+
+            bool completed = count >= payload.Length;
+            ReadOnlySequence<byte> seq = head is null
+                ? ReadOnlySequence<byte>.Empty
+                : new ReadOnlySequence<byte>(head, 0, tail!, tail!.Memory.Length);
+            return ValueTask.FromResult(new ReadResult(seq, isCanceled: false, isCompleted: completed));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            if (consumed.GetObject() is PreambleSegment seg)
+            {
+                int idx = consumed.GetInteger();
+                if (idx >= seg.Memory.Length && seg.Next is PreambleSegment nextSeg)
+                {
+                    head = nextSeg;
+                }
+                else if (idx >= seg.Memory.Length && ReferenceEquals(seg, tail))
+                {
+                    head = null;
+                    tail = null;
+                }
+            }
+        }
+
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
     }
 
     private sealed class LongPreambleNonUtf8Encoding(byte[] preamble) : Encoding

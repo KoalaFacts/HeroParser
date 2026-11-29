@@ -24,6 +24,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private bool deferredResult;
     private bool bomProcessed;
     private int nonUtf8BomMatched;
+    private SequencePosition nonUtf8BomStartPosition;
+    private SequencePosition nonUtf8BomResumePosition;
 
     internal bool Utf8BomDetected { get; private set; }
     private bool hasCurrent;
@@ -81,6 +83,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         bool isCompleted,
         byte[] bom,
         ref int bomMatched,
+        ref SequencePosition bomStartPos,
+        ref SequencePosition bomResumePos,
         ref bool bomProcessed)
     {
         if (bomProcessed)
@@ -88,35 +92,55 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return true;
         }
 
-        var probe = new SequenceReader<byte>(buffer);
-        long advance = Math.Min(bomMatched, buffer.Length);
-        if (advance > 0)
+        SequenceReader<byte> probe;
+        int startIndex;
+        if (bomMatched > 0 && buffer.Start.Equals(bomStartPos))
         {
-            probe.Advance(advance);
+            probe = new SequenceReader<byte>(buffer.Slice(bomResumePos));
+            startIndex = bomMatched;
+        }
+        else
+        {
+            probe = new SequenceReader<byte>(buffer);
+            long advance = Math.Min(bomMatched, buffer.Length);
+            if (advance > 0)
+            {
+                probe.Advance(advance);
+            }
+
+            startIndex = (int)advance;
         }
 
-        for (int i = (int)advance; i < bom.Length; i++)
+        for (int i = startIndex; i < bom.Length; i++)
         {
             if (!probe.TryRead(out byte b))
             {
                 if (!isCompleted)
                 {
                     bomMatched = i;
+                    bomStartPos = buffer.Start;
+                    bomResumePos = probe.Position;
                     return false;
                 }
 
+                bomStartPos = default;
+                bomResumePos = default;
                 bomProcessed = true;
                 return true;
             }
 
             if (b != bom[i])
             {
+                bomStartPos = default;
+                bomResumePos = default;
                 bomProcessed = true;
                 return true;
             }
         }
 
-        buffer = buffer.Slice(bom.Length);
+        buffer = buffer.Slice(probe.Position);
+        bomStartPos = default;
+        bomResumePos = default;
         bomProcessed = true;
         return true;
     }
@@ -307,7 +331,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         var buffer = originalBuffer;
         if (nonUtf8Bom is not null)
         {
-            if (!TryProcessNonUtf8Bom(ref buffer, result.IsCompleted, nonUtf8Bom, ref nonUtf8BomMatched, ref bomProcessed))
+            if (!TryProcessNonUtf8Bom(
+                ref buffer,
+                result.IsCompleted,
+                nonUtf8Bom,
+                ref nonUtf8BomMatched,
+                ref nonUtf8BomStartPosition,
+                ref nonUtf8BomResumePosition,
+                ref bomProcessed))
             {
                 reader.AdvanceTo(buffer.Start, buffer.End);
                 previousUnreadBytes = buffer.Length;
@@ -517,17 +548,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                     continue;
                 }
 
-                if (rowData.Length == 0 && options.SkipEmptyLines)
-                {
-                    if (trackSourceLineNumbers)
-                    {
-                        sourceLineNumber++;
-                    }
-
-                    bufferedData = unreadBuffer;
-                    continue;
-                }
-
                 if (pendingHeaderRow)
                 {
                     pendingHeaderRow = false;
@@ -545,6 +565,17 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                         bufferedData = unreadBuffer;
                         hasMore = true;
                         return true;
+                    }
+
+                    bufferedData = unreadBuffer;
+                    continue;
+                }
+
+                if (rowData.Length == 0 && options.SkipEmptyLines)
+                {
+                    if (trackSourceLineNumbers)
+                    {
+                        sourceLineNumber++;
                     }
 
                     bufferedData = unreadBuffer;
@@ -713,6 +744,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         try
         {
             abandonedPendingRead = null;
+            nonUtf8BomStartPosition = default;
+            nonUtf8BomResumePosition = default;
             ExceptionDispatchInfo? releaseFailure = null;
             if (hasBufferedRead)
             {

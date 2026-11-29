@@ -328,12 +328,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             cancellationToken.ThrowIfCancellationRequested();
             CommitStagedTerminator(stagedTerminatorChars);
             offset += consumed;
-            scanned = 0;
             if (trackLineNumbers)
                 sourceLineNumber++;
-
-            if (lineSpan.IsEmpty && options.SkipEmptyLines)
-                continue;
 
             ThrowIfDisposed();
             initialRowsSkipped = (long)options.SkipRows + 1;

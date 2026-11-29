@@ -139,7 +139,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                 }
                 catch (CsvException ex)
                 {
-                    return ValueTask.FromException<bool>(ex);
+                    return DisposeAndRethrowAsync(ex);
                 }
             }
             else

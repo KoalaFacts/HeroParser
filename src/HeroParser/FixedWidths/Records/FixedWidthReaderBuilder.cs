@@ -519,15 +519,6 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             if (pos >= span.Length) return null;
         }
 
-        // Skip empty lines if configured
-        while (pos < span.Length && options.SkipEmptyLines)
-        {
-            int lineEnd = span[pos..].IndexOfAny('\n', '\r');
-            if (lineEnd < 0) lineEnd = span.Length - pos;
-            if (lineEnd > 0) break; // Non-empty line found
-            pos = AdvancePastLine(span, pos);
-        }
-
         if (pos >= span.Length) return null;
 
         // Extract the header line (without the line ending)

@@ -503,4 +503,98 @@ public class FixedWidthAndJsonlPipeAllocationTests
         public override void CancelPendingRead() { }
         public override void Complete(Exception? exception = null) { }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_SuspendedRealPipeReads_AvoidsOnCompletedClosureAllocations()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int warmupLines = 50;
+        const int measuredLines = 1_000;
+
+        byte[] jsonlLine = "{\"k\":1}\n"u8.ToArray();
+        byte[] fwLine = "ABCD1234\n"u8.ToArray();
+        byte[] csvLine = "a,b,c\n"u8.ToArray();
+
+        long jsonlBytes = await MeasureRealPipePerRowAllocationAsync(
+            jsonlLine,
+            warmupLines,
+            measuredLines,
+            r => Jsonl.ReadLinesAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
+            ct);
+        long fwBytes = await MeasureRealPipePerRowAllocationAsync(
+            fwLine,
+            warmupLines,
+            measuredLines,
+            r => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
+            ct);
+        long csvBytes = await MeasureRealPipePerRowAllocationAsync(
+            csvLine,
+            warmupLines,
+            measuredLines,
+            r => Csv.ReadFromPipeReaderAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
+            ct);
+
+        Assert.InRange(jsonlBytes, 0, measuredLines * 16);
+        Assert.InRange(fwBytes, 0, measuredLines * 16);
+        Assert.InRange(csvBytes, 0, measuredLines * 16);
+
+        static async Task<long> MeasureRealPipePerRowAllocationAsync<T>(
+            byte[] lineBytes,
+            int warmupCount,
+            int measuredCount,
+            Func<PipeReader, IAsyncEnumerator<T>> createEnumerator,
+            CancellationToken token)
+        {
+            var pipe = new Pipe(new PipeOptions(
+                readerScheduler: PipeScheduler.Inline,
+                writerScheduler: PipeScheduler.Inline,
+                useSynchronizationContext: false));
+
+            await using var enumerator = createEnumerator(pipe.Reader);
+            try
+            {
+                for (int i = 0; i < warmupCount; i++)
+                {
+                    ValueTask<bool> pending = enumerator.MoveNextAsync();
+                    Assert.False(pending.IsCompleted);
+                    pipe.Writer.Write(lineBytes);
+                    await pipe.Writer.FlushAsync(token);
+                    Assert.True(await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                }
+
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                for (int i = 0; i < measuredCount; i++)
+                {
+                    ValueTask<bool> pending = enumerator.MoveNextAsync();
+                    if (!pending.IsCompleted)
+                    {
+                        pipe.Writer.Write(lineBytes);
+                        ValueTask<FlushResult> flushTask = pipe.Writer.FlushAsync(token);
+                        FlushResult flushResult = flushTask.IsCompletedSuccessfully
+                            ? flushTask.Result
+                            : await flushTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                        if (flushResult.IsCanceled)
+                        {
+                            throw new OperationCanceledException(token);
+                        }
+                    }
+
+                    bool hasRow = pending.IsCompletedSuccessfully
+                        ? pending.Result
+                        : await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                    if (!hasRow)
+                    {
+                        throw new InvalidOperationException("Unexpected EOF during suspended read test.");
+                    }
+                }
+
+                return GC.GetAllocatedBytesForCurrentThread() - before;
+            }
+            finally
+            {
+                await pipe.Writer.CompleteAsync();
+            }
+        }
+    }
 }

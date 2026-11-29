@@ -1200,39 +1200,95 @@ public class FixedWidthAsyncStreamReaderTests
     public async Task HeaderWithSkipEmptyLines_LeadingBlankLine_AgreesAcrossSyncStreamAndPipe()
     {
         var ct = TestContext.Current.CancellationToken;
-        const string payload = "\nName\nJOHN\n";
-        var builder = FixedWidth.Read<PartialHeaderRecord>()
+        // When HasHeaderRow = true and SkipEmptyLines = true, the first physical line ("\n") IS the header;
+        // subsequent nonempty rows ("AA", "BB") must both be yielded as data records across all readers.
+        const string blankHeaderPayload = "\nAA\nBB\n";
+        var options = new FixedWidthReadOptions { HasHeaderRow = true, SkipEmptyLines = true };
+
+        var textRecords = new List<string>();
+        foreach (var row in FixedWidth.ReadFromText(blankHeaderPayload, options))
+        {
+            textRecords.Add(row.RawRecord.ToString());
+        }
+
+        Assert.Equal(["AA", "BB"], textRecords);
+
+        var spanRecords = new List<string>();
+        foreach (var row in FixedWidth.ReadFromUtf8ByteSpan(Encoding.UTF8.GetBytes(blankHeaderPayload), options))
+        {
+            spanRecords.Add(Encoding.UTF8.GetString(row.RawRecord));
+        }
+
+        Assert.Equal(["AA", "BB"], spanRecords);
+
+        await using var blankStream = CreateStream(blankHeaderPayload);
+        await using var asyncStreamReader = FixedWidth.CreateAsyncStreamReader(blankStream, options);
+        var asyncStreamRecords = new List<string>();
+        while (await asyncStreamReader.MoveNextAsync(ct))
+        {
+            asyncStreamRecords.Add(asyncStreamReader.Current.RawRecord.ToString());
+        }
+
+        Assert.Equal(["AA", "BB"], asyncStreamRecords);
+
+        var blankPipe = new System.IO.Pipelines.Pipe();
+        await blankPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes(blankHeaderPayload), ct);
+        await blankPipe.Writer.CompleteAsync();
+        var pipeRecords = new List<string>();
+        await foreach (var row in FixedWidth.ReadFromPipeReaderAsync(blankPipe.Reader, options, ct).WithCancellation(ct))
+        {
+            pipeRecords.Add(row.ToDecodedString());
+        }
+
+        Assert.Equal(["AA", "BB"], pipeRecords);
+
+        // Named-header extraction and validation must match across sync, stream, and pipe when line 1 is blank.
+        var headerValidatedBuilder = FixedWidth.Read<PartialHeaderRecord>()
             .WithHeader()
             .SkipEmptyLines()
             .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
 
-        var syncRecords = builder.FromText(payload).Records;
-        var singleSync = Assert.Single(syncRecords);
-        Assert.Equal("JOHN", singleSync.Name);
-
-        await using var stream = CreateStream(payload);
-        var asyncRecords = new List<PartialHeaderRecord>();
-        await foreach (var item in builder.FromStreamAsync(stream, ct).WithCancellation(ct))
+        Assert.Throws<InvalidOperationException>(() => headerValidatedBuilder.FromText("\nName\nJOHN\n"));
+        await using var mismatchStream = CreateStream("\nName\nJOHN\n");
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
         {
-            asyncRecords.Add(item);
+            await foreach (var _ in headerValidatedBuilder.FromStreamAsync(mismatchStream, ct).WithCancellation(ct))
+            {
+            }
+        });
+
+        var mismatchPipe = new System.IO.Pipelines.Pipe();
+        await mismatchPipe.Writer.WriteAsync("\nName\nJOHN\n"u8.ToArray(), ct);
+        await mismatchPipe.Writer.CompleteAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in headerValidatedBuilder.FromPipeReaderAsync(mismatchPipe.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
+
+        // Blank lines AFTER a valid header row continue to be skipped cleanly.
+        const string postHeaderBlankPayload = "Name\n\nJOHN\n";
+        Assert.Equal("JOHN", Assert.Single(headerValidatedBuilder.FromText(postHeaderBlankPayload).Records).Name);
+        await using var validStream = CreateStream(postHeaderBlankPayload);
+        var validAsync = new List<PartialHeaderRecord>();
+        await foreach (var item in headerValidatedBuilder.FromStreamAsync(validStream, ct).WithCancellation(ct))
+        {
+            validAsync.Add(item);
         }
 
-        var singleAsync = Assert.Single(asyncRecords);
-        Assert.Equal("JOHN", singleAsync.Name);
+        Assert.Equal("JOHN", Assert.Single(validAsync).Name);
 
-        var options = new FixedWidthReadOptions { HasHeaderRow = true, SkipEmptyLines = true };
-        var spanReader = FixedWidth.ReadFromUtf8ByteSpan(Encoding.UTF8.GetBytes(payload), options);
-        Assert.True(spanReader.MoveNext());
-        Assert.Equal("JOHN", Encoding.UTF8.GetString(spanReader.Current.RawRecord));
-        Assert.False(spanReader.MoveNext());
+        var validPipe = new System.IO.Pipelines.Pipe();
+        await validPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes(postHeaderBlankPayload), ct);
+        await validPipe.Writer.CompleteAsync();
+        var validPipeRecords = new List<PartialHeaderRecord>();
+        await foreach (var item in headerValidatedBuilder.FromPipeReaderAsync(validPipe.Reader, ct).WithCancellation(ct))
+        {
+            validPipeRecords.Add(item);
+        }
 
-        var pipe = new System.IO.Pipelines.Pipe();
-        await pipe.Writer.WriteAsync(Encoding.UTF8.GetBytes(payload), ct);
-        await pipe.Writer.CompleteAsync();
-        await using var pipeEnum = FixedWidth.ReadFromPipeReaderAsync(pipe.Reader, options, ct).GetAsyncEnumerator(ct);
-        Assert.True(await pipeEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
-        Assert.Equal("JOHN", Encoding.UTF8.GetString(pipeEnum.Current.RawRecord));
-        Assert.False(await pipeEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("JOHN", Assert.Single(validPipeRecords).Name);
     }
 
     [Fact(Timeout = 15_000)]

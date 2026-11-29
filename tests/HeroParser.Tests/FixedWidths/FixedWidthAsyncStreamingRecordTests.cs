@@ -51,8 +51,8 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         var ct = TestContext.Current.CancellationToken;
         const string data =
             "PREAMBLE\n" +
-            "\n" +
             "Name      Age\n" +
+            "\n" +
             "Alice     030\n" +
             "Bob       025\n";
 

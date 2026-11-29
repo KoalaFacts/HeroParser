@@ -71,6 +71,34 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             r => Csv.ReadFromPipeReaderAsync(r, new CsvReadOptions { MaxInputSize = 8 }, ct).GetAsyncEnumerator(ct),
             ct);
 
+        // Buffered CSV fast-path MaxRowCount failure after yielding first row must also complete PipeReader before throwing.
+        {
+            var fastPipe = new Pipe(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+            await fastPipe.Writer.WriteAsync("a,1\nb,2\n"u8.ToArray(), ct);
+            ValueTask<FlushResult> pausedFlush = fastPipe.Writer.WriteAsync(new byte[32], ct);
+            Assert.False(pausedFlush.IsCompleted);
+
+            await using var fastEnumerator = Csv.ReadFromPipeReaderAsync(
+                fastPipe.Reader,
+                new CsvReadOptions { MaxRowCount = 1 },
+                ct).GetAsyncEnumerator(ct);
+            try
+            {
+                Assert.True(await fastEnumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("a", fastEnumerator.Current[0].ToString());
+
+                await Assert.ThrowsAsync<CsvException>(async () =>
+                    await fastEnumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                FlushResult flush = await pausedFlush.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.False(flush.IsCanceled);
+            }
+            finally
+            {
+                await fastPipe.Writer.CompleteAsync();
+            }
+        }
+
         static async Task AssertTerminalFailureUnblocksWriterBeforeDisposeAsync<TRow, TException>(
             byte[]? firstChunk,
             Func<PipeReader, IAsyncEnumerator<TRow>> createEnumerator,

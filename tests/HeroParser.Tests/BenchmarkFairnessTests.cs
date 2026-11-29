@@ -406,6 +406,7 @@ public class BenchmarkFairnessTests
     [Theory(Timeout = 15_000)]
     [InlineData(1_000)]
     [InlineData(10_000)]
+    [InlineData(100_000)]
     public async Task JsonlPipeReaderBenchmarks_StreamAndPipeReturnSameByteCount(int rows)
     {
         var ct = TestContext.Current.CancellationToken;
@@ -413,7 +414,7 @@ public class BenchmarkFairnessTests
         benchmark.Setup();
 
         long streamBytes = benchmark.ParseFromStream();
-        long pipeBytes = await benchmark.ParseFromPipeReader().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        long pipeBytes = await benchmark.ParseFromPipeReader().WaitAsync(TimeSpan.FromSeconds(10), ct);
         Assert.Equal(streamBytes, pipeBytes);
         Assert.True(streamBytes > 0);
     }

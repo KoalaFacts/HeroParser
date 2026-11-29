@@ -129,7 +129,14 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
         private ValueTask<bool> MoveNextSlow()
         {
-            ExecutionContext? savedContext = ExecutionContext.Capture();
+            var scope = new MoveNextSlowScope(this);
+            var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+            builder.Start(ref scope);
+            return scope.Result;
+        }
+
+        private ValueTask<bool> MoveNextSlowCore()
+        {
             try
             {
                 if (!validated)
@@ -178,13 +185,14 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 return ValueTask.FromException<bool>(ex);
             }
-            finally
-            {
-                if (savedContext is not null && !ReferenceEquals(savedContext, ExecutionContext.Capture()))
-                {
-                    ExecutionContext.Restore(savedContext);
-                }
-            }
+        }
+
+        private struct MoveNextSlowScope(Enumerator owner) : IAsyncStateMachine
+        {
+            public ValueTask<bool> Result;
+
+            public void MoveNext() => Result = owner.MoveNextSlowCore();
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
         private static ValueTask<bool> FromCanceledException(OperationCanceledException oce)
@@ -216,10 +224,17 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             private const int HANDOFF_DONE_RESULT = 3;
             private const int HANDOFF_DONE_EXCEPTION = 4;
 
+            private static readonly ContextCallback registerInContext = static state =>
+            {
+                var self = (PendingRead)state!;
+                self.readAwaiter.OnCompleted(self.onReadCompleted);
+            };
+
             private readonly Enumerator owner;
             private readonly Action onReadCompleted;
             private ManualResetValueTaskSourceCore<bool> core;
             private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
+            private ExecutionContext? pendingExecutionContext;
             private int handoffState;
             private bool pendingResult;
             private Exception? pendingException;
@@ -234,6 +249,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 core.Reset();
                 readAwaiter = awaiter;
+                pendingExecutionContext = null;
                 short token = core.Version;
                 RegisterAwaiterLoop();
                 return new ValueTask<bool>(this, token);
@@ -243,8 +259,18 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 while (true)
                 {
+                    ExecutionContext? context = pendingExecutionContext;
+                    pendingExecutionContext = null;
                     Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
-                    readAwaiter.OnCompleted(onReadCompleted);
+                    if (context is not null)
+                    {
+                        ExecutionContext.Run(context, registerInContext, this);
+                    }
+                    else
+                    {
+                        readAwaiter.OnCompleted(onReadCompleted);
+                    }
+
                     int state = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
                     if (state == HANDOFF_CONTINUE)
                     {
@@ -309,11 +335,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                         if (!nextRead.IsCompleted)
                         {
                             readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
+                            pendingExecutionContext = ExecutionContext.Capture();
                             if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
                             {
                                 return;
                             }
 
+                            pendingExecutionContext = null;
                             RegisterAwaiterLoop();
                             return;
                         }

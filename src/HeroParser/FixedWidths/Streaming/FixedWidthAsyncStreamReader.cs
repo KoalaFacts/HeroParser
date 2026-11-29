@@ -235,9 +235,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
             else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
-                scanned = lineEnd;
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
+                if (!TryResolveTrailingCrFromStaged())
+                {
+                    scanned = lineEnd;
+                    await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
             }
 
             var span = buffer.AsSpan(offset, available);
@@ -311,9 +314,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             // A split CRLF is one terminator, not a CR record followed by an empty LF record.
             if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
-                scanned = lineEnd;
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
+                if (!TryResolveTrailingCrFromStaged())
+                {
+                    scanned = lineEnd;
+                    await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
             }
 
             int consumed = lineEnd + 1;
@@ -444,9 +450,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
                 // Back up one character so the trailing CR is paired with any incoming LF.
-                scanned = lineEnd;
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
+                if (!TryResolveTrailingCrFromStaged())
+                {
+                    scanned = lineEnd;
+                    await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
             }
 
             var span = buffer.AsSpan(offset, available);
@@ -709,6 +718,26 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 DetectStandardBom();
             }
         }
+    }
+
+    private bool TryResolveTrailingCrFromStaged()
+    {
+        if (stagedOffset >= stagedLength)
+        {
+            return false;
+        }
+
+        if (stagedChars![stagedOffset] == '\n')
+        {
+            stagedOffset++;
+            if (stagedOffset == stagedLength)
+            {
+                stagedOffset = 0;
+                stagedLength = 0;
+            }
+        }
+
+        return true;
     }
 
     private void EnsureStagedBuffer(int requiredChars)

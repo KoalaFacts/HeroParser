@@ -98,7 +98,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
     private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken)
     {
-        ExecutionContext? savedContext = ExecutionContext.Capture();
+        var scope = new MoveNextSlowScope(this, cancellationToken);
+        var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+        builder.Start(ref scope);
+        return scope.Result;
+    }
+
+    private ValueTask<bool> MoveNextSlowCore(CancellationToken cancellationToken)
+    {
         try
         {
             while (true)
@@ -134,13 +141,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         {
             return ValueTask.FromException<bool>(ex);
         }
-        finally
-        {
-            if (savedContext is not null && !ReferenceEquals(savedContext, ExecutionContext.Capture()))
-            {
-                ExecutionContext.Restore(savedContext);
-            }
-        }
+    }
+
+    private struct MoveNextSlowScope(FixedWidthPipeSequenceReader owner, CancellationToken cancellationToken) : IAsyncStateMachine
+    {
+        public ValueTask<bool> Result;
+
+        public void MoveNext() => Result = owner.MoveNextSlowCore(cancellationToken);
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
     private static ValueTask<bool> FromCanceledException(OperationCanceledException oce)
@@ -190,11 +198,18 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         private const int HANDOFF_DONE_RESULT = 3;
         private const int HANDOFF_DONE_EXCEPTION = 4;
 
+        private static readonly ContextCallback registerInContext = static state =>
+        {
+            var self = (PendingRead)state!;
+            self.readAwaiter.OnCompleted(self.onReadCompleted);
+        };
+
         private readonly FixedWidthPipeSequenceReader owner;
         private readonly Action onReadCompleted;
         private ManualResetValueTaskSourceCore<bool> core;
         private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
         private CancellationToken cancellationToken;
+        private ExecutionContext? pendingExecutionContext;
         private int handoffState;
         private bool pendingResult;
         private Exception? pendingException;
@@ -212,6 +227,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             core.Reset();
             this.cancellationToken = cancellationToken;
             readAwaiter = awaiter;
+            pendingExecutionContext = null;
             short token = core.Version;
             RegisterAwaiterLoop();
             return new ValueTask<bool>(this, token);
@@ -221,8 +237,18 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         {
             while (true)
             {
+                ExecutionContext? context = pendingExecutionContext;
+                pendingExecutionContext = null;
                 Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
-                readAwaiter.OnCompleted(onReadCompleted);
+                if (context is not null)
+                {
+                    ExecutionContext.Run(context, registerInContext, this);
+                }
+                else
+                {
+                    readAwaiter.OnCompleted(onReadCompleted);
+                }
+
                 int state = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
                 if (state == HANDOFF_CONTINUE)
                 {
@@ -274,11 +300,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                     if (!nextRead.IsCompleted)
                     {
                         readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
+                        pendingExecutionContext = ExecutionContext.Capture();
                         if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
                         {
                             return;
                         }
 
+                        pendingExecutionContext = null;
                         RegisterAwaiterLoop();
                         return;
                     }

@@ -545,6 +545,24 @@ public sealed class FixedWidthAsyncStreamingRecordTests
     public async Task CreateAsyncStreamReader_AtBufferCap_PreservesIntactMultibyteWithStatelessDefaultDecoder()
     {
         var ct = TestContext.Current.CancellationToken;
+
+        // Exercise actual stagedChars decode at cap: 4,095 ASCII bytes leave 1 char slot before [0xC3, 0xA9] ('é') arrives.
+        byte[] prefixAscii = new byte[4095];
+        Array.Fill(prefixAscii, (byte)'a');
+        await using (var stagedStream = new MultiChunkReadStream(prefixAscii, [0xC3, 0xA9]))
+        await using (var fixedReader = new FixedWidthAsyncStreamReader(
+            stagedStream,
+            new FixedWidthReadOptions { RecordLength = 4096 },
+            new DefaultDecoderUtf8Encoding(),
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 4096))
+        {
+            Assert.True(await fixedReader.MoveNextAsync(ct));
+            Assert.Equal(new string('a', 4095) + "é", fixedReader.Current.RawRecord.ToString());
+            Assert.False(await fixedReader.MoveNextAsync(ct));
+        }
+
         byte[] chunk1 = [.. Encoding.UTF8.GetBytes(new string('a', 4000) + "\n" + new string('b', 90))];
         byte[] chunk2 = [.. Encoding.UTF8.GetBytes(new string('b', 100) + "é\n")];
         await using var multiChunk = new MultiChunkReadStream(chunk1, chunk2);
@@ -617,21 +635,25 @@ public sealed class FixedWidthAsyncStreamingRecordTests
             Assert.Equal(FixedWidthErrorCode.ParseError, ex.ErrorCode);
         }
 
-        // Pass A P2: 4,095 chars + incomplete UTF-8 with "\nX" fallback stages EOF output across row boundaries at cap.
-        var newlineSplitEncoding = Encoding.GetEncoding(
-            Encoding.UTF8.CodePage,
-            EncoderFallback.ReplacementFallback,
-            new DecoderReplacementFallback("\nX"));
-        byte[] splitPayload = [.. Encoding.UTF8.GetBytes(new string('a', 4095)), 0xC3];
-        using var splitMs = new MemoryStream(splitPayload, writable: false);
-        await using var splitReader = new FixedWidthAsyncStreamReader(
-            splitMs, FixedWidthReadOptions.Default, newlineSplitEncoding, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096);
+        // Pass A P2 + Pass B P3: 4,095 chars + incomplete UTF-8 with "\nX", "\rX", and "\r\nX" fallbacks stage EOF output across row boundaries at cap.
+        string[] splitFallbacks = ["\nX", "\rX", "\r\nX"];
+        foreach (string fallbackText in splitFallbacks)
+        {
+            var splitEncoding = Encoding.GetEncoding(
+                Encoding.UTF8.CodePage,
+                EncoderFallback.ReplacementFallback,
+                new DecoderReplacementFallback(fallbackText));
+            byte[] splitPayload = [.. Encoding.UTF8.GetBytes(new string('a', 4095)), 0xC3];
+            using var splitMs = new MemoryStream(splitPayload, writable: false);
+            await using var splitReader = new FixedWidthAsyncStreamReader(
+                splitMs, FixedWidthReadOptions.Default, splitEncoding, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096);
 
-        Assert.True(await splitReader.MoveNextAsync(ct));
-        Assert.Equal(new string('a', 4095), splitReader.Current.RawRecord.ToString());
-        Assert.True(await splitReader.MoveNextAsync(ct));
-        Assert.Equal("X", splitReader.Current.RawRecord.ToString());
-        Assert.False(await splitReader.MoveNextAsync(ct));
+            Assert.True(await splitReader.MoveNextAsync(ct));
+            Assert.Equal(new string('a', 4095), splitReader.Current.RawRecord.ToString());
+            Assert.True(await splitReader.MoveNextAsync(ct));
+            Assert.Equal("X", splitReader.Current.RawRecord.ToString());
+            Assert.False(await splitReader.MoveNextAsync(ct));
+        }
     }
 
     [GenerateBinder]

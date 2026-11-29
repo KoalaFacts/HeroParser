@@ -235,12 +235,22 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
             if (sequenceReader is { } readerToDispose)
             {
                 sequenceReader = null;
-                ValueTask disposeTask = readerToDispose.DisposeAsync();
+                ValueTask disposeTask;
+                try
+                {
+                    disposeTask = readerToDispose.DisposeAsync();
+                }
+                catch
+                {
+                    ctsToDispose?.Dispose();
+                    throw;
+                }
+
                 if (disposeTask.IsCompletedSuccessfully)
                 {
-                    disposeTask.GetAwaiter().GetResult();
                     using (ctsToDispose)
                     {
+                        disposeTask.GetAwaiter().GetResult();
                         return default;
                     }
                 }

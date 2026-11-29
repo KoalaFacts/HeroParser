@@ -380,12 +380,22 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             if (sequenceReader is { } readerToDispose)
             {
                 sequenceReader = null;
-                ValueTask disposeTask = readerToDispose.DisposeAsync();
+                ValueTask disposeTask;
+                try
+                {
+                    disposeTask = readerToDispose.DisposeAsync();
+                }
+                catch
+                {
+                    ctsToDispose?.Dispose();
+                    throw;
+                }
+
                 if (disposeTask.IsCompletedSuccessfully)
                 {
-                    disposeTask.GetAwaiter().GetResult();
                     using (ctsToDispose)
                     {
+                        disposeTask.GetAwaiter().GetResult();
                         return default;
                     }
                 }
@@ -396,12 +406,22 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             if (completeReaderOnDispose)
             {
                 completeReaderOnDispose = false;
-                ValueTask completeTask = reader.CompleteAsync();
+                ValueTask completeTask;
+                try
+                {
+                    completeTask = reader.CompleteAsync();
+                }
+                catch
+                {
+                    ctsToDispose?.Dispose();
+                    throw;
+                }
+
                 if (completeTask.IsCompletedSuccessfully)
                 {
-                    completeTask.GetAwaiter().GetResult();
                     using (ctsToDispose)
                     {
+                        completeTask.GetAwaiter().GetResult();
                         return default;
                     }
                 }

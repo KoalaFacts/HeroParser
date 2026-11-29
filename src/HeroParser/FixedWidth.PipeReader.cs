@@ -328,9 +328,11 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 }
             }
 
-            return moveNextTask.IsFaulted || cancellationToken.IsCancellationRequested
-                ? DisposeOnTerminalFailureAsync(moveNextTask)
-                : moveNextTask;
+            bool retryable = (moveNextTask.IsCanceled && !cancellationToken.IsCancellationRequested)
+                || sequenceReader.ConsumeLastMoveNextWasRetryable();
+            return retryable
+                ? moveNextTask
+                : DisposeOnTerminalFailureAsync(moveNextTask);
         }
 
         private ValueTask<bool> CompleteReaderInIsolatedScope(CancellationToken cancelToken)
@@ -378,7 +380,15 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
         private static async ValueTask<bool> CompleteAndCancelAsync(ValueTask completeTask, CancellationToken cancellationToken)
         {
-            await completeTask.ConfigureAwait(false);
+            try
+            {
+                await completeTask.ConfigureAwait(false);
+            }
+            catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
+            {
+                // Preserve cancellation if PipeReader.CompleteAsync fails.
+            }
+
             cancellationToken.ThrowIfCancellationRequested();
             return false;
         }
@@ -389,8 +399,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             {
                 return await failedTask.ConfigureAwait(false);
             }
-            catch (Exception ex) when (ex is FixedWidthException or IOException ||
-                (ex is OperationCanceledException && cancellationToken.IsCancellationRequested))
+            catch (Exception ex) when (ex is not StackOverflowException)
             {
                 try
                 {
@@ -453,6 +462,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             private void OnMoveNextCompletedCore()
             {
                 bool result = false;
+                bool failedDuringRowCopy = false;
                 Exception? failure = null;
                 try
                 {
@@ -465,7 +475,9 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     else
                     {
                         owner.cancellationToken.ThrowIfCancellationRequested();
+                        failedDuringRowCopy = true;
                         owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
+                        failedDuringRowCopy = false;
                         result = true;
                     }
                 }
@@ -477,8 +489,12 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
                 if (failure is not null)
                 {
-                    if (failure is FixedWidthException or IOException ||
-                        (failure is OperationCanceledException && owner.cancellationToken.IsCancellationRequested))
+                    bool shouldComplete = failedDuringRowCopy
+                        ? failure is FixedWidthException or IOException ||
+                          (failure is OperationCanceledException && owner.cancellationToken.IsCancellationRequested)
+                        : !((failure is OperationCanceledException && !owner.cancellationToken.IsCancellationRequested)
+                            || (owner.sequenceReader?.ConsumeLastMoveNextWasRetryable() ?? false));
+                    if (shouldComplete)
                     {
                         ValueTask disposeTask = owner.CompleteReaderOnTerminal();
                         if (disposeTask.IsCompleted)
@@ -652,13 +668,32 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             public void MoveNext()
             {
                 ValueTask completeTask = owner.CompleteReaderOnTerminal();
-                Result = cancelToken.CanBeCanceled
-                    ? completeTask.IsCompletedSuccessfully
-                        ? ValueTask.FromCanceled<bool>(cancelToken)
-                        : CompleteAndCancelAsync(completeTask, cancelToken)
-                    : completeTask.IsCompletedSuccessfully
+                if (cancelToken.CanBeCanceled)
+                {
+                    if (completeTask.IsCompleted)
+                    {
+                        try
+                        {
+                            completeTask.GetAwaiter().GetResult();
+                        }
+                        catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
+                        {
+                            // Preserve cancellation if PipeReader.CompleteAsync fails.
+                        }
+
+                        Result = ValueTask.FromCanceled<bool>(cancelToken);
+                    }
+                    else
+                    {
+                        Result = CompleteAndCancelAsync(completeTask, cancelToken);
+                    }
+                }
+                else
+                {
+                    Result = completeTask.IsCompletedSuccessfully
                         ? ValueTask.FromResult(false)
                         : CompleteAndReturnFalseAsync(completeTask);
+                }
             }
 
             public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }

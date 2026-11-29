@@ -218,6 +218,44 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidth_ReadFromPipeReader_InvalidDataAndThrowingDispose_CompleteSafely()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Pre-canceled read preserves cancellation when stream Dispose throws IOException.
+        {
+            using var throwingDisposeStream = new ThrowingOnDisposeStream("ROW1\n"u8.ToArray(), throwOnDispose: true);
+            PipeReader disposePipe = PipeReader.Create(throwingDisposeStream, new StreamPipeReaderOptions(leaveOpen: false));
+            using var preCanceled = new CancellationTokenSource();
+            await preCanceled.CancelAsync();
+
+            await using var preCanceledEnum = FixedWidth
+                .ReadFromPipeReaderAsync(disposePipe, cancellationToken: preCanceled.Token)
+                .GetAsyncEnumerator(ct);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await preCanceledEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.True(throwingDisposeStream.DisposeAttempted);
+        }
+
+        // Non-FixedWidth/non-IO terminal read failures (InvalidDataException) close the underlying stream before throwing.
+        foreach (bool suspendBeforeFault in new[] { false, true })
+        {
+            using var faultStream = new FaultingReadStream(suspendBeforeFault);
+            PipeReader faultPipe = PipeReader.Create(faultStream, new StreamPipeReaderOptions(leaveOpen: false));
+            await using var faultEnum = FixedWidth
+                .ReadFromPipeReaderAsync(faultPipe, cancellationToken: ct)
+                .GetAsyncEnumerator(ct);
+
+            await Assert.ThrowsAsync<InvalidDataException>(async () =>
+                await faultEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            // Stream must already be disposed BEFORE leaving DisposeAsync().
+            Assert.True(faultStream.Disposed);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task PipeReaders_TerminalReadFailure_CompletesPipeReaderAndUnblocksBackpressuredWriterBeforeMoveNextThrows()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -799,8 +837,7 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             cancellationToken: methodCts.Token).GetAsyncEnumerator(enumCts.Token))
         {
             var fwPreCanceledCts = GetLinkedCancellationSource(fwPreCanceledEnum);
-            var preCancelEx = await Assert.ThrowsAsync<InvalidOperationException>(async () => await fwPreCanceledEnum.MoveNextAsync());
-            Assert.Equal("sync-complete-failure", preCancelEx.Message);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await fwPreCanceledEnum.MoveNextAsync());
             await fwPreCanceledEnum.DisposeAsync();
             Assert.Throws<ObjectDisposedException>(() => _ = fwPreCanceledCts.Token);
         }
@@ -3439,7 +3476,7 @@ public class FixedWidthAndJsonlPipeLifecycleTests
                     await innerPipe.Writer.WriteAsync(payload);
                     await innerPipe.Writer.CompleteAsync();
                 });
-                WriteTask.GetAwaiter().GetResult();
+                WriteTask.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
                 if (!callbackQueued.Wait(TimeSpan.FromSeconds(5)))
                 {
                     throw new TimeoutException("Timed out waiting for queued callback.");
@@ -4182,6 +4219,64 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         {
             CompleteCount++;
             onComplete();
+        }
+    }
+
+    private sealed class ThrowingOnDisposeStream(byte[] payload, bool throwOnDispose) : MemoryStream(payload, writable: false)
+    {
+        private bool threwOnce;
+        public bool DisposeAttempted { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            DisposeAttempted = true;
+            base.Dispose(disposing);
+            if (disposing && throwOnDispose && !threwOnce)
+            {
+                threwOnce = true;
+                throw new IOException("dispose-io-failure");
+            }
+        }
+    }
+
+    private sealed class FaultingReadStream(bool suspendBeforeFault) : Stream
+    {
+        public bool Disposed { get; private set; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new InvalidDataException("corrupt-stream");
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (suspendBeforeFault)
+            {
+                await Task.Yield();
+            }
+
+            throw new InvalidDataException("corrupt-stream");
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
         }
     }
 }

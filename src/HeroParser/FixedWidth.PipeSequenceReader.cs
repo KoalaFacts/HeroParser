@@ -25,6 +25,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private bool completed;
     private bool hasDeferredResult;
     private bool deferredResult;
+    private bool lastMoveNextAbortedForRetry;
     private bool bomProcessed;
     private int nonUtf8BomMatched;
     private SequencePosition nonUtf8BomStartPosition;
@@ -262,6 +263,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ValueTask<bool> MoveNextAsync(CancellationToken cancellationToken = default)
     {
+        Volatile.Write(ref lastMoveNextAbortedForRetry, false);
         if (disposed)
         {
             return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(FixedWidthPipeSequenceReader)));
@@ -486,8 +488,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
     {
+        Volatile.Write(ref lastMoveNextAbortedForRetry, true);
         abandonedPendingRead = keepForDeferredDrain ? pendingRead : null;
         pendingRead = null;
+    }
+
+    internal bool ConsumeLastMoveNextWasRetryable()
+    {
+        bool retryable = Volatile.Read(ref lastMoveNextAbortedForRetry);
+        if (retryable)
+        {
+            Volatile.Write(ref lastMoveNextAbortedForRetry, false);
+        }
+
+        return retryable;
     }
 
     private void DrainAbandonedPendingReadIfCompleted()
@@ -500,6 +514,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
     {
+        Volatile.Write(ref lastMoveNextAbortedForRetry, true);
         if (preserveRowResult)
         {
             hasDeferredResult = true;

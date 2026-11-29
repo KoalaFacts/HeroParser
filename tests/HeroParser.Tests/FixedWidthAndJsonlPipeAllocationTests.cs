@@ -6,6 +6,8 @@ using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 using HeroParser.JsonLines;
 using HeroParser.JsonLines.Reading;
+using HeroParser.SeparatedValues.Core;
+using HeroParser.SeparatedValues.Reading.Rows;
 using Xunit;
 
 namespace HeroParser.Tests;
@@ -595,6 +597,83 @@ public class FixedWidthAndJsonlPipeAllocationTests
             {
                 await pipe.Writer.CompleteAsync();
             }
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CsvPipeRow_Clone_UsesSinglePackedAllocationAndDecodesAllRowSizes()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Short (<=254B, 1-byte header), medium (>254B, 2-byte header), large (>65534B, 4-byte header), plus TrimFields.
+        string shortRow = " a , \"b\" ,c\n";
+        string mediumCol0 = new('m', 260);
+        string largeCol0 = new('L', 70_000);
+        string mediumRow = $" {mediumCol0} ,end\n";
+        string largeRow = $"{largeCol0},tail\n";
+
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 0));
+        await pipe.Writer.WriteAsync(Encoding.UTF8.GetBytes(shortRow + mediumRow + largeRow), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var clonedRows = new List<CsvPipeRow>();
+        await foreach (var row in Csv.ReadFromPipeReaderAsync(
+            pipe.Reader,
+            new CsvReadOptions { TrimFields = true, MaxRowSize = 128 * 1024 },
+            ct))
+        {
+            CsvPipeRow cloned = row.Clone();
+            clonedRows.Add(cloned);
+            Assert.Equal(cloned[0].ToString(), cloned.Clone()[0].ToString());
+        }
+
+        Assert.Equal(3, clonedRows.Count);
+        Assert.Equal("a", clonedRows[0][0].Span.SequenceEqual("a"u8) ? "a" : string.Empty);
+        Assert.Equal("b", clonedRows[0][1].ToUnquotedString());
+        Assert.Equal("c", clonedRows[0][2].ToString());
+        Assert.Equal(mediumCol0, clonedRows[1][0].ToString());
+        Assert.Equal("end", clonedRows[1][1].ToString());
+        Assert.Equal(largeCol0, clonedRows[2][0].ToString());
+        Assert.Equal("tail", clonedRows[2][1].ToString());
+        Assert.Equal(0, default(CsvPipeRow).Clone().ColumnCount);
+
+        // 2. Retaining 1,000 short wide rows (100 1-byte columns = 199 bytes) must pack header + data into a single byte[].
+        const int rowCount = 1_000;
+        const int colCount = 100;
+        string singleRow = string.Join(',', Enumerable.Repeat("x", colCount)) + "\n";
+        byte[] singleRowPayload = Encoding.UTF8.GetBytes(singleRow);
+        byte[] widePayload = new byte[singleRowPayload.Length * rowCount];
+        for (int i = 0; i < rowCount; i++)
+        {
+            singleRowPayload.CopyTo(widePayload, i * singleRowPayload.Length);
+        }
+
+        // Warmup once first.
+        _ = await CloneWideRowsAndMeasureBytesAsync(singleRowPayload, 1, ct);
+
+        long allocatedBytes = await CloneWideRowsAndMeasureBytesAsync(widePayload, rowCount, ct);
+        // Single packed byte[101 + 199] is ~328 bytes/row (~328 KB total); two-array split would be ~656 KB+.
+        Assert.InRange(allocatedBytes, 200_000, 450_000);
+
+        static async Task<long> CloneWideRowsAndMeasureBytesAsync(byte[] data, int expectedRows, CancellationToken token)
+        {
+            var p = new Pipe(new PipeOptions(pauseWriterThreshold: 0));
+            await p.Writer.WriteAsync(data, token);
+            await p.Writer.CompleteAsync();
+
+            var kept = new CsvPipeRow[expectedRows];
+            int idx = 0;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            await foreach (var r in Csv.ReadFromPipeReaderAsync(p.Reader, new CsvReadOptions { MaxRowCount = expectedRows + 10 }, token))
+            {
+                kept[idx++] = r.Clone();
+            }
+
+            long after = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(expectedRows, idx);
+            Assert.Equal("x", kept[expectedRows - 1][colCount - 1].ToString());
+            return after - before;
         }
     }
 }

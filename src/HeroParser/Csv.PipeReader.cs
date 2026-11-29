@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Buffers.Binary;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
@@ -826,12 +827,14 @@ public static partial class Csv
 /// </remarks>
 public readonly struct CsvPipeRow
 {
+    private const int BYTE_PACKED_ROW_LENGTH_MAX = byte.MaxValue - 1;
+    private const int UINT16_PACKED_ROW_LENGTH_MAX = ushort.MaxValue - 1;
     private const byte FLAG_TRIM_FIELDS = 1 << 0;
     private const byte FLAG_ENABLE_QUOTES = 1 << 1;
     private const byte FLAG_HAS_ESCAPE = 1 << 2;
 
     private readonly ReadOnlyMemory<byte> data;
-    private readonly int[] columnEnds;
+    private readonly int[]? columnEnds;
     private readonly int endsStart;
     private readonly int baseOffset;
     private readonly int columnCount;
@@ -888,7 +891,7 @@ public readonly struct CsvPipeRow
 
     private CsvPipeRow(
         ReadOnlyMemory<byte> data,
-        int[] columnEnds,
+        int[]? columnEnds,
         int endsStart,
         int baseOffset,
         int columnCount,
@@ -923,17 +926,31 @@ public readonly struct CsvPipeRow
             if ((uint)index >= (uint)columnCount)
                 throw new IndexOutOfRangeException($"Column index {index} is out of range. Row has {columnCount} columns.");
 
-            int offset = endsStart + index;
-            int start = columnEnds[offset] + 1 - baseOffset;
-            int end = columnEnds[offset + 1] - baseOffset;
+            int start;
+            int end;
+            int dataOffset;
+            if (columnEnds is { } ends)
+            {
+                int offset = endsStart + index;
+                start = ends[offset] + 1 - baseOffset;
+                end = ends[offset + 1] - baseOffset;
+                dataOffset = 0;
+            }
+            else
+            {
+                dataOffset = endsStart;
+                ReadOnlySpan<byte> packedSpan = data.Span;
+                start = ReadPackedColumnEnd(packedSpan, baseOffset, index) + 1;
+                end = ReadPackedColumnEnd(packedSpan, baseOffset, index + 1);
+            }
 
             if ((flags & FLAG_TRIM_FIELDS) != 0)
             {
-                (start, end) = TrimBounds(data.Span, start, end);
+                (start, end) = TrimBounds(data.Span[dataOffset..], start, end);
             }
 
             byte? escape = (flags & FLAG_HAS_ESCAPE) != 0 ? escapeByte : null;
-            return new CsvPipeColumn(data[start..end], quote, escape, (flags & FLAG_ENABLE_QUOTES) != 0);
+            return new CsvPipeColumn(data[(dataOffset + start)..(dataOffset + end)], quote, escape, (flags & FLAG_ENABLE_QUOTES) != 0);
         }
     }
 
@@ -966,31 +983,87 @@ public readonly struct CsvPipeRow
     /// <returns>A detached <see cref="CsvPipeRow"/> owning its own backing buffer.</returns>
     public CsvPipeRow Clone()
     {
-        if (columnEnds is null)
+        if (columnEnds is not { } ends)
         {
-            return default;
+            return data.IsEmpty ? default : this;
         }
 
-        byte[] dataCopy = GC.AllocateUninitializedArray<byte>(data.Length);
-        data.Span.CopyTo(dataCopy);
+        int rowLength = data.Length;
+        int headerElementSize = GetHeaderElementSize(rowLength);
+        int endsCount = columnCount + 1;
+        int headerBytes = checked(endsCount * headerElementSize);
+        byte[] packed = GC.AllocateUninitializedArray<byte>(checked(headerBytes + rowLength));
 
-        int[] endsCopy = GC.AllocateUninitializedArray<int>(columnCount + 1);
-        for (int i = 0; i <= columnCount; i++)
+        switch (headerElementSize)
         {
-            endsCopy[i] = columnEnds[endsStart + i] - baseOffset;
+            case 1:
+                for (int i = 0; i < endsCount; i++)
+                {
+                    packed[i] = (byte)(ends[endsStart + i] - baseOffset + 1);
+                }
+
+                break;
+            case 2:
+                for (int i = 0; i < endsCount; i++)
+                {
+                    BinaryPrimitives.WriteUInt16LittleEndian(
+                        packed.AsSpan(i * sizeof(ushort), sizeof(ushort)),
+                        (ushort)(ends[endsStart + i] - baseOffset + 1));
+                }
+
+                break;
+            default:
+                for (int i = 0; i < endsCount; i++)
+                {
+                    BinaryPrimitives.WriteInt32LittleEndian(
+                        packed.AsSpan(i * sizeof(int), sizeof(int)),
+                        ends[endsStart + i] - baseOffset + 1);
+                }
+
+                break;
         }
+
+        data.Span.CopyTo(packed.AsSpan(headerBytes, rowLength));
 
         return new CsvPipeRow(
-            dataCopy,
-            endsCopy,
-            endsStart: 0,
-            baseOffset: 0,
+            packed,
+            columnEnds: null,
+            endsStart: headerBytes,
+            baseOffset: headerElementSize,
             columnCount,
             RowNumber,
             SourceLineNumber,
             flags,
             quote,
             escapeByte);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ReadPackedColumnEnd(ReadOnlySpan<byte> packed, int headerElementSize, int index)
+    {
+        int offset = index * headerElementSize;
+        return headerElementSize switch
+        {
+            1 => packed[offset] - 1,
+            2 => BinaryPrimitives.ReadUInt16LittleEndian(packed.Slice(offset, sizeof(ushort))) - 1,
+            _ => BinaryPrimitives.ReadInt32LittleEndian(packed.Slice(offset, sizeof(int))) - 1
+        };
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int GetHeaderElementSize(int rowLength)
+    {
+        if (rowLength <= BYTE_PACKED_ROW_LENGTH_MAX)
+        {
+            return 1;
+        }
+
+        if (rowLength <= UINT16_PACKED_ROW_LENGTH_MAX)
+        {
+            return 2;
+        }
+
+        return sizeof(int);
     }
 }
 

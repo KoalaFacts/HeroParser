@@ -403,6 +403,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         {
             if (takeResult == TakeBufferedResult.OversizedTerminated)
             {
+                completed = true;
                 ReleaseBufferedRead(oversizedNextStart, bufferedExamined);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
@@ -414,6 +415,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 if (!bufferedData.IsEmpty)
                 {
+                    completed = true;
                     ReleaseBufferedRead(bufferedData.End, bufferedData.End);
                     throw new JsonlException(
                         JsonlErrorCode.LineTooLong,
@@ -433,6 +435,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 TryGetLastByte(bufferedData, out byte lastByte) && lastByte == CR;
             if (bufferedData.Length > options.MaxLineSizeBytes && !pendingCrLf)
             {
+                completed = true;
                 ReleaseBufferedRead(bufferedData.Start, bufferedExamined);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,

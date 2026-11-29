@@ -431,7 +431,7 @@ public static partial class FixedWidth
         encoding ??= Encoding.UTF8;
         culture ??= CultureInfo.InvariantCulture;
 
-        var sequenceReader = new FixedWidthPipeSequenceReader(reader, options);
+        var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
         await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
         await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
             sequenceReader,

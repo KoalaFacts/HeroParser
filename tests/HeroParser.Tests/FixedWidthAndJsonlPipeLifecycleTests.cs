@@ -2529,6 +2529,46 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task JsonlPipeReader_ConcurrentDisposeAndDelayedDelivery_NeverLosesWakeup()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        for (int iteration = 0; iteration < 64; iteration++)
+        {
+            using var pipe = new DelayedDeliveryRealPipeReader("{\"k\":1}\n"u8.ToArray());
+
+            var faultedEnumerator = Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await faultedEnumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("oncompleted-delayed-delivery", ex.Message);
+
+            using var startGate = new ManualResetEventSlim(false);
+            Task disposeTask = Task.Run(async () =>
+            {
+                startGate.Wait(TimeSpan.FromSeconds(5), ct);
+                await faultedEnumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }, ct);
+            Task deliverTask = Task.Run(async () =>
+            {
+                startGate.Wait(TimeSpan.FromSeconds(5), ct);
+                await pipe.DeliverDelayedReadAsync(ct);
+            }, ct);
+
+            startGate.Set();
+            await Task.WhenAll(disposeTask, deliverTask).WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var actual = new List<string>();
+            await foreach (var line in Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).WithCancellation(ct))
+            {
+                actual.Add(line.ToString());
+            }
+
+            Assert.Equal(["{\"k\":1}"], actual);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task PipeReaders_SecondReadAbortDrainOnCompletedThrowsWithDelayedDelivery_DrainsAndAllowsRetry()
     {
         var ct = TestContext.Current.CancellationToken;

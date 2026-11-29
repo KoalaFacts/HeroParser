@@ -14,7 +14,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private readonly PipeReader reader;
     private readonly FixedWidthReadOptions options;
     private readonly bool trackSourceLineNumbers;
-    private readonly bool useUtf8Bom;
     private readonly byte[]? nonUtf8Bom;
     private PipePendingRead<FixedWidthPipeSequenceReader>? pendingRead;
     private PipePendingRead<FixedWidthPipeSequenceReader>? abandonedPendingRead;
@@ -53,8 +52,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         pendingHeaderRow = options.HasHeaderRow;
         sourceLineNumber = trackSourceLineNumbers ? 1 : 0;
         previousRecordEndedWithCr = false;
-        useUtf8Bom = encoding is null || Utf8SpanParser.IsUtf8Encoding(encoding);
-        nonUtf8Bom = useUtf8Bom ? null : ResolveNonUtf8Bom(encoding!);
+        nonUtf8Bom = encoding is null || Utf8SpanParser.IsUtf8Encoding(encoding)
+            ? null
+            : ResolveNonUtf8Bom(encoding);
     }
 
     private static byte[]? ResolveNonUtf8Bom(Encoding encoding)
@@ -296,7 +296,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 return;
             }
         }
-        else if (useUtf8Bom)
+        else
         {
             if (!FixedWidth.TryProcessUtf8Bom(ref buffer, result.IsCompleted, ref bomProcessed, out bool bomDetected))
             {
@@ -309,10 +309,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 Utf8BomDetected = true;
             }
-        }
-        else
-        {
-            bomProcessed = true;
         }
 
         bufferedData = buffer;

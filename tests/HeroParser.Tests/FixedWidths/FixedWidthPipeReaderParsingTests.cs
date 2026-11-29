@@ -845,6 +845,162 @@ public class FixedWidthPipeReaderParsingTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_StaticDeserializeRecordsAsync_WithUtf16Bom_StripsPreamble()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] bom = Encoding.Unicode.GetPreamble();
+        byte[] body = Encoding.Unicode.GetBytes("ABCD");
+        byte[] payload = [.. bom, .. body];
+
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(payload, ct);
+        await pipe.Writer.CompleteAsync();
+
+        var options = new FixedWidthReadOptions { RecordLength = 8 };
+        var records = new List<GeneratedFourCharRecord>();
+        await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedFourCharRecord>(
+            pipe.Reader,
+            options,
+            Encoding.Unicode,
+            cancellationToken: ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        Assert.Equal("ABCD", Assert.Single(records).Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_Latin1AndAsciiWithUtf8Bom_StripsBom()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] linePayload = [0xEF, 0xBB, 0xBF, .. "JOHN\n"u8];
+        byte[] fixedPayload = [0xEF, 0xBB, 0xBF, .. "ABCD"u8];
+
+        foreach (var encoding in new[] { Encoding.Latin1, Encoding.ASCII })
+        {
+            var builder = FixedWidth.Read<PipeHeaderRecord>()
+                .WithEncoding(encoding)
+                .Map(x => x.Name, f => f.Start(0).Length(4));
+
+            var linePipe = new Pipe();
+            await linePipe.Writer.WriteAsync(linePayload, ct);
+            await linePipe.Writer.CompleteAsync();
+
+            var lineRecords = new List<PipeHeaderRecord>();
+            await foreach (var item in builder.FromPipeReaderAsync(linePipe.Reader, ct).WithCancellation(ct))
+            {
+                lineRecords.Add(item);
+            }
+
+            Assert.Equal("JOHN", Assert.Single(lineRecords).Name);
+
+            var fixedPipe = new Pipe();
+            await fixedPipe.Writer.WriteAsync(fixedPayload, ct);
+            await fixedPipe.Writer.CompleteAsync();
+
+            var fixedRecords = new List<GeneratedFourCharRecord>();
+            await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedFourCharRecord>(
+                fixedPipe.Reader,
+                new FixedWidthReadOptions { RecordLength = 4 },
+                encoding,
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                fixedRecords.Add(item);
+            }
+
+            Assert.Equal("ABCD", Assert.Single(fixedRecords).Name);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_StrictUtf8_ValidAsciiNumericFields_AvoidsPerFieldStringAllocations()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+        const int rowCount = 2_000;
+        byte[] rowBytes = "0000100002\n"u8.ToArray();
+        byte[] payload = new byte[rowBytes.Length * rowCount];
+        for (int i = 0; i < rowCount; i++)
+        {
+            rowBytes.CopyTo(payload, i * rowBytes.Length);
+        }
+
+        // Warm up both paths first.
+        _ = await ReadAllTwoIntBytesAsync(Encoding.UTF8, rowBytes, 1, ct);
+        _ = await ReadAllTwoIntBytesAsync(strictUtf8, rowBytes, 1, ct);
+
+        long baselineBytes = await ReadAllTwoIntBytesAsync(Encoding.UTF8, payload, rowCount, ct);
+        long strictBytes = await ReadAllTwoIntBytesAsync(strictUtf8, payload, rowCount, ct);
+
+        // 4,000 per-field string allocations would add ~128+ KB; valid-UTF8 fast path should match default UTF-8.
+        Assert.True(
+            strictBytes <= baselineBytes + 16_384,
+            $"Strict UTF-8 allocated {strictBytes} bytes vs baseline {baselineBytes} bytes across {rowCount} rows.");
+
+        // Invalid UTF-8 bytes must still raise DecoderFallbackException.
+        var badPipe = new Pipe();
+        byte[] badPayload = [.. "00001"u8, 0xFF, .. "0002\n"u8];
+        await badPipe.Writer.WriteAsync(badPayload, ct);
+        await badPipe.Writer.CompleteAsync();
+
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+        {
+            await foreach (var _ in FixedWidth.Read<GeneratedTwoIntRecord>()
+                .WithEncoding(strictUtf8)
+                .FromPipeReaderAsync(badPipe.Reader, ct)
+                .WithCancellation(ct))
+            {
+            }
+        });
+
+        static async Task<long> ReadAllTwoIntBytesAsync(Encoding enc, byte[] data, int expectedRows, CancellationToken token)
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(data, token);
+            await pipe.Writer.CompleteAsync();
+
+            var builder = FixedWidth.Read<GeneratedTwoIntRecord>().WithEncoding(enc);
+            int count = 0;
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            await foreach (var record in builder.FromPipeReaderAsync(pipe.Reader, token).WithCancellation(token))
+            {
+                if (record.First != 1 || record.Second != 2)
+                {
+                    throw new InvalidOperationException("Unexpected parsed values.");
+                }
+
+                count++;
+            }
+
+            long after = GC.GetAllocatedBytesForCurrentThread();
+            Assert.Equal(expectedRows, count);
+            return after - before;
+        }
+    }
+
+    [GenerateBinder]
+    public sealed class GeneratedFourCharRecord
+    {
+        [PositionalMap(Start = 0, Length = 4)]
+        public string? Name { get; set; }
+    }
+
+    [GenerateBinder]
+    public sealed class GeneratedTwoIntRecord
+    {
+        [PositionalMap(Start = 0, Length = 5)]
+        public int First { get; set; }
+
+        [PositionalMap(Start = 5, Length = 5)]
+        public int Second { get; set; }
+    }
+
     [GenerateBinder]
     public sealed class GeneratedPipeNameRecord
     {

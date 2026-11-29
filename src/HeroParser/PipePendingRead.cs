@@ -35,6 +35,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private const int HANDOFF_ABORT_REQUESTED = 7;
     private const int HANDOFF_ABORT_DRAINING = 8;
     private const int HANDOFF_ABORT_DELAYED_DRAIN = 9;
+    private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 10;
 
     private static readonly ContextCallback registerInContext = static state =>
     {
@@ -235,30 +236,8 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         return abortEx;
     }
 
-    public bool TryDrainCompleted()
+    private void DrainAndMarkAborted()
     {
-        int state = Volatile.Read(ref handoffState);
-        if (state == HANDOFF_ABORTED)
-        {
-            return true;
-        }
-
-        if (state != HANDOFF_ABORT_DELAYED_DRAIN)
-        {
-            return false;
-        }
-
-        if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_DELAYED_DRAIN) != HANDOFF_ABORT_DELAYED_DRAIN)
-        {
-            return Volatile.Read(ref handoffState) == HANDOFF_ABORTED;
-        }
-
-        if (!readAwaiter.IsCompleted)
-        {
-            Volatile.Write(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN);
-            return false;
-        }
-
         try
         {
             if (!owner.HasCompletedPipeReader)
@@ -279,8 +258,43 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             readAwaiter = default;
             Volatile.Write(ref handoffState, HANDOFF_ABORTED);
         }
+    }
 
-        return true;
+    public bool TryDrainCompleted()
+    {
+        while (true)
+        {
+            int state = Volatile.Read(ref handoffState);
+            if (state == HANDOFF_ABORTED)
+            {
+                return true;
+            }
+
+            if (state != HANDOFF_ABORT_DELAYED_DRAIN)
+            {
+                return false;
+            }
+
+            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_DELAYED_DRAIN) != HANDOFF_ABORT_DELAYED_DRAIN)
+            {
+                continue;
+            }
+
+            while (!readAwaiter.IsCompleted)
+            {
+                int previous = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_DRAINING);
+                if (previous == HANDOFF_ABORT_DRAINING)
+                {
+                    return false;
+                }
+
+                // A callback arrived while we held HANDOFF_ABORT_DRAINING; reclaim ownership and re-check completion.
+                Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
+            }
+
+            DrainAndMarkAborted();
+            return true;
+        }
     }
 
     private bool TryBeginAbortDrain(out Exception? abortFailure)
@@ -373,46 +387,57 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         }
 
         owner.DetachPendingRead(keepForDeferredDrain: true);
-        Volatile.Write(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN);
-        _ = TryDrainCompleted();
+        if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_DRAINING) != HANDOFF_ABORT_DRAINING)
+        {
+            Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
+            if (readAwaiter.IsCompleted)
+            {
+                DrainAndMarkAborted();
+                owner.DetachPendingRead(keepForDeferredDrain: false);
+                return;
+            }
+
+            Volatile.Write(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN);
+        }
+
+        if (TryDrainCompleted())
+        {
+            owner.DetachPendingRead(keepForDeferredDrain: false);
+        }
     }
 
     private void OnReadCompletedCore()
     {
         int entryState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-        if (entryState is HANDOFF_ABORTED or HANDOFF_ABORT_DRAINING)
+        while (entryState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DELAYED_DRAIN)
         {
-            return;
-        }
-
-        if (entryState == HANDOFF_ABORT_DELAYED_DRAIN)
-        {
-            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_DELAYED_DRAIN) != HANDOFF_ABORT_DELAYED_DRAIN)
+            if (entryState == HANDOFF_ABORT_DRAINING)
             {
-                return;
-            }
-
-            try
-            {
-                if (!owner.HasCompletedPipeReader)
+                entryState = Interlocked.CompareExchange(
+                    ref handoffState,
+                    HANDOFF_ABORT_DRAINING_NOTIFIED,
+                    HANDOFF_ABORT_DRAINING);
+                if (entryState == HANDOFF_ABORT_DRAINING)
                 {
-                    ReadResult drained = readAwaiter.GetResult();
-                    if (!owner.HasCompletedPipeReader)
-                    {
-                        owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                    }
+                    return;
                 }
             }
-            catch (Exception drainEx) when (drainEx is not StackOverflowException)
+            else
             {
-                // Ignore drain failure; MoveNextAsync already surfaced the original OnCompleted registration fault.
+                entryState = Interlocked.CompareExchange(
+                    ref handoffState,
+                    HANDOFF_ABORT_DRAINING,
+                    HANDOFF_ABORT_DELAYED_DRAIN);
+                if (entryState == HANDOFF_ABORT_DELAYED_DRAIN)
+                {
+                    DrainAndMarkAborted();
+                    return;
+                }
             }
-            finally
-            {
-                readAwaiter = default;
-                Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-            }
+        }
 
+        if (entryState is HANDOFF_ABORTED or HANDOFF_ABORT_DRAINING_NOTIFIED)
+        {
             return;
         }
 

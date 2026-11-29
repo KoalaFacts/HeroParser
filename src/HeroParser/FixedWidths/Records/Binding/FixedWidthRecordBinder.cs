@@ -519,7 +519,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                         _ = effectiveEncoding.GetCharCount(rawSpan);
                     }
 
-                    bound = fallbackDescriptorBinder is not null
+                    bound = fallbackDescriptorBinder is not null && !fallbackDescriptorBinder.AreAllFieldsValidUtf8(contiguousRow)
                         ? fallbackDescriptorBinder.TryBindWithEncoding(contiguousRow, effectiveEncoding, out record, errors: null)
                         : binder.TryBind(contiguousRow, out record, errors: null);
                 }

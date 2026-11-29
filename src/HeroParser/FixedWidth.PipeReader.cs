@@ -311,8 +311,21 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     return ValueTask.FromCanceled<bool>(cancellationToken);
                 }
 
-                Current = sequenceReader.CreateBorrowedCurrentRow(ref rentedRowBuffer);
-                return ValueTask.FromResult(true);
+                try
+                {
+                    Current = sequenceReader.CreateBorrowedCurrentRow(ref rentedRowBuffer);
+                    return ValueTask.FromResult(true);
+                }
+                catch (OperationCanceledException oce)
+                {
+                    var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+                    builder.SetException(oce);
+                    return builder.Task;
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    return ValueTask.FromException<bool>(ex);
+                }
             }
 
             return moveNextTask;
@@ -398,6 +411,14 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
         public ValueTask DisposeAsync()
         {
+            var scope = new DisposeScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+            return scope.Result;
+        }
+
+        private ValueTask DisposeCore()
+        {
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {
@@ -407,99 +428,65 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
             CancellationTokenSource? ctsToDispose = linkedCancellationSource;
             linkedCancellationSource = null;
+            bool handedOff = false;
 
-            if (sequenceReader is { } readerToDispose)
+            try
             {
-                sequenceReader = null;
-                ValueTask disposeTask;
-                try
+                if (sequenceReader is { } readerToDispose)
                 {
-                    disposeTask = readerToDispose.DisposeAsync();
-                }
-                catch
-                {
-                    ctsToDispose?.Dispose();
-                    throw;
-                }
-
-                if (disposeTask.IsCompletedSuccessfully)
-                {
-                    using (ctsToDispose)
+                    sequenceReader = null;
+                    ValueTask disposeTask = readerToDispose.DisposeAsync();
+                    if (disposeTask.IsCompleted)
                     {
                         disposeTask.GetAwaiter().GetResult();
                         return default;
                     }
+
+                    handedOff = true;
+                    return DisposeSlowAsync(disposeTask, ctsToDispose);
                 }
 
-                return DisposeSlowAsync(disposeTask, ctsToDispose);
-            }
-
-            if (completeReaderOnDispose)
-            {
-                completeReaderOnDispose = false;
-                ValueTask completeTask;
-                try
+                if (completeReaderOnDispose)
                 {
-                    var scope = new CompleteScope(reader);
-                    var builder = AsyncValueTaskMethodBuilder.Create();
-                    builder.Start(ref scope);
-                    completeTask = scope.Result;
-                }
-                catch
-                {
-                    ctsToDispose?.Dispose();
-                    throw;
-                }
-
-                if (completeTask.IsCompletedSuccessfully)
-                {
-                    using (ctsToDispose)
-                    {
-                        completeTask.GetAwaiter().GetResult();
-                        return default;
-                    }
-                }
-
-                return DisposeSlowAsync(completeTask, ctsToDispose);
-            }
-
-            using (ctsToDispose)
-            {
-                return default;
-            }
-        }
-
-        private struct CompleteScope(PipeReader reader) : IAsyncStateMachine
-        {
-            public ValueTask Result;
-
-            public void MoveNext() => Result = CompleteCore(reader);
-            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
-
-            private static ValueTask CompleteCore(PipeReader target)
-            {
-                try
-                {
-                    ValueTask completeTask = target.CompleteAsync();
+                    completeReaderOnDispose = false;
+                    ValueTask completeTask = reader.CompleteAsync();
                     if (completeTask.IsCompleted)
                     {
                         completeTask.GetAwaiter().GetResult();
                         return default;
                     }
 
-                    return completeTask;
+                    handedOff = true;
+                    return DisposeSlowAsync(completeTask, ctsToDispose);
                 }
-                catch (OperationCanceledException oce)
+
+                return default;
+            }
+            catch (OperationCanceledException oce)
+            {
+                var builder = AsyncValueTaskMethodBuilder.Create();
+                builder.SetException(oce);
+                return builder.Task;
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                return ValueTask.FromException(ex);
+            }
+            finally
+            {
+                if (!handedOff)
                 {
-                    var builder = AsyncValueTaskMethodBuilder.Create();
-                    builder.SetException(oce);
-                    return builder.Task;
-                }
-                catch (Exception ex) when (ex is not StackOverflowException)
-                {
-                    return ValueTask.FromException(ex);
+                    ctsToDispose?.Dispose();
                 }
             }
+        }
+
+        private struct DisposeScope(Enumerator owner) : IAsyncStateMachine
+        {
+            public ValueTask Result;
+
+            public void MoveNext() => Result = owner.DisposeCore();
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
         private static async ValueTask DisposeSlowAsync(ValueTask disposeTask, CancellationTokenSource? ctsToDispose)

@@ -30,9 +30,10 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
     private enum TakeBufferedResult
     {
-        Produced,
-        OversizedTerminated,
-        IncompleteOrEof
+        None = 0,
+        Produced = 1,
+        OversizedTerminated = 2,
+        IncompleteOrEof = 3
     }
 
     private sealed class LineAsyncEnumerable(
@@ -111,24 +112,34 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
-            if (hasBufferedRead && bufferedIsTrustedMemory && TryTakeBufferedLine(out JsonlLine next) == TakeBufferedResult.Produced)
+            TakeBufferedResult preScan = TakeBufferedResult.None;
+            SequencePosition preScanOversizedNextStart = default;
+            if (hasBufferedRead && bufferedIsTrustedMemory)
             {
-                Current = next;
-                return ValueTask.FromResult(true);
+                preScan = TryTakeBufferedLine(out JsonlLine next, out preScanOversizedNextStart);
+                if (preScan == TakeBufferedResult.Produced)
+                {
+                    Current = next;
+                    return ValueTask.FromResult(true);
+                }
             }
 
-            return MoveNextSlow();
+            return MoveNextSlow(preScan, preScanOversizedNextStart);
         }
 
-        private ValueTask<bool> MoveNextSlow()
+        private ValueTask<bool> MoveNextSlow(
+            TakeBufferedResult preScan = TakeBufferedResult.None,
+            SequencePosition preScanOversizedNextStart = default)
         {
-            var scope = new MoveNextSlowScope(this);
+            var scope = new MoveNextSlowScope(this, preScan, preScanOversizedNextStart);
             var builder = AsyncValueTaskMethodBuilder<bool>.Create();
             builder.Start(ref scope);
             return scope.Result;
         }
 
-        private ValueTask<bool> MoveNextSlowCore()
+        private ValueTask<bool> MoveNextSlowCore(
+            TakeBufferedResult preScan,
+            SequencePosition preScanOversizedNextStart)
         {
             try
             {
@@ -146,18 +157,32 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
                 while (true)
                 {
-                    if (!hasBufferedRead)
+                    BufferedStep step;
+                    JsonlLine next;
+                    if (preScan != TakeBufferedResult.None)
                     {
-                        ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
-                        if (!readTask.IsCompleted)
+                        TakeBufferedResult initialTake = preScan;
+                        SequencePosition initialOversizedNextStart = preScanOversizedNextStart;
+                        preScan = TakeBufferedResult.None;
+                        preScanOversizedNextStart = default;
+                        step = CompleteBufferedStep(initialTake, initialOversizedNextStart, out next);
+                    }
+                    else
+                    {
+                        if (!hasBufferedRead)
                         {
-                            return (pendingRead ??= new PendingRead(this)).Start(readTask.ConfigureAwait(false).GetAwaiter());
+                            ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
+                            if (!readTask.IsCompleted)
+                            {
+                                return (pendingRead ??= new PendingRead(this)).Start(readTask.ConfigureAwait(false).GetAwaiter());
+                            }
+
+                            ProcessReadResult(readTask.Result);
                         }
 
-                        ProcessReadResult(readTask.Result);
+                        step = TryAdvanceBuffered(out next);
                     }
 
-                    BufferedStep step = TryAdvanceBuffered(out JsonlLine next);
                     if (step == BufferedStep.Produced)
                     {
                         Current = next;
@@ -180,11 +205,14 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
         }
 
-        private struct MoveNextSlowScope(Enumerator owner) : IAsyncStateMachine
+        private struct MoveNextSlowScope(
+            Enumerator owner,
+            TakeBufferedResult preScan,
+            SequencePosition preScanOversizedNextStart) : IAsyncStateMachine
         {
             public ValueTask<bool> Result;
 
-            public void MoveNext() => Result = owner.MoveNextSlowCore();
+            public void MoveNext() => Result = owner.MoveNextSlowCore(preScan, preScanOversizedNextStart);
             public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
@@ -420,7 +448,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
         }
 
-        private TakeBufferedResult TryTakeBufferedLine(out JsonlLine nextLine)
+        private TakeBufferedResult TryTakeBufferedLine(out JsonlLine nextLine, out SequencePosition oversizedNextStart)
         {
             var candidate = bufferedData;
             if (TryReadLine(ref candidate, out ReadOnlySequence<byte> lineSeq))
@@ -428,6 +456,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 if (lineSeq.Length > options.MaxLineSizeBytes)
                 {
                     nextLine = default;
+                    oversizedNextStart = candidate.Start;
                     return TakeBufferedResult.OversizedTerminated;
                 }
 
@@ -435,6 +464,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, ref firstLineEmitted, ref rentedLineBuffer);
                 lineNumber++;
                 nextLine = new JsonlLine(utf8, lineNumber);
+                oversizedNextStart = default;
                 return TakeBufferedResult.Produced;
             }
 
@@ -445,25 +475,34 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 bufferedData = bufferedData.Slice(bufferedData.Length);
                 lineNumber++;
                 nextLine = new JsonlLine(utf8, lineNumber);
+                oversizedNextStart = default;
                 return TakeBufferedResult.Produced;
             }
 
             nextLine = default;
+            oversizedNextStart = default;
             return TakeBufferedResult.IncompleteOrEof;
         }
 
         private BufferedStep TryAdvanceBuffered(out JsonlLine nextLine)
         {
-            TakeBufferedResult takeResult = TryTakeBufferedLine(out nextLine);
+            TakeBufferedResult takeResult = TryTakeBufferedLine(out nextLine, out SequencePosition oversizedNextStart);
             if (takeResult == TakeBufferedResult.Produced)
             {
                 return BufferedStep.Produced;
             }
 
+            return CompleteBufferedStep(takeResult, oversizedNextStart, out nextLine);
+        }
+
+        private BufferedStep CompleteBufferedStep(
+            TakeBufferedResult takeResult,
+            SequencePosition oversizedNextStart,
+            out JsonlLine nextLine)
+        {
             if (takeResult == TakeBufferedResult.OversizedTerminated)
             {
-                TryReadLine(ref bufferedData, out _);
-                ReleaseBufferedRead(bufferedData.Start, bufferedExamined);
+                ReleaseBufferedRead(oversizedNextStart, bufferedExamined);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
                     string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),

@@ -1006,8 +1006,9 @@ public class FixedWidthAndJsonlPipeAllocationTests
             Assert.NotNull(firstBuffer);
 
             throwingManager.ResetForThrowAt(2);
+            ValueTask<bool> failedMove = enumerator.MoveNextAsync();
             await Assert.ThrowsAsync<InvalidOperationException>(async () =>
-                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                await failedMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
 
             var updatedBuffer = field.GetValue(enumerator) as byte[];
             Assert.NotNull(updatedBuffer);
@@ -1972,6 +1973,183 @@ public class FixedWidthAndJsonlPipeAllocationTests
         ValueTaskSourceStatus IValueTaskSource<ReadResult>.GetStatus(short token) => readCore.GetStatus(token);
         void IValueTaskSource<ReadResult>.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => readCore.OnCompleted(continuation, state, token, flags);
+
+        private void Mutate(string stage)
+        {
+            ambient.Value = $"mutated-{stage}";
+            SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_PendingCompleteAsync_IsolatesGetStatusContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?>();
+
+        await AssertPendingCompleteIsolatedAsync(
+            ambient,
+            "a,b\n"u8.ToArray(),
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            disposeBeforeMoveNext: false,
+            ct);
+
+        await AssertPendingCompleteIsolatedAsync(
+            ambient,
+            "ALICE\n"u8.ToArray(),
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            disposeBeforeMoveNext: false,
+            ct);
+
+        await AssertPendingCompleteIsolatedAsync(
+            ambient,
+            "ALICE\n"u8.ToArray(),
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            disposeBeforeMoveNext: true,
+            ct);
+
+        static async Task AssertPendingCompleteIsolatedAsync<T>(
+            AsyncLocal<string?> ambientLocal,
+            byte[] payload,
+            Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            bool disposeBeforeMoveNext,
+            CancellationToken token)
+        {
+            var priorSync = SynchronizationContext.Current;
+            var origSync = new SynchronizationContext();
+            SynchronizationContext.SetSynchronizationContext(origSync);
+            try
+            {
+                ambientLocal.Value = "caller-pending-dispose";
+                var pipeReader = new PendingCompleteMutatingPipeReader(ambientLocal, payload, token);
+
+                if (disposeBeforeMoveNext)
+                {
+                    using var cts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                    var enumerator = createEnumerator(pipeReader, cts.Token);
+                    await cts.CancelAsync();
+                    ValueTask<bool> canceledMove = enumerator.MoveNextAsync();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                        await canceledMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+
+                    ValueTask pendingDispose = enumerator.DisposeAsync();
+                    Assert.False(pendingDispose.IsCompleted);
+                    Assert.Equal("caller-pending-dispose", ambientLocal.Value);
+                    Assert.Same(origSync, SynchronizationContext.Current);
+                    await pendingDispose.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                }
+                else
+                {
+                    var enumerator = createEnumerator(pipeReader, token);
+                    try
+                    {
+                        Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                    }
+                    finally
+                    {
+                        ValueTask pendingDispose = enumerator.DisposeAsync();
+                        Assert.False(pendingDispose.IsCompleted);
+                        Assert.Equal("caller-pending-dispose", ambientLocal.Value);
+                        Assert.Same(origSync, SynchronizationContext.Current);
+                        await pendingDispose.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                    }
+                }
+
+                Assert.Equal("caller-pending-dispose", ambientLocal.Value);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(priorSync);
+            }
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_PartialFixedWidthRefill_ReadsRowWithoutRescanningPartialChunk()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync("ROW1\nABCD"u8.ToArray(), ct);
+        await pipe.Writer.FlushAsync(ct);
+
+        await using var enumerator = FixedWidth.ReadFromPipeReaderAsync(pipe.Reader, cancellationToken: ct).GetAsyncEnumerator(ct);
+        Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("ROW1", Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+
+        // Second MoveNextAsync hits TryAdvanceBuffered fast path on partial "ABCD" before releasing and awaiting chunk 2.
+        ValueTask<bool> pendingSecondRow = enumerator.MoveNextAsync();
+        Assert.False(pendingSecondRow.IsCompleted);
+
+        await pipe.Writer.WriteAsync("EF\nGH\n"u8.ToArray(), ct);
+        await pipe.Writer.CompleteAsync();
+
+        Assert.True(await pendingSecondRow.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("ABCDEF", Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+        Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("GH", Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+        Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    private sealed class PendingCompleteMutatingPipeReader(
+        AsyncLocal<string?> ambient,
+        byte[] payload,
+        CancellationToken testCt)
+        : PipeReader, IValueTaskSource
+    {
+        private ManualResetValueTaskSourceCore<bool> completeCore;
+        private bool readServed;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!readServed)
+            {
+                readServed = true;
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            completeCore.Reset();
+            short token = completeCore.Version;
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(10, testCt).ConfigureAwait(false);
+                completeCore.SetResult(true);
+            }, testCt);
+            return new ValueTask(this, token);
+        }
+
+        void IValueTaskSource.GetResult(short token)
+        {
+            Mutate("pending-complete-get-result");
+            completeCore.GetResult(token);
+        }
+
+        ValueTaskSourceStatus IValueTaskSource.GetStatus(short token)
+        {
+            Mutate("pending-complete-get-status");
+            return completeCore.GetStatus(token);
+        }
+
+        void IValueTaskSource.OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => completeCore.OnCompleted(continuation, state, token, flags);
 
         private void Mutate(string stage)
         {

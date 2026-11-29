@@ -425,6 +425,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 // Handle partial record at end
                 if (available > 0)
                 {
+                    if (recordCount >= options.MaxRecordCount)
+                    {
+                        throw new FixedWidthException(
+                            FixedWidthErrorCode.TooManyRecords,
+                            $"Maximum record count of {options.MaxRecordCount} exceeded.");
+                    }
+
                     throw new FixedWidthException(
                         FixedWidthErrorCode.InvalidRecordLength,
                         $"Expected record length of {recordLength}, but only {available} characters remaining.",
@@ -549,6 +556,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private async ValueTask FillBufferAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+
         if (offset > 0)
         {
             var remaining = buffer.AsSpan(offset, length - offset);
@@ -571,6 +580,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 {
                     byteOffset = 0;
                     byteLength = 0;
+                    cancellationToken.ThrowIfCancellationRequested();
                     int firstRead = await countingStream.ReadAsync(byteBuffer.AsMemory(0, readChunkSize), cancellationToken).ConfigureAwait(false);
                     if (firstRead == 0)
                     {
@@ -602,6 +612,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     int preambleTarget = Math.Max(readChunkSize, configuredPreamble.Length);
                     int remainingTarget = preambleTarget - byteLength;
                     int bytesToRead = Math.Min(remainingTarget, Math.Min(readChunkSize, byteBuffer.Length - byteLength));
+                    cancellationToken.ThrowIfCancellationRequested();
                     int bomRead = await countingStream.ReadAsync(
                         byteBuffer.AsMemory(byteLength, bytesToRead),
                         cancellationToken).ConfigureAwait(false);
@@ -852,6 +863,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private async ValueTask ReadNextByteChunkAsync(CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         byteOffset = 0;
         byteLength = 0;
         int read = await countingStream.ReadAsync(byteBuffer.AsMemory(0, readChunkSize), cancellationToken).ConfigureAwait(false);

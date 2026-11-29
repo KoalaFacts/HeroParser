@@ -1031,6 +1031,75 @@ public class FixedWidthAsyncStreamReaderTests
         public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task MoveNextAsync_CanceledAfterSkippedCommentChunk_DoesNotReadAgain()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var stream = new CancelAfterFirstReadStream("#comment\n"u8.ToArray(), cts);
+        var options = new FixedWidthReadOptions { CommentCharacter = '#' };
+        await using var reader = FixedWidth.CreateAsyncStreamReader(stream, options);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await reader.MoveNextAsync(cts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        Assert.Equal(1, stream.ReadCalls);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task MoveNextAsync_FixedLength_MaxRecordCountWithTrailingPartial_ThrowsTooManyRecords()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var options = new FixedWidthReadOptions { RecordLength = 2, MaxRecordCount = 1 };
+
+        await using (var partialStream = CreateStream("ABC"))
+        await using (var partialReader = FixedWidth.CreateAsyncStreamReader(partialStream, options))
+        {
+            Assert.True(await partialReader.MoveNextAsync(ct));
+            Assert.Equal("AB", new string(partialReader.Current.RawRecord));
+
+            var ex = await Assert.ThrowsAsync<FixedWidthException>(async () =>
+                await partialReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(FixedWidthErrorCode.TooManyRecords, ex.ErrorCode);
+        }
+
+        await using var exactStream = CreateStream("AB");
+        await using var exactReader = FixedWidth.CreateAsyncStreamReader(exactStream, options);
+        Assert.True(await exactReader.MoveNextAsync(ct));
+        Assert.False(await exactReader.MoveNextAsync(ct));
+    }
+
+    private sealed class CancelAfterFirstReadStream(byte[] firstChunk, CancellationTokenSource cts) : Stream
+    {
+        public int ReadCalls { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (++ReadCalls == 1)
+            {
+                firstChunk.CopyTo(buffer.Span);
+                cts.Cancel();
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed class TwoChunkStream(byte[] firstChunk, byte[] secondChunk) : Stream
     {
         private int stage;

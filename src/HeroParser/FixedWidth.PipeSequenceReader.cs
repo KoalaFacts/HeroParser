@@ -76,6 +76,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             return ValueTask.FromCanceled<bool>(cancellationToken);
         }
 
+        bool releaseBufferedFirst = false;
         if (hasBufferedRead && bufferedIsTrustedMemory)
         {
             try
@@ -84,6 +85,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 {
                     return ValueTask.FromResult(hasMore);
                 }
+
+                releaseBufferedFirst = true;
             }
             catch (OperationCanceledException oce)
             {
@@ -95,21 +98,31 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             }
         }
 
-        return MoveNextSlow(cancellationToken);
+        return MoveNextSlow(cancellationToken, releaseBufferedFirst);
     }
 
-    private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken)
+    private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken, bool releaseBufferedFirst = false)
     {
-        var scope = new MoveNextSlowScope(this, cancellationToken);
+        var scope = new MoveNextSlowScope(this, cancellationToken, releaseBufferedFirst);
         var builder = AsyncValueTaskMethodBuilder<bool>.Create();
         builder.Start(ref scope);
         return scope.Result;
     }
 
-    private ValueTask<bool> MoveNextSlowCore(CancellationToken cancellationToken)
+    private ValueTask<bool> MoveNextSlowCore(CancellationToken cancellationToken, bool releaseBufferedFirst)
     {
         try
         {
+            if (releaseBufferedFirst && hasBufferedRead)
+            {
+                bool wasCompleted = bufferedIsCompleted;
+                ReleaseBufferedRead(bufferedData.Start, bufferedData.Length);
+                if (wasCompleted)
+                {
+                    return ValueTask.FromResult(false);
+                }
+            }
+
             while (true)
             {
                 if (!hasBufferedRead)
@@ -145,11 +158,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         }
     }
 
-    private struct MoveNextSlowScope(FixedWidthPipeSequenceReader owner, CancellationToken cancellationToken) : IAsyncStateMachine
+    private struct MoveNextSlowScope(
+        FixedWidthPipeSequenceReader owner,
+        CancellationToken cancellationToken,
+        bool releaseBufferedFirst) : IAsyncStateMachine
     {
         public ValueTask<bool> Result;
 
-        public void MoveNext() => Result = owner.MoveNextSlowCore(cancellationToken);
+        public void MoveNext() => Result = owner.MoveNextSlowCore(cancellationToken, releaseBufferedFirst);
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 

@@ -166,8 +166,21 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                     return ValueTask.FromCanceled<bool>(cancellationToken);
                 }
 
-                Current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
-                return ValueTask.FromResult(true);
+                try
+                {
+                    Current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
+                    return ValueTask.FromResult(true);
+                }
+                catch (OperationCanceledException oce)
+                {
+                    var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+                    builder.SetException(oce);
+                    return builder.Task;
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    return ValueTask.FromException<bool>(ex);
+                }
             }
 
             return moveNextTask;
@@ -253,6 +266,14 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
 
         public ValueTask DisposeAsync()
         {
+            var scope = new DisposeScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+            return scope.Result;
+        }
+
+        private ValueTask DisposeCore()
+        {
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {
@@ -262,37 +283,51 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
 
             CancellationTokenSource? ctsToDispose = linkedCancellationSource;
             linkedCancellationSource = null;
+            bool handedOff = false;
 
-            if (sequenceReader is { } readerToDispose)
+            try
             {
-                sequenceReader = null;
-                ValueTask disposeTask;
-                try
+                if (sequenceReader is { } readerToDispose)
                 {
-                    disposeTask = readerToDispose.DisposeAsync();
-                }
-                catch
-                {
-                    ctsToDispose?.Dispose();
-                    throw;
-                }
-
-                if (disposeTask.IsCompletedSuccessfully)
-                {
-                    using (ctsToDispose)
+                    sequenceReader = null;
+                    ValueTask disposeTask = readerToDispose.DisposeAsync();
+                    if (disposeTask.IsCompleted)
                     {
                         disposeTask.GetAwaiter().GetResult();
                         return default;
                     }
+
+                    handedOff = true;
+                    return DisposeSlowAsync(disposeTask, ctsToDispose);
                 }
 
-                return DisposeSlowAsync(disposeTask, ctsToDispose);
-            }
-
-            using (ctsToDispose)
-            {
                 return default;
             }
+            catch (OperationCanceledException oce)
+            {
+                var builder = AsyncValueTaskMethodBuilder.Create();
+                builder.SetException(oce);
+                return builder.Task;
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                return ValueTask.FromException(ex);
+            }
+            finally
+            {
+                if (!handedOff)
+                {
+                    ctsToDispose?.Dispose();
+                }
+            }
+        }
+
+        private struct DisposeScope(Enumerator owner) : IAsyncStateMachine
+        {
+            public ValueTask Result;
+
+            public void MoveNext() => Result = owner.DisposeCore();
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
         private static async ValueTask DisposeSlowAsync(ValueTask disposeTask, CancellationTokenSource? ctsToDispose)

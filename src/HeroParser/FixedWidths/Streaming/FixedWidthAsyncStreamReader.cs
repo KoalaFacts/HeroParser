@@ -43,6 +43,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private int sourceLineNumber;
     private bool previousRecordEndedWithCr;
     private bool endOfStream;
+    private bool pendingCapCrConsumed;
     private bool disposed;
     private bool hasCurrent;
     private int currentRowStart;
@@ -183,21 +184,22 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 await FillBufferAsync(cancellationToken).ConfigureAwait(false);
             }
 
-            if (length - offset < fixedLength)
+            if (length - offset == 0)
             {
                 offset = length;
                 initialRowsSkipped = (long)options.SkipRows + 1;
                 return null;
             }
 
-            ReadOnlySpan<char> headerSpan = buffer.AsSpan(offset, fixedLength);
+            int headerLength = Math.Min(fixedLength, length - offset);
+            ReadOnlySpan<char> headerSpan = buffer.AsSpan(offset, headerLength);
             string header = new(headerSpan);
             if (trackLineNumbers)
             {
                 sourceLineNumber += new FixedWidthLineScanner().CountNewlines(headerSpan, ref previousRecordEndedWithCr);
             }
 
-            offset += fixedLength;
+            offset += headerLength;
             initialRowsSkipped = (long)options.SkipRows + 1;
             return header;
         }
@@ -755,6 +757,14 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private async ValueTask ResolveStagedTerminatorAtCapAsync(CancellationToken cancellationToken)
     {
+        if (pendingCapCrConsumed)
+        {
+            await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
+            pendingCapCrConsumed = false;
+            TryResolveTrailingCrFromStaged();
+            return;
+        }
+
         await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
         if (endOfStream)
         {
@@ -773,7 +783,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             ConsumeStagedChar();
             if (stagedOffset >= stagedLength && !endOfStream)
             {
+                pendingCapCrConsumed = true;
                 await FillStagedForLookaheadAsync(cancellationToken).ConfigureAwait(false);
+                pendingCapCrConsumed = false;
             }
 
             TryResolveTrailingCrFromStaged();

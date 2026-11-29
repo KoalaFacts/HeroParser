@@ -885,6 +885,152 @@ public class FixedWidthAsyncStreamReaderTests
         await Assert.ThrowsAsync<FixedWidthException>(async () => await overLimitReader.MoveNextAsync(ct));
     }
 
+    [Theory(Timeout = 15_000)]
+    [InlineData("\nDATA\n")]
+    [InlineData("DATA\n")]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task MoveNextAsync_CapLengthRecordCrLookaheadCanceled_RetryReadsRecordAndNextRow(string postCrTail)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string maxLine = new('M', 4096);
+        using var cancelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using var stream = new CancelOnThirdStageStream(
+            Encoding.UTF8.GetBytes(maxLine),
+            "\r"u8.ToArray(),
+            Encoding.UTF8.GetBytes(postCrTail),
+            cancelCts);
+        await using var reader = new FixedWidthAsyncStreamReader(
+            stream,
+            FixedWidthReadOptions.Default,
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 4096);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await reader.MoveNextAsync(cancelCts.Token));
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal(maxLine, new string(reader.Current.RawRecord));
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("DATA", new string(reader.Current.RawRecord));
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task ReadHeaderRowTextAsync_FixedLengthPartialHeader_ValidatesHeaderMismatchLikeSync()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var builder = FixedWidth.Read<PartialHeaderRecord>()
+            .WithRecordLength(6)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        var syncEx = Assert.Throws<InvalidOperationException>(() => builder.FromText("Oops"));
+        await using var stream = CreateStream("Oops");
+        var asyncEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in builder.FromStreamAsync(stream, ct).WithCancellation(ct))
+            {
+            }
+        });
+        Assert.Equal(syncEx.Message, asyncEx.Message);
+    }
+
+    private sealed class PartialHeaderRecord
+    {
+        public string? Name { get; set; }
+    }
+
+    private sealed class CancelOnThirdStageStream(
+        byte[] chunk1,
+        byte[] chunk2,
+        byte[] chunk3,
+        CancellationTokenSource cancelCts) : Stream
+    {
+        private int stage;
+        private int stageOffset;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            while (true)
+            {
+                if (stage > 2)
+                {
+                    return 0;
+                }
+
+                if (stage == 2)
+                {
+                    cancelCts.Cancel();
+                    cancelCts.Token.ThrowIfCancellationRequested();
+                }
+
+                byte[] source = stage switch
+                {
+                    0 => chunk1,
+                    1 => chunk2,
+                    _ => chunk3
+                };
+
+                if (stageOffset >= source.Length)
+                {
+                    stage++;
+                    stageOffset = 0;
+                    continue;
+                }
+
+                int toCopy = Math.Min(buffer.Length, source.Length - stageOffset);
+                source.AsSpan(stageOffset, toCopy).CopyTo(buffer);
+                stageOffset += toCopy;
+                return toCopy;
+            }
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (stage == 2 && cancellationToken == cancelCts.Token)
+            {
+                cancelCts.Cancel();
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+
+            if (stage == 2)
+            {
+                byte[] source = chunk3;
+                int toCopy = Math.Min(buffer.Length, source.Length - stageOffset);
+                if (toCopy == 0)
+                {
+                    stage = 3;
+                    return ValueTask.FromResult(0);
+                }
+
+                source.AsSpan(stageOffset, toCopy).CopyTo(buffer.Span);
+                stageOffset += toCopy;
+                if (stageOffset >= source.Length)
+                {
+                    stage = 3;
+                }
+
+                return ValueTask.FromResult(toCopy);
+            }
+
+            return ValueTask.FromResult(Read(buffer.Span));
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private sealed class TwoChunkStream(byte[] firstChunk, byte[] secondChunk) : Stream
     {
         private int stage;

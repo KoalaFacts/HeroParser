@@ -962,6 +962,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
         private void OnReadCompleted()
         {
+            var scope = new CallbackScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+        }
+
+        private void OnReadCompletedCore()
+        {
             try
             {
                 ReadResult result = readAwaiter.GetResult();
@@ -1034,6 +1041,12 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => core.OnCompleted(continuation, state, token, flags);
+
+        private struct CallbackScope(PendingRead owner) : IAsyncStateMachine
+        {
+            public readonly void MoveNext() => owner.OnReadCompletedCore();
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+        }
     }
 
     /// <summary>
@@ -1091,9 +1104,15 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
         var scope = new CreateRowScope(this, rentedBuffer);
         var builder = AsyncValueTaskMethodBuilder.Create();
-        builder.Start(ref scope);
-        rentedBuffer = scope.RentedBuffer;
-        return scope.Result;
+        try
+        {
+            builder.Start(ref scope);
+            return scope.Result;
+        }
+        finally
+        {
+            rentedBuffer = scope.RentedBuffer;
+        }
     }
 
     private CsvPipeRow CreateBorrowedCurrentRowCore(ref byte[]? rentedBuffer)
@@ -1157,6 +1176,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         byte[] replacement = ArrayPool<byte>.Shared.Rent(Math.Max(requiredLength, 256));
         if (rentedBuffer is { } previous)
         {
+            rentedBuffer = null;
             ArrayPool<byte>.Shared.Return(previous, clearArray: false);
         }
 
@@ -1216,7 +1236,14 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 ReleaseBufferedRead(bufferedData.Start);
             }
 
-            return reader.CompleteAsync();
+            ValueTask completeTask = reader.CompleteAsync();
+            if (completeTask.IsCompleted)
+            {
+                completeTask.GetAwaiter().GetResult();
+                return default;
+            }
+
+            return completeTask;
         }
         catch (OperationCanceledException oce)
         {

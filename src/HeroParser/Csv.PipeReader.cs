@@ -198,6 +198,13 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
 
             private void OnMoveNextCompleted()
             {
+                var scope = new CallbackScope(this);
+                var builder = AsyncValueTaskMethodBuilder.Create();
+                builder.Start(ref scope);
+            }
+
+            private void OnMoveNextCompletedCore()
+            {
                 try
                 {
                     bool hasRow = moveNextAwaiter.GetResult();
@@ -236,6 +243,12 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
             public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
             public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
                 => core.OnCompleted(continuation, state, token, flags);
+
+            private struct CallbackScope(PendingMoveNext owner) : IAsyncStateMachine
+            {
+                public readonly void MoveNext() => owner.OnMoveNextCompletedCore();
+                public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+            }
         }
 
         public ValueTask DisposeAsync()

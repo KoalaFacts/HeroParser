@@ -321,6 +321,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             private void OnReadCompleted()
             {
+                var scope = new CallbackScope(this);
+                var builder = AsyncValueTaskMethodBuilder.Create();
+                builder.Start(ref scope);
+            }
+
+            private void OnReadCompletedCore()
+            {
                 try
                 {
                     ReadResult result = readAwaiter.GetResult();
@@ -405,6 +412,12 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
             public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
                 => core.OnCompleted(continuation, state, token, flags);
+
+            private struct CallbackScope(PendingRead owner) : IAsyncStateMachine
+            {
+                public readonly void MoveNext() => owner.OnReadCompletedCore();
+                public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+            }
         }
 
         private TakeBufferedResult TryTakeBufferedLine(out JsonlLine nextLine)
@@ -414,7 +427,6 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 if (lineSeq.Length > options.MaxLineSizeBytes)
                 {
-                    bufferedData = candidate;
                     nextLine = default;
                     return TakeBufferedResult.OversizedTerminated;
                 }
@@ -450,6 +462,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             if (takeResult == TakeBufferedResult.OversizedTerminated)
             {
+                TryReadLine(ref bufferedData, out _);
                 ReleaseBufferedRead(bufferedData.Start, bufferedExamined);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,

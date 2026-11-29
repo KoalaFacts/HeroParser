@@ -191,6 +191,160 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_UnicodeEncodingWithLeadingNullChar_DoesNotMisdetectUtf32Bom()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = [0xFF, 0xFE, 0x00, 0x00, (byte)'A', 0x00];
+
+        using var ms = new MemoryStream(payload, writable: false);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(ms, encoding: Encoding.Unicode, leaveOpen: true);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("\0A", reader.Current.RawRecord.ToString());
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_CustomEncodingWithDefaultDecoder_ReachesEofWithoutThrowing()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = Encoding.ASCII.GetBytes("ALICE\nBOB\n");
+
+        using var ms = new MemoryStream(payload, writable: false);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(ms, encoding: new DefaultDecoderAsciiEncoding(), leaveOpen: true);
+
+        var lines = new List<string>();
+        while (await reader.MoveNextAsync(ct))
+        {
+            lines.Add(reader.Current.RawRecord.ToString());
+        }
+
+        Assert.Equal(["ALICE", "BOB"], lines);
+    }
+
+    [Fact]
+    public void CreateAsyncStreamReader_UnreadableStream_ThrowsArgumentExceptionAtConstruction()
+    {
+        using var writeOnly = new WriteOnlyStream();
+        Assert.Throws<ArgumentException>(() => FixedWidth.CreateAsyncStreamReader(writeOnly, leaveOpen: true));
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FromStreamAsync_LongLineInSmallChunks_ScansLinearly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string longName = new('Z', 512 * 1024);
+        byte[] payload = Encoding.UTF8.GetBytes($"00042{longName}\n");
+
+        await using var chunkedStream = new ChunkedReadStream(payload, chunkSize: 128);
+        var records = new List<LongLineRecord>();
+        await foreach (var rec in FixedWidth.Read<LongLineRecord>()
+            .WithMaxInputSize(payload.Length + 16)
+            .FromStreamAsync(chunkedStream, ct))
+        {
+            records.Add(rec);
+        }
+
+        var single = Assert.Single(records);
+        Assert.Equal(42, single.Id);
+        Assert.Equal(longName.Length, single.Payload.Length);
+        Assert.Equal(longName, single.Payload);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FromStreamAsync_WithProgressIntervalOne_ReportsBeforeYield()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = Encoding.UTF8.GetBytes("00001Alice     \n00002Bob       \n");
+        var reported = new List<int>();
+        var progress = new ImmediateProgress(reported.Add);
+
+        using var ms = new MemoryStream(payload, writable: false);
+        await foreach (var rec in FixedWidth.Read<StreamedRecord>()
+            .WithProgress(progress, intervalRows: 1)
+            .FromStreamAsync(ms, ct))
+        {
+            Assert.Equal(1, rec.Id);
+            Assert.Single(reported);
+            Assert.Equal(1, reported[0]);
+            break;
+        }
+
+        Assert.Equal([1], reported);
+    }
+
+    [GenerateBinder]
+    public sealed class LongLineRecord
+    {
+        [PositionalMap(Start = 0, Length = 5, Alignment = FieldAlignment.Right, PadChar = '0')]
+        public int Id { get; set; }
+
+        [PositionalMap(Start = 5, Length = 512 * 1024)]
+        public string Payload { get; set; } = string.Empty;
+    }
+
+    private sealed class ImmediateProgress(Action<int> callback) : IProgress<FixedWidthProgress>
+    {
+        public void Report(FixedWidthProgress value) => callback(value.RecordsProcessed);
+    }
+
+    private sealed class DefaultDecoderAsciiEncoding : Encoding
+    {
+        public override int GetByteCount(char[] chars, int index, int count) => ASCII.GetByteCount(chars, index, count);
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+            => ASCII.GetBytes(chars, charIndex, charCount, bytes, byteIndex);
+        public override int GetCharCount(byte[] bytes, int index, int count) => ASCII.GetCharCount(bytes, index, count);
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+            => ASCII.GetChars(bytes, byteIndex, byteCount, chars, charIndex);
+        public override int GetMaxByteCount(int charCount) => ASCII.GetMaxByteCount(charCount);
+        public override int GetMaxCharCount(int byteCount) => ASCII.GetMaxCharCount(byteCount);
+    }
+
+    private sealed class WriteOnlyStream : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) { }
+    }
+
+    private sealed class ChunkedReadStream(byte[] data, int chunkSize) : Stream
+    {
+        private int position;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int toCopy = Math.Min(Math.Min(buffer.Length, chunkSize), data.Length - position);
+            if (toCopy <= 0)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            data.AsMemory(position, toCopy).CopyTo(buffer);
+            position += toCopy;
+            return ValueTask.FromResult(toCopy);
+        }
+    }
+
     private sealed class LiveChunkStream(byte[] firstChunk, Task secondReadGate) : Stream
     {
         private int readCount;

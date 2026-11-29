@@ -125,6 +125,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             return MoveNextSlowAsync();
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         private async ValueTask<bool> MoveNextSlowAsync()
         {
             if (!validated)

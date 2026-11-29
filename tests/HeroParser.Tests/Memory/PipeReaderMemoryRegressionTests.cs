@@ -1,6 +1,8 @@
+using System.Buffers;
 using System.Globalization;
 using System.IO.Pipelines;
 using System.Text;
+using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 using HeroParser.JsonLines.Reading;
 using HeroParser.SeparatedValues.Core;
@@ -167,6 +169,201 @@ public sealed class PipeReaderMemoryRegressionTests
             DELTA_ROWS,
             scenario: "FixedWidth.DeserializeRecordsAsync<PrimitiveFixedStreamRow>(Stream)");
         Assert.NotEqual(0L, checksum);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task PipeReaders_SuspendingReads_ZeroPerRowGrowth()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int smallLines = 200;
+        const int largeLines = 2_000;
+        const int delta = largeLines - smallLines;
+
+        ReadOnlyMemory<byte>[] csvSmall = BuildLineChunks(BuildCsvPayload(smallLines));
+        ReadOnlyMemory<byte>[] csvLarge = BuildLineChunks(BuildCsvPayload(largeLines));
+        var csvOptions = new CsvReadOptions { MaxRowCount = largeLines + 10 };
+
+        async Task RunCsvSuspendingAsync(ReadOnlyMemory<byte>[] chunks)
+        {
+            var reader = new SuspendingPipeReader(chunks);
+            int total = 0;
+            var enumerator = Csv.ReadFromPipeReaderAsync(reader, csvOptions, ct).GetAsyncEnumerator(ct);
+            await using (enumerator.ConfigureAwait(false))
+            {
+                while (true)
+                {
+                    ValueTask<bool> next = enumerator.MoveNextAsync();
+                    while (!next.IsCompleted)
+                    {
+                        reader.CompletePendingRead();
+                    }
+
+                    if (!await next)
+                    {
+                        break;
+                    }
+
+                    total += enumerator.Current.ColumnCount;
+                }
+            }
+
+            Assert.Equal(chunks.Length * 4, total);
+            Assert.True(reader.SuspendedReads >= chunks.Length);
+        }
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunCsvSuspendingAsync(csvSmall),
+            () => RunCsvSuspendingAsync(csvLarge),
+            delta,
+            scenario: "Csv.ReadFromPipeReaderAsync (suspending reads)");
+
+        ReadOnlyMemory<byte>[] fwSmall = BuildLineChunks(BuildFixedWidthPayload(smallLines));
+        ReadOnlyMemory<byte>[] fwLarge = BuildLineChunks(BuildFixedWidthPayload(largeLines));
+        var fwOptions = new FixedWidthReadOptions { MaxRecordCount = largeLines + 10 };
+
+        async Task RunFixedWidthSuspendingAsync(ReadOnlyMemory<byte>[] chunks)
+        {
+            var reader = new SuspendingPipeReader(chunks);
+            int total = 0;
+            var enumerator = FixedWidth.ReadFromPipeReaderAsync(reader, fwOptions, ct).GetAsyncEnumerator(ct);
+            await using (enumerator.ConfigureAwait(false))
+            {
+                while (true)
+                {
+                    ValueTask<bool> next = enumerator.MoveNextAsync();
+                    while (!next.IsCompleted)
+                    {
+                        reader.CompletePendingRead();
+                    }
+
+                    if (!await next)
+                    {
+                        break;
+                    }
+
+                    total += enumerator.Current.Length;
+                }
+            }
+
+            Assert.Equal(chunks.Length * 10, total);
+            Assert.True(reader.SuspendedReads >= chunks.Length);
+        }
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunFixedWidthSuspendingAsync(fwSmall),
+            () => RunFixedWidthSuspendingAsync(fwLarge),
+            delta,
+            scenario: "FixedWidth.ReadFromPipeReaderAsync (suspending reads)");
+
+        ReadOnlyMemory<byte>[] jsonlSmall = BuildLineChunks(BuildJsonlPayload(smallLines));
+        ReadOnlyMemory<byte>[] jsonlLarge = BuildLineChunks(BuildJsonlPayload(largeLines));
+        var jsonlOptions = new JsonlReadOptions { MaxRowCount = largeLines + 10 };
+
+        async Task RunJsonlSuspendingAsync(ReadOnlyMemory<byte>[] chunks)
+        {
+            var reader = new SuspendingPipeReader(chunks);
+            int total = 0;
+            var enumerator = Jsonl.ReadLinesAsync(reader, jsonlOptions, ct).GetAsyncEnumerator(ct);
+            await using (enumerator.ConfigureAwait(false))
+            {
+                while (true)
+                {
+                    ValueTask<bool> next = enumerator.MoveNextAsync();
+                    while (!next.IsCompleted)
+                    {
+                        reader.CompletePendingRead();
+                    }
+
+                    if (!await next)
+                    {
+                        break;
+                    }
+
+                    total += enumerator.Current.Utf8.Length;
+                }
+            }
+
+            await reader.CompleteAsync();
+            Assert.True(total > 0);
+            Assert.True(reader.SuspendedReads >= chunks.Length);
+        }
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunJsonlSuspendingAsync(jsonlSmall),
+            () => RunJsonlSuspendingAsync(jsonlLarge),
+            delta,
+            scenario: "Jsonl.ReadLinesAsync (suspending reads)");
+    }
+
+    private static ReadOnlyMemory<byte>[] BuildLineChunks(byte[] payload)
+    {
+        var chunks = new List<ReadOnlyMemory<byte>>();
+        int start = 0;
+        for (int i = 0; i < payload.Length; i++)
+        {
+            if (payload[i] == (byte)'\n')
+            {
+                int len = i - start + 1;
+                chunks.Add(payload.AsMemory(start, len));
+                start = i + 1;
+            }
+        }
+
+        return [.. chunks];
+    }
+
+    private sealed class SuspendingPipeReader(ReadOnlyMemory<byte>[] chunks) : PipeReader, IValueTaskSource<ReadResult>
+    {
+        private ManualResetValueTaskSourceCore<ReadResult> core; // RunContinuationsAsynchronously defaults to false
+        private int nextChunk;
+        private bool pending;
+
+        public int SuspendedReads { get; private set; }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            core.Reset();
+            pending = true;
+            SuspendedReads++;
+            return new ValueTask<ReadResult>(this, core.Version);
+        }
+
+        public void CompletePendingRead()
+        {
+            if (!pending)
+            {
+                return;
+            }
+
+            pending = false;
+            if (nextChunk < chunks.Length)
+            {
+                ReadOnlyMemory<byte> mem = chunks[nextChunk++];
+                bool eof = nextChunk >= chunks.Length;
+                core.SetResult(new ReadResult(new ReadOnlySequence<byte>(mem), isCanceled: false, isCompleted: eof));
+            }
+            else
+            {
+                core.SetResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+            }
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        public ReadResult GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => core.OnCompleted(continuation, state, token, flags);
     }
 
     private static byte[] BuildCsvPayload(int rows)

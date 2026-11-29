@@ -347,11 +347,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (binder.TryBind(reader.Current, out var record, errors: null))
-            {
-                yield return record;
-            }
-
+            bool bound = binder.TryBind(reader.Current, out var record, errors: null);
             recordsProcessed++;
 
             if (progress is not null && recordsProcessed % progressIntervalRows == 0)
@@ -360,6 +356,11 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                 {
                     RecordsProcessed = recordsProcessed
                 });
+            }
+
+            if (bound)
+            {
+                yield return record;
             }
         }
 
@@ -447,12 +448,11 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                 cancellationToken.ThrowIfCancellationRequested();
                 var row = reader.Current;
 
+                bool bound;
+                T record;
                 if (row.TryGetContiguousRow(out var contiguousRow))
                 {
-                    if (binder.TryBind(contiguousRow, out var record, errors: null))
-                    {
-                        yield return record;
-                    }
+                    bound = binder.TryBind(contiguousRow, out record, errors: null);
                 }
                 else
                 {
@@ -468,10 +468,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     }
 
                     row.CopyTo(contiguousRowBuffer);
-                    if (binder.TryBind(row.CreateContiguousRow(contiguousRowBuffer.AsSpan(0, rowLength)), out var record, errors: null))
-                    {
-                        yield return record;
-                    }
+                    bound = binder.TryBind(row.CreateContiguousRow(contiguousRowBuffer.AsSpan(0, rowLength)), out record, errors: null);
                 }
 
                 recordsProcessed++;
@@ -482,6 +479,11 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     {
                         RecordsProcessed = recordsProcessed
                     });
+                }
+
+                if (bound)
+                {
+                    yield return record;
                 }
             }
         }
@@ -581,11 +583,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     row.SourceLineNumber,
                     options);
 
-                if (binder.TryBind(decodedRow, out var record, errors: null))
-                {
-                    yield return record;
-                }
-
+                bool bound = binder.TryBind(decodedRow, out var record, errors: null);
                 recordsProcessed++;
 
                 if (progress is not null && recordsProcessed % progressIntervalRows == 0)
@@ -594,6 +592,11 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     {
                         RecordsProcessed = recordsProcessed
                     });
+                }
+
+                if (bound)
+                {
+                    yield return record;
                 }
             }
         }

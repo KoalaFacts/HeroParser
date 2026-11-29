@@ -94,6 +94,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         return MoveNextSlowAsync(cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> MoveNextSlowAsync(CancellationToken cancellationToken)
     {
         while (true)

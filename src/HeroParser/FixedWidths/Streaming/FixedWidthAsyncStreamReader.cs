@@ -26,6 +26,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private int byteLength;
     private bool bomChecked;
     private bool streamEof;
+    private bool decoderFlushed;
     private int offset;
     private int length;
     private int recordCount;
@@ -65,6 +66,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     internal FixedWidthAsyncStreamReader(Stream stream, FixedWidthReadOptions options, Encoding encoding, bool leaveOpen, int initialBufferSize)
     {
+        if (!stream.CanRead)
+        {
+            throw new ArgumentException("Stream was not readable.", nameof(stream));
+        }
+
         this.options = options;
         trackLineNumbers = options.TrackSourceLineNumbers;
         // Resolve the decoder before renting pooled arrays so constructor failures
@@ -90,6 +96,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         byteLength = 0;
         bomChecked = false;
         streamEof = false;
+        decoderFlushed = false;
         offset = 0;
         length = 0;
         recordCount = 0;
@@ -171,40 +178,49 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             return header;
         }
 
+        int scanned = 0;
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var span = buffer.AsSpan(offset, length - offset);
-            if (!endOfStream && !new FixedWidthLineScanner().ContainsLineBreak(span))
-            {
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            if (span.IsEmpty && endOfStream)
+            int available = length - offset;
+            if (available == 0 && endOfStream)
             {
                 initialRowsSkipped = (long)options.SkipRows + 1;
                 return null;
             }
 
-            var lineEnd = new FixedWidthLineScanner().FindLineEnd(span);
-            if (!endOfStream && lineEnd >= 0 && lineEnd == span.Length - 1 && span[lineEnd] == '\r')
+            int lineEnd = -1;
+            if (scanned < available)
             {
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
+                int relativeEnd = new FixedWidthLineScanner().FindLineEnd(buffer.AsSpan(offset + scanned, available - scanned));
+                if (relativeEnd >= 0)
+                {
+                    lineEnd = scanned + relativeEnd;
+                }
             }
 
-            ReadOnlySpan<char> lineSpan;
-            int consumed;
             if (lineEnd == -1)
             {
                 if (!endOfStream)
                 {
+                    scanned = available;
                     await FillBufferAsync(cancellationToken).ConfigureAwait(false);
                     continue;
                 }
+            }
+            else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
+            {
+                scanned = lineEnd;
+                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
 
+            var span = buffer.AsSpan(offset, available);
+            ReadOnlySpan<char> lineSpan;
+            int consumed;
+            if (lineEnd == -1)
+            {
                 lineSpan = span;
                 consumed = span.Length;
             }
@@ -219,6 +235,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
 
             offset += consumed;
+            scanned = 0;
             if (trackLineNumbers)
                 sourceLineNumber++;
 
@@ -238,25 +255,20 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             return;
         }
 
+        int scanned = 0;
         while (initialRowsSkipped < rowsToSkip)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            var span = buffer.AsSpan(offset, length - offset);
-            if (!endOfStream && !new FixedWidthLineScanner().ContainsLineBreak(span))
+            int available = length - offset;
+            int lineEnd = -1;
+            if (scanned < available)
             {
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            var lineEnd = new FixedWidthLineScanner().FindLineEnd(span);
-            // A split CRLF is one terminator, not a CR record followed by an empty LF record.
-            if (!endOfStream && lineEnd >= 0 && lineEnd == span.Length - 1 && span[lineEnd] == '\r')
-            {
-                // A large StreamReader.ReadAsync request can await unrelated input
-                // even after receiving the LF that completes this record.
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
+                int relativeEnd = new FixedWidthLineScanner().FindLineEnd(buffer.AsSpan(offset + scanned, available - scanned));
+                if (relativeEnd >= 0)
+                {
+                    lineEnd = scanned + relativeEnd;
+                }
             }
 
             if (lineEnd == -1)
@@ -266,17 +278,28 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     offset = length;
                     return;
                 }
+
+                scanned = available;
+                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            // A split CRLF is one terminator, not a CR record followed by an empty LF record.
+            if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
+            {
+                scanned = lineEnd;
                 await FillBufferAsync(cancellationToken).ConfigureAwait(false);
                 continue;
             }
 
             int consumed = lineEnd + 1;
-            if (lineEnd < span.Length - 1 && span[lineEnd] == '\r' && span[lineEnd + 1] == '\n')
+            if (lineEnd < available - 1 && buffer[offset + lineEnd] == '\r' && buffer[offset + lineEnd + 1] == '\n')
             {
                 consumed++;
             }
 
             offset += consumed;
+            scanned = 0;
 
             if (trackLineNumbers)
                 sourceLineNumber++;
@@ -366,42 +389,48 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private async ValueTask<bool> MoveNextLineBasedAsync(CancellationToken cancellationToken)
     {
+        int scanned = 0;
         while (true)
         {
-            var span = buffer.AsSpan(offset, length - offset);
-
-            // Ensure we have a complete line or reached end of stream
-            if (!endOfStream && !new FixedWidthLineScanner().ContainsLineBreak(span))
-            {
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-
-            if (span.IsEmpty && endOfStream)
+            int available = length - offset;
+            if (available == 0 && endOfStream)
             {
                 return false;
             }
 
-            var lineEnd = new FixedWidthLineScanner().FindLineEnd(span);
-            // Look ahead when CR is the final buffered character, including when skipping is complete.
-            if (!endOfStream && lineEnd >= 0 && lineEnd == span.Length - 1 && span[lineEnd] == '\r')
+            int lineEnd = -1;
+            if (scanned < available)
             {
-                // A large StreamReader.ReadAsync request can await unrelated input
-                // even after receiving the LF that completes this record.
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
-                continue;
+                int relativeEnd = new FixedWidthLineScanner().FindLineEnd(buffer.AsSpan(offset + scanned, available - scanned));
+                if (relativeEnd >= 0)
+                {
+                    lineEnd = scanned + relativeEnd;
+                }
             }
-
-            ReadOnlySpan<char> line;
-            int consumed;
 
             if (lineEnd == -1)
             {
                 if (!endOfStream)
                 {
+                    scanned = available;
                     await FillBufferAsync(cancellationToken).ConfigureAwait(false);
                     continue;
                 }
+            }
+            else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
+            {
+                // Back up one character so the trailing CR is paired with any incoming LF.
+                scanned = lineEnd;
+                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
+            var span = buffer.AsSpan(offset, available);
+            ReadOnlySpan<char> line;
+            int consumed;
+
+            if (lineEnd == -1)
+            {
                 // Last line without newline
                 line = span;
                 consumed = span.Length;
@@ -418,6 +447,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
             int rowStartLine = trackLineNumbers ? sourceLineNumber : 0;
             offset += consumed;
+            scanned = 0;
 
             // Handle empty lines
             if (line.IsEmpty && options.SkipEmptyLines)
@@ -467,7 +497,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             offset = 0;
         }
 
-        if (buffer.Length - length < 8)
+        if (length == buffer.Length)
         {
             GrowCharBuffer();
         }
@@ -506,54 +536,78 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             {
                 int availableBytes = byteLength - byteOffset;
                 int availableChars = buffer.Length - length;
+                if (availableChars == 0)
+                {
+                    GrowCharBuffer();
+                    continue;
+                }
+
                 int bytesToDecode = availableBytes;
 
-                // Ensure the char slice can hold activeEncoding.GetMaxCharCount(bytesToDecode) so
-                // DecoderNLS.Convert never sees an output-full condition and lazily allocates a 72 B fallback state.
+                // Prefer fitting activeEncoding.GetMaxCharCount(bytesToDecode) inside availableChars so
+                // DecoderNLS never allocates a lazy 72 B fallback state. When already at ABSOLUTE_MAX_BUFFER_SIZE,
+                // fall back to Decoder.Convert so the remaining char slots can still be filled.
                 if (activeEncoding.GetMaxCharCount(bytesToDecode) > availableChars)
                 {
-                    if (availableChars < 8)
-                    {
-                        GrowCharBuffer();
-                        continue;
-                    }
-
-                    int safeBytes = Math.Min(bytesToDecode, availableChars - 2);
+                    int safeBytes = availableChars >= 8 ? Math.Min(bytesToDecode, availableChars - 2) : 0;
                     while (safeBytes > 1 && activeEncoding.GetMaxCharCount(safeBytes) > availableChars)
                     {
                         safeBytes >>= 1;
                     }
 
-                    if (activeEncoding.GetMaxCharCount(safeBytes) > availableChars)
+                    if (safeBytes >= 1 && activeEncoding.GetMaxCharCount(safeBytes) <= availableChars)
+                    {
+                        bytesToDecode = safeBytes;
+                    }
+                    else if (buffer.Length < ABSOLUTE_MAX_BUFFER_SIZE)
                     {
                         GrowCharBuffer();
                         continue;
                     }
+                    else
+                    {
+                        bool isFinalSliceAtCap = streamEof;
+                        decoder.Convert(
+                            byteBuffer.AsSpan(byteOffset, availableBytes),
+                            buffer.AsSpan(length),
+                            flush: isFinalSliceAtCap,
+                            out int bytesUsed,
+                            out int convertedChars,
+                            out bool convertCompleted);
 
-                    bytesToDecode = safeBytes;
+                        byteOffset += bytesUsed;
+                        length += convertedChars;
+                        if (isFinalSliceAtCap && byteOffset == byteLength && convertCompleted)
+                        {
+                            decoderFlushed = true;
+                        }
+
+                        if (convertedChars > 0)
+                        {
+                            return;
+                        }
+
+                        if (!convertCompleted && bytesUsed == 0)
+                        {
+                            GrowCharBuffer();
+                        }
+
+                        continue;
+                    }
                 }
 
                 bool isFinalSlice = streamEof && bytesToDecode == availableBytes;
-                decoder.Convert(
-                    byteBuffer.AsSpan(byteOffset, bytesToDecode),
-                    buffer.AsSpan(length),
-                    flush: isFinalSlice,
-                    out int bytesUsed,
-                    out int charsUsed,
-                    out bool completed);
-
-                byteOffset += bytesUsed;
+                int charsUsed = decoder.GetChars(byteBuffer, byteOffset, bytesToDecode, buffer, length, flush: isFinalSlice);
+                byteOffset += bytesToDecode;
                 length += charsUsed;
+                if (isFinalSlice)
+                {
+                    decoderFlushed = true;
+                }
 
                 if (charsUsed > 0)
                 {
                     return;
-                }
-
-                if (!completed && bytesUsed == 0)
-                {
-                    GrowCharBuffer();
-                    continue;
                 }
 
                 continue;
@@ -561,27 +615,35 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
             if (streamEof)
             {
-                decoder.Convert(
-                    [],
-                    buffer.AsSpan(length),
-                    flush: true,
-                    out _,
-                    out int flushedChars,
-                    out bool flushCompleted);
-
-                length += flushedChars;
-                if (flushCompleted)
+                if (decoderFlushed)
                 {
-                    if (flushedChars == 0)
-                    {
-                        endOfStream = true;
-                    }
-
+                    endOfStream = true;
                     return;
                 }
 
-                GrowCharBuffer();
-                continue;
+                // Avoid Decoder.Convert(emptySpan) because custom Encoding subclasses using DefaultDecoder throw ArgumentException.
+                int flushCharCount = decoder.GetCharCount(byteBuffer, 0, 0, flush: true);
+                if (flushCharCount == 0)
+                {
+                    decoderFlushed = true;
+                    endOfStream = true;
+                    return;
+                }
+
+                while (buffer.Length - length < flushCharCount)
+                {
+                    GrowCharBuffer();
+                }
+
+                int flushedChars = decoder.GetChars(byteBuffer, 0, 0, buffer, length, flush: true);
+                length += flushedChars;
+                decoderFlushed = true;
+                if (flushedChars == 0)
+                {
+                    endOfStream = true;
+                }
+
+                return;
             }
 
             byteOffset = 0;
@@ -608,7 +670,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 "Ensure records have proper line endings.");
         }
 
-        var newBuffer = RentBuffer(buffer.Length * 2);
+        int nextSize = (int)Math.Min((long)buffer.Length * 2, ABSOLUTE_MAX_BUFFER_SIZE);
+        var newBuffer = RentBuffer(nextSize);
         buffer.AsSpan(0, length).CopyTo(newBuffer);
         ReturnBuffer(buffer);
         buffer = newBuffer;
@@ -617,6 +680,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private void ProcessBom()
     {
         var available = byteBuffer.AsSpan(byteOffset, byteLength - byteOffset);
+
+        // Honor the caller-configured encoding preamble before auto-detecting other BOMs
+        // (e.g., UTF-16 LE BOM + leading U+0000 starts with FF FE 00 00, matching UTF-32 LE).
+        var preamble = activeEncoding.Preamble;
+        if (!preamble.IsEmpty && available.Length >= preamble.Length && available[..preamble.Length].SequenceEqual(preamble))
+        {
+            byteOffset += preamble.Length;
+            return;
+        }
 
         if (available.Length >= 4 && available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00 && available[3] == 0x00)
         {
@@ -650,13 +722,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         {
             SwitchEncodingIfNeeded(Encoding.BigEndianUnicode);
             byteOffset += 2;
-            return;
-        }
-
-        var preamble = activeEncoding.Preamble;
-        if (!preamble.IsEmpty && available.Length >= preamble.Length && available[..preamble.Length].SequenceEqual(preamble))
-        {
-            byteOffset += preamble.Length;
         }
     }
 
@@ -669,11 +734,24 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
     }
 
-    private static bool CouldBeBomPrefix(ReadOnlySpan<byte> span, ReadOnlySpan<byte> customPreamble)
+    private static bool CouldBeBomPrefix(ReadOnlySpan<byte> span, ReadOnlySpan<byte> configuredPreamble)
     {
         if (span.IsEmpty)
         {
             return true;
+        }
+
+        if (!configuredPreamble.IsEmpty)
+        {
+            if (span.Length >= configuredPreamble.Length && span[..configuredPreamble.Length].SequenceEqual(configuredPreamble))
+            {
+                return false;
+            }
+
+            if (span.Length < configuredPreamble.Length && configuredPreamble[..span.Length].SequenceEqual(span))
+            {
+                return true;
+            }
         }
 
         bool couldMatchStandard = span[0] switch
@@ -689,12 +767,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             _ => false
         };
 
-        if (couldMatchStandard)
-        {
-            return true;
-        }
-
-        return !customPreamble.IsEmpty && customPreamble.Length > span.Length && customPreamble.StartsWith(span);
+        return couldMatchStandard;
     }
 
     /// <summary>

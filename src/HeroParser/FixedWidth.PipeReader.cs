@@ -306,6 +306,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             return MoveNextSlowAsync(moveNextTask);
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
         private async ValueTask<bool> MoveNextSlowAsync(ValueTask<bool> pendingMoveNext)
         {
             if (!await pendingMoveNext.ConfigureAwait(false))

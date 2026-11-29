@@ -441,6 +441,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         return MoveNextSlowAsync(cancellationToken);
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<bool> MoveNextSlowAsync(CancellationToken cancellationToken)
     {
         while (true)

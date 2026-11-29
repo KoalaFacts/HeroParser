@@ -49,6 +49,112 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
     [Fact(Timeout = 15_000)]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidth_ReadFromPipeReader_ManualEnumerator_CompletesPipeReaderBeforeDisposeOnCancelAndEof()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Pre-canceled manual enumerator must complete the PipeReader before DisposeAsync() runs.
+        {
+            var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+            ValueTask<FlushResult> pausedFlush = pipe.Writer.WriteAsync(new byte[32], ct);
+            Assert.False(pausedFlush.IsCompleted);
+
+            using var preCanceledCts = new CancellationTokenSource();
+            await preCanceledCts.CancelAsync();
+
+            try
+            {
+                await using var enumerator = FixedWidth
+                    .ReadFromPipeReaderAsync(pipe.Reader, cancellationToken: preCanceledCts.Token)
+                    .GetAsyncEnumerator(ct);
+
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                    await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                // Writer must unblock BEFORE leaving the enumerator's await using scope.
+                FlushResult flushResult = await pausedFlush.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.False(flushResult.IsCanceled);
+            }
+            finally
+            {
+                await pipe.Writer.CompleteAsync();
+            }
+        }
+
+        // 2. Mid-stream cancellation during suspended async refill must complete the PipeReader before DisposeAsync() runs.
+        {
+            var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+            await pipe.Writer.WriteAsync("ROW1\npart"u8.ToArray(), ct);
+            ValueTask<FlushResult> pausedFlush = pipe.Writer.WriteAsync(new byte[32], ct);
+            Assert.False(pausedFlush.IsCompleted);
+
+            using var midStreamCts = new CancellationTokenSource();
+            try
+            {
+                await using var enumerator = FixedWidth
+                    .ReadFromPipeReaderAsync(pipe.Reader, cancellationToken: midStreamCts.Token)
+                    .GetAsyncEnumerator(ct);
+
+                Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("ROW1", enumerator.Current.ToDecodedString());
+
+                ValueTask<bool> pendingSecond = enumerator.MoveNextAsync();
+                Assert.False(pendingSecond.IsCompleted);
+
+                await midStreamCts.CancelAsync();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                    await pendingSecond.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                FlushResult flushResult = await pausedFlush.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.False(flushResult.IsCanceled);
+            }
+            finally
+            {
+                await pipe.Writer.CompleteAsync();
+            }
+        }
+
+        // 3. Both sync and async EOF must complete a stream-backed PipeReader before DisposeAsync() and never double-complete.
+        foreach (bool delayCompletion in new[] { false, true })
+        {
+            using var stream = new TrackingStream("ROW1\n"u8.ToArray());
+            PipeReader pipeReader = PipeReader.Create(stream, new StreamPipeReaderOptions(leaveOpen: false));
+            var countingReader = new TrackingCompletePipeReader(pipeReader, delayFirstFlush: delayCompletion);
+
+            await using (var enumerator = FixedWidth.ReadFromPipeReaderAsync(countingReader, cancellationToken: ct).GetAsyncEnumerator(ct))
+            {
+                Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("ROW1", enumerator.Current.ToDecodedString());
+                Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                Assert.Equal(1, countingReader.CompleteCount);
+                Assert.True(stream.Disposed);
+            }
+
+            Assert.Equal(1, countingReader.CompleteCount);
+        }
+
+        // 4. Synchronous AsyncLocal mutation inside pre-canceled CompleteAsync must not leak back to caller.
+        {
+            var local = new AsyncLocal<string?> { Value = "caller" };
+            var mutatingReader = new MutatingCompletePipeReader(() => local.Value = "mutated");
+            using var preCanceledCts = new CancellationTokenSource();
+            await preCanceledCts.CancelAsync();
+
+            await using var enumerator = FixedWidth
+                .ReadFromPipeReaderAsync(mutatingReader, cancellationToken: preCanceledCts.Token)
+                .GetAsyncEnumerator(ct);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            Assert.Equal("caller", local.Value);
+            Assert.Equal(1, mutatingReader.CompleteCount);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public async Task PipeReaders_TerminalReadFailure_CompletesPipeReaderAndUnblocksBackpressuredWriterBeforeMoveNextThrows()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -625,12 +731,24 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         using var enumCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         await methodCts.CancelAsync();
-        await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(
+        await using (var fwPreCanceledEnum = FixedWidth.ReadFromPipeReaderAsync(
             new SyncThrowCompletePipeReader(Encoding.UTF8.GetBytes("ALICE\n")),
             cancellationToken: methodCts.Token).GetAsyncEnumerator(enumCts.Token))
         {
+            var fwPreCanceledCts = GetLinkedCancellationSource(fwPreCanceledEnum);
+            var preCancelEx = await Assert.ThrowsAsync<InvalidOperationException>(async () => await fwPreCanceledEnum.MoveNextAsync());
+            Assert.Equal("sync-complete-failure", preCancelEx.Message);
+            await fwPreCanceledEnum.DisposeAsync();
+            Assert.Throws<ObjectDisposedException>(() => _ = fwPreCanceledCts.Token);
+        }
+
+        using var activeFwMethodCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(
+            new SyncThrowCompletePipeReader(Encoding.UTF8.GetBytes("ALICE\n")),
+            cancellationToken: activeFwMethodCts.Token).GetAsyncEnumerator(enumCts.Token))
+        {
             var fwLinkedCts = GetLinkedCancellationSource(fwEnum);
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await fwEnum.MoveNextAsync());
+            Assert.True(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
             var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () => await fwEnum.DisposeAsync());
             Assert.Equal("sync-complete-failure", ex.Message);
             Assert.Throws<ObjectDisposedException>(() => _ = fwLinkedCts.Token);
@@ -1718,15 +1836,29 @@ public class FixedWidthAndJsonlPipeLifecycleTests
                     var enumerator = createEnumerator(pipeReader, cts.Token);
                     await cts.CancelAsync();
                     ValueTask<bool> canceledMove = enumerator.MoveNextAsync();
-                    await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-                        await canceledMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                    if (enumerator is IAsyncEnumerator<FixedWidthPipeRow>)
+                    {
+                        Assert.False(canceledMove.IsCompleted);
+                        Assert.Equal("caller-pending-dispose", ambientLocal.Value);
+                        Assert.Same(origSync, SynchronizationContext.Current);
+                        pipeReader.TriggerComplete();
+                        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                            await canceledMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                        Assert.Equal("caller-pending-dispose", ambientLocal.Value);
+                        await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                    }
+                    else
+                    {
+                        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                            await canceledMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
 
-                    ValueTask pendingDispose = enumerator.DisposeAsync();
-                    Assert.False(pendingDispose.IsCompleted);
-                    Assert.Equal("caller-pending-dispose", ambientLocal.Value);
-                    Assert.Same(origSync, SynchronizationContext.Current);
-                    pipeReader.TriggerComplete();
-                    await pendingDispose.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                        ValueTask pendingDispose = enumerator.DisposeAsync();
+                        Assert.False(pendingDispose.IsCompleted);
+                        Assert.Equal("caller-pending-dispose", ambientLocal.Value);
+                        Assert.Same(origSync, SynchronizationContext.Current);
+                        pipeReader.TriggerComplete();
+                        await pendingDispose.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                    }
                 }
                 else
                 {
@@ -3912,6 +4044,81 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
             DrainCallbackTask = Task.Run(() => core.SetResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: true, isCompleted: false)));
             throw new InvalidOperationException("drain-oncompleted-failed");
+        }
+    }
+
+    private sealed class TrackingStream(byte[] payload) : MemoryStream(payload, writable: false)
+    {
+        public bool Disposed { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class TrackingCompletePipeReader(PipeReader inner, bool delayFirstFlush) : PipeReader
+    {
+        private bool delayedOnce;
+        public int CompleteCount { get; private set; }
+
+        public override bool TryRead(out ReadResult result) => inner.TryRead(out result);
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (delayFirstFlush && !delayedOnce)
+            {
+                delayedOnce = true;
+                return ReadDelayedAsync(cancellationToken);
+            }
+
+            return inner.ReadAsync(cancellationToken);
+        }
+
+        private async ValueTask<ReadResult> ReadDelayedAsync(CancellationToken cancellationToken)
+        {
+            await Task.Yield();
+            return await inner.ReadAsync(cancellationToken);
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => inner.AdvanceTo(consumed);
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => inner.AdvanceTo(consumed, examined);
+        public override void CancelPendingRead() => inner.CancelPendingRead();
+
+        public override void Complete(Exception? exception = null)
+        {
+            CompleteCount++;
+            inner.Complete(exception);
+        }
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            CompleteCount++;
+            return inner.CompleteAsync(exception);
+        }
+    }
+
+    private sealed class MutatingCompletePipeReader(Action onComplete) : PipeReader
+    {
+        public int CompleteCount { get; private set; }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+            => ValueTask.FromCanceled<ReadResult>(cancellationToken);
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null)
+        {
+            CompleteCount++;
+            onComplete();
         }
     }
 }

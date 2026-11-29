@@ -1037,6 +1037,88 @@ public class FixedWidthPipeReaderParsingTests
         Assert.Equal(payload.Length, multiSegmentPipe.ReadCalls);
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_Latin1WithNonAsciiComment_MatchesDecodingWithoutComment()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] bomPayload = [0xEF, 0xBB, 0xBF, 0xE9, (byte)'\n'];
+
+        var withoutComment = new List<string?>();
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(bomPayload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await foreach (var record in FixedWidth.Read<GeneratedSplitUtf8Record>()
+                .WithEncoding(Encoding.Latin1)
+                .FromPipeReaderAsync(pipe.Reader, ct)
+                .WithCancellation(ct))
+            {
+                withoutComment.Add(record.Name);
+            }
+        }
+
+        var withNonAsciiComment = new List<string?>();
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(bomPayload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await foreach (var record in FixedWidth.Read<GeneratedSplitUtf8Record>()
+                .WithEncoding(Encoding.Latin1)
+                .WithCommentCharacter('ø')
+                .FromPipeReaderAsync(pipe.Reader, ct)
+                .WithCancellation(ct))
+            {
+                withNonAsciiComment.Add(record.Name);
+            }
+        }
+
+        Assert.Equal(["é"], withoutComment);
+        Assert.Equal(withoutComment, withNonAsciiComment);
+
+        // Encoded Latin-1 comment lines ('ø' = 0xF8) must be skipped cleanly without corrupting data rows.
+        byte[] commentedPayload = [0xF8, (byte)'A', (byte)'\n', 0xE9, (byte)'\n'];
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(commentedPayload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            var rows = new List<string?>();
+            await foreach (var record in FixedWidth.Read<GeneratedSplitUtf8Record>()
+                .WithEncoding(Encoding.Latin1)
+                .WithCommentCharacter('ø')
+                .FromPipeReaderAsync(pipe.Reader, ct)
+                .WithCancellation(ct))
+            {
+                rows.Add(record.Name);
+            }
+
+            Assert.Equal(["é"], rows);
+        }
+
+        // An unencodable comment marker ('中') must not falsely match Latin-1 replacement byte '?'.
+        byte[] questionPayload = [(byte)'?', (byte)'\n', 0xE9, (byte)'\n'];
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(questionPayload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            var rows = new List<string?>();
+            await foreach (var record in FixedWidth.Read<GeneratedSplitUtf8Record>()
+                .WithEncoding(Encoding.Latin1)
+                .WithCommentCharacter('中')
+                .FromPipeReaderAsync(pipe.Reader, ct)
+                .WithCancellation(ct))
+            {
+                rows.Add(record.Name);
+            }
+
+            Assert.Equal(["?", "é"], rows);
+        }
+    }
+
     private sealed class PreambleSegment : ReadOnlySequenceSegment<byte>
     {
         public PreambleSegment(ReadOnlyMemory<byte> memory, long runningIndex)

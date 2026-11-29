@@ -13,6 +13,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 {
     private readonly PipeReader reader;
     private readonly FixedWidthReadOptions options;
+    private readonly Encoding? encoding;
+    private readonly byte[]? commentPrefix;
     private readonly bool trackSourceLineNumbers;
     private readonly byte[]? nonUtf8Bom;
     private PipePendingRead<FixedWidthPipeSequenceReader>? pendingRead;
@@ -50,14 +52,83 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     {
         this.reader = reader;
         this.options = options;
+        this.encoding = encoding;
         trackSourceLineNumbers = options.TrackSourceLineNumbers;
         remainingSkipRows = options.SkipRows;
         pendingHeaderRow = options.HasHeaderRow;
         sourceLineNumber = trackSourceLineNumbers ? 1 : 0;
         previousRecordEndedWithCr = false;
-        nonUtf8Bom = encoding is null || Utf8SpanParser.IsUtf8Encoding(encoding)
-            ? null
-            : ResolveNonUtf8Bom(encoding);
+        bool isUtf8 = encoding is null || Utf8SpanParser.IsUtf8Encoding(encoding);
+        nonUtf8Bom = isUtf8 ? null : ResolveNonUtf8Bom(encoding!);
+        commentPrefix = options.CommentCharacter is { } commentChar && commentChar > 0x7F && !isUtf8
+            ? ResolveCommentPrefix(encoding!, commentChar)
+            : null;
+    }
+
+    private static byte[] ResolveCommentPrefix(Encoding encoding, char commentChar)
+    {
+        if (char.IsSurrogate(commentChar))
+        {
+            return [];
+        }
+
+        int maxByteCount = encoding.GetMaxByteCount(1);
+        byte[]? rentedBytes = maxByteCount > 64 ? ArrayPool<byte>.Shared.Rent(maxByteCount) : null;
+        try
+        {
+            Span<byte> encoded = rentedBytes is not null ? rentedBytes.AsSpan() : stackalloc byte[64];
+            Span<char> source = [commentChar];
+            int byteCount;
+            try
+            {
+                byteCount = encoding.GetBytes(source, encoded);
+            }
+            catch (EncoderFallbackException)
+            {
+                return [];
+            }
+
+            if (byteCount == 0)
+            {
+                return [];
+            }
+
+            ReadOnlySpan<byte> candidate = encoded[..byteCount];
+            int maxCharCount = encoding.GetMaxCharCount(byteCount);
+            char[]? rentedChars = maxCharCount > 64 ? ArrayPool<char>.Shared.Rent(maxCharCount) : null;
+            try
+            {
+                Span<char> decoded = rentedChars is not null ? rentedChars.AsSpan() : stackalloc char[64];
+                int charCount;
+                try
+                {
+                    charCount = encoding.GetChars(candidate, decoded);
+                }
+                catch (DecoderFallbackException)
+                {
+                    return [];
+                }
+
+                // Unencodable comment markers may fall back to '?' or replacement chars; require an exact round-trip.
+                return charCount == 1 && decoded[0] == commentChar
+                    ? candidate.ToArray()
+                    : [];
+            }
+            finally
+            {
+                if (rentedChars is not null)
+                {
+                    ArrayPool<char>.Shared.Return(rentedChars);
+                }
+            }
+        }
+        finally
+        {
+            if (rentedBytes is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedBytes);
+            }
+        }
     }
 
     private static byte[]? ResolveNonUtf8Bom(Encoding encoding)
@@ -583,7 +654,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 }
 
                 if (options.CommentCharacter is { } commentChar &&
-                    new FixedWidthLineScanner().StartsWithComment(rowData, commentChar))
+                    StartsWithComment(rowData, commentChar))
                 {
                     if (trackSourceLineNumbers)
                     {
@@ -649,6 +720,68 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         finally
         {
             rentedBuffer = scope.RentedBuffer;
+        }
+    }
+
+    private bool StartsWithComment(ReadOnlySequence<byte> rowData, char commentChar)
+    {
+        if (commentPrefix is null)
+        {
+            return new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
+        }
+
+        if (commentPrefix.Length == 0)
+        {
+            if (commentChar != '\uFFFD' || encoding is null || rowData.IsEmpty)
+            {
+                return false;
+            }
+
+            int sampleLength = (int)Math.Min(rowData.Length, 16);
+            Span<byte> sample = stackalloc byte[sampleLength];
+            rowData.Slice(0, sampleLength).CopyTo(sample);
+            int maxChars = encoding.GetMaxCharCount(sampleLength);
+            char[]? rentedChars = maxChars > 64 ? ArrayPool<char>.Shared.Rent(maxChars) : null;
+            try
+            {
+                Span<char> decoded = rentedChars is not null ? rentedChars.AsSpan() : stackalloc char[64];
+                int charCount = encoding.GetChars(sample, decoded);
+                return charCount > 0 && decoded[0] == '\uFFFD';
+            }
+            catch (DecoderFallbackException)
+            {
+                return false;
+            }
+            finally
+            {
+                if (rentedChars is not null)
+                {
+                    ArrayPool<char>.Shared.Return(rentedChars);
+                }
+            }
+        }
+
+        if (rowData.Length < commentPrefix.Length)
+        {
+            return false;
+        }
+
+        int prefixLength = commentPrefix.Length;
+        byte[]? rentedPrefix = prefixLength > 64 ? ArrayPool<byte>.Shared.Rent(prefixLength) : null;
+        try
+        {
+            Span<byte> head = rentedPrefix is not null
+                ? rentedPrefix.AsSpan(0, prefixLength)
+                : stackalloc byte[prefixLength];
+            rowData.Slice(0, prefixLength).CopyTo(head);
+            return head.SequenceEqual(commentPrefix);
+        }
+        finally
+        {
+            if (rentedPrefix is not null)
+            {
+                ArrayPool<byte>.Shared.Return(rentedPrefix);
+            }
         }
     }
 

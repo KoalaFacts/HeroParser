@@ -227,12 +227,15 @@ jobs:
 
           const sections = [];
 
+          const short = sha => sha.slice(0, 7);
+
           const throughput = readReport(artifactsRoot);
           if (throughput) {
             sections.push(`## Benchmark Results (${{ matrix.framework }})\n\n${throughput}`);
+          } else {
+            core.setFailed(`Throughput benchmark on ${short(process.env.HEAD_SHA)} produced no Markdown report.`);
           }
 
-          const short = sha => sha.slice(0, 7);
           const comparisons = [
             { dir: 'vs-sep', title: 'Sep Comparison, same runner' },
             { dir: 'vs-sep-avx2', title: 'Sep Comparison, same runner, AVX-512 disabled (AVX2 path)' },
@@ -245,6 +248,12 @@ jobs:
             const base = readReport(path.join(artifactsRoot, dir, 'base'));
             const head = readReport(path.join(artifactsRoot, dir, 'head'));
             const baseExpected = fs.existsSync(path.join(artifactsRoot, dir, '.base-expected'));
+            if (!head) {
+              core.setFailed(`Head benchmark group "${title}" ran on ${short(process.env.HEAD_SHA)} but produced no Markdown report.`);
+            }
+            if (baseExpected && !base) {
+              core.setFailed(`Base benchmark group "${title}" ran on ${short(process.env.BASE_SHA)} but produced no Markdown report.`);
+            }
             if (base && head) {
               sections.push(
                 `## ${title} (${{ matrix.framework }})\n\n` +
@@ -252,9 +261,7 @@ jobs:
                 `<details><summary>Base ${short(process.env.BASE_SHA)}</summary>\n\n${base}\n</details>\n\n` +
                 `<details open><summary>Head ${short(process.env.HEAD_SHA)}</summary>\n\n${head}\n</details>`
               );
-            } else if (head && baseExpected) {
-              core.setFailed(`Base benchmark group "${title}" ran on ${short(process.env.BASE_SHA)} but produced no Markdown report.`);
-            } else if (head) {
+            } else if (head && !baseExpected) {
               sections.push(
                 `## ${title} (${{ matrix.framework }})\n\n` +
                 `New benchmark group on head \`${short(process.env.HEAD_SHA)}\` (not present on base \`${short(process.env.BASE_SHA)}\`).\n\n` +

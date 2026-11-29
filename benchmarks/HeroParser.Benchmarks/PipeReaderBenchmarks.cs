@@ -495,16 +495,9 @@ public class JsonlPipeReaderBenchmarks
         var reader = PipeReader.Create(stream);
 
         long total = 0;
-        try
+        await foreach (var line in Jsonl.ReadLinesAsync(reader, options))
         {
-            await foreach (var line in Jsonl.ReadLinesAsync(reader, options))
-            {
-                total += line.Utf8.Length;
-            }
-        }
-        finally
-        {
-            await reader.CompleteAsync();
+            total += line.Utf8.Length;
         }
 
         return total;

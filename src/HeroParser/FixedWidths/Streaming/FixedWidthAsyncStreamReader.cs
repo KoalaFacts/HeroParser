@@ -516,6 +516,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         byteOffset = 0;
                     }
 
+                    if (byteLength == byteBuffer.Length)
+                    {
+                        GrowByteBuffer();
+                    }
+
                     int bomRead = await countingStream.ReadAsync(
                         byteBuffer.AsMemory(byteLength, byteBuffer.Length - byteLength),
                         cancellationToken).ConfigureAwait(false);
@@ -692,46 +697,62 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         if (available.Length >= 4 && available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00 && available[3] == 0x00)
         {
-            SwitchEncodingIfNeeded(Encoding.UTF32);
+            SwitchEncoding(Encoding.UTF32);
             byteOffset += 4;
             return;
         }
 
         if (available.Length >= 4 && available[0] == 0x00 && available[1] == 0x00 && available[2] == 0xFE && available[3] == 0xFF)
         {
-            SwitchEncodingIfNeeded(new UTF32Encoding(bigEndian: true, byteOrderMark: true));
+            SwitchEncoding(new UTF32Encoding(bigEndian: true, byteOrderMark: true));
             byteOffset += 4;
             return;
         }
 
         if (available.Length >= 3 && available[0] == 0xEF && available[1] == 0xBB && available[2] == 0xBF)
         {
-            SwitchEncodingIfNeeded(Encoding.UTF8);
+            SwitchEncoding(Encoding.UTF8);
             byteOffset += 3;
             return;
         }
 
         if (available.Length >= 2 && available[0] == 0xFF && available[1] == 0xFE)
         {
-            SwitchEncodingIfNeeded(Encoding.Unicode);
+            SwitchEncoding(Encoding.Unicode);
             byteOffset += 2;
             return;
         }
 
         if (available.Length >= 2 && available[0] == 0xFE && available[1] == 0xFF)
         {
-            SwitchEncodingIfNeeded(Encoding.BigEndianUnicode);
+            SwitchEncoding(Encoding.BigEndianUnicode);
             byteOffset += 2;
         }
     }
 
-    private void SwitchEncodingIfNeeded(Encoding detected)
+    private void GrowByteBuffer()
     {
-        if (activeEncoding.CodePage != detected.CodePage)
+        if (byteBuffer.Length >= ABSOLUTE_MAX_BUFFER_SIZE)
         {
-            activeEncoding = detected;
-            decoder = detected.GetDecoder();
+            throw new FixedWidthException(
+                FixedWidthErrorCode.ParseError,
+                string.Create(CultureInfo.InvariantCulture, $"Record exceeds maximum size of {ABSOLUTE_MAX_BUFFER_SIZE:N0} characters. ") +
+                "Ensure records have proper line endings.");
         }
+
+        int nextSize = (int)Math.Min((long)byteBuffer.Length * 2, ABSOLUTE_MAX_BUFFER_SIZE);
+        var newBuffer = bytePool.Rent(nextSize);
+        byteBuffer.AsSpan(0, byteLength).CopyTo(newBuffer);
+        bytePool.Return(byteBuffer, clearArray: true);
+        byteBuffer = newBuffer;
+    }
+
+    private void SwitchEncoding(Encoding detected)
+    {
+        // Always adopt the auto-detected BOM encoding and its decoder/fallback behavior
+        // when the configured encoding's own preamble did not match (e.g., UTF8Encoding(false, true)).
+        activeEncoding = detected;
+        decoder = detected.GetDecoder();
     }
 
     private static bool CouldBeBomPrefix(ReadOnlySpan<byte> span, ReadOnlySpan<byte> configuredPreamble)

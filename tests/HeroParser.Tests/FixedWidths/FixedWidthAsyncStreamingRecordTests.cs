@@ -223,6 +223,43 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         Assert.Equal(["ALICE", "BOB"], lines);
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_StrictUtf8WithoutPreambleWithBomInput_UsesDetectedReplacementFallback()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = [0xEF, 0xBB, 0xBF, (byte)'A', 0xFF, (byte)'B', (byte)'\n'];
+
+        using var ms = new MemoryStream(payload, writable: false);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(
+            ms,
+            encoding: new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true),
+            leaveOpen: true);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("A\uFFFDB", reader.Current.RawRecord.ToString());
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_LongConfiguredPreambleExceeding16KiB_ReadsFullPayload()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] preamble = new byte[20_000];
+        Array.Fill(preamble, (byte)'P');
+        byte[] body = Encoding.ASCII.GetBytes("ALICE\n");
+        byte[] payload = [.. preamble, .. body];
+
+        using var ms = new MemoryStream(payload, writable: false);
+        await using var reader = FixedWidth.CreateAsyncStreamReader(
+            ms,
+            encoding: new LongPreambleAsciiEncoding(preamble),
+            leaveOpen: true);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("ALICE", reader.Current.RawRecord.ToString());
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
     [Fact]
     public void CreateAsyncStreamReader_UnreadableStream_ThrowsArgumentExceptionAtConstruction()
     {
@@ -291,6 +328,20 @@ public sealed class FixedWidthAsyncStreamingRecordTests
 
     private sealed class DefaultDecoderAsciiEncoding : Encoding
     {
+        public override int GetByteCount(char[] chars, int index, int count) => ASCII.GetByteCount(chars, index, count);
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+            => ASCII.GetBytes(chars, charIndex, charCount, bytes, byteIndex);
+        public override int GetCharCount(byte[] bytes, int index, int count) => ASCII.GetCharCount(bytes, index, count);
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+            => ASCII.GetChars(bytes, byteIndex, byteCount, chars, charIndex);
+        public override int GetMaxByteCount(int charCount) => ASCII.GetMaxByteCount(charCount);
+        public override int GetMaxCharCount(int byteCount) => ASCII.GetMaxCharCount(byteCount);
+    }
+
+    private sealed class LongPreambleAsciiEncoding(byte[] preamble) : Encoding
+    {
+        public override ReadOnlySpan<byte> Preamble => preamble;
+        public override byte[] GetPreamble() => [.. preamble];
         public override int GetByteCount(char[] chars, int index, int count) => ASCII.GetByteCount(chars, index, count);
         public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
             => ASCII.GetBytes(chars, charIndex, charCount, bytes, byteIndex);

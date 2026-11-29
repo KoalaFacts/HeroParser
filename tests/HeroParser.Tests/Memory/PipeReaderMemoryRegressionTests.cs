@@ -192,13 +192,7 @@ public sealed class PipeReaderMemoryRegressionTests
             {
                 while (true)
                 {
-                    ValueTask<bool> next = enumerator.MoveNextAsync();
-                    while (!next.IsCompleted)
-                    {
-                        reader.CompletePendingRead();
-                    }
-
-                    if (!await next)
+                    if (!await AdvanceNextAsync(enumerator.MoveNextAsync(), reader, ct))
                     {
                         break;
                     }
@@ -230,13 +224,7 @@ public sealed class PipeReaderMemoryRegressionTests
             {
                 while (true)
                 {
-                    ValueTask<bool> next = enumerator.MoveNextAsync();
-                    while (!next.IsCompleted)
-                    {
-                        reader.CompletePendingRead();
-                    }
-
-                    if (!await next)
+                    if (!await AdvanceNextAsync(enumerator.MoveNextAsync(), reader, ct))
                     {
                         break;
                     }
@@ -268,13 +256,7 @@ public sealed class PipeReaderMemoryRegressionTests
             {
                 while (true)
                 {
-                    ValueTask<bool> next = enumerator.MoveNextAsync();
-                    while (!next.IsCompleted)
-                    {
-                        reader.CompletePendingRead();
-                    }
-
-                    if (!await next)
+                    if (!await AdvanceNextAsync(enumerator.MoveNextAsync(), reader, ct))
                     {
                         break;
                     }
@@ -293,6 +275,28 @@ public sealed class PipeReaderMemoryRegressionTests
             () => RunJsonlSuspendingAsync(jsonlLarge),
             delta,
             scenario: "Jsonl.ReadLinesAsync (suspending reads)");
+    }
+
+    private static ValueTask<bool> AdvanceNextAsync(ValueTask<bool> next, SuspendingPipeReader reader, CancellationToken ct)
+    {
+        if (next.IsCompleted)
+        {
+            return next;
+        }
+
+        const int maxCompletionsPerStep = 4;
+        for (int i = 0; i < maxCompletionsPerStep && !next.IsCompleted; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            Assert.True(
+                reader.TryCompletePendingRead(),
+                "Enumerator remained incomplete even though no PipeReader.ReadAsync call is pending.");
+        }
+
+        Assert.True(
+            next.IsCompleted,
+            "Enumerator remained incomplete after bounded PipeReader completions.");
+        return next;
     }
 
     private static ReadOnlyMemory<byte>[] BuildLineChunks(byte[] payload)
@@ -335,11 +339,11 @@ public sealed class PipeReaderMemoryRegressionTests
             return new ValueTask<ReadResult>(this, core.Version);
         }
 
-        public void CompletePendingRead()
+        public bool TryCompletePendingRead()
         {
             if (!pending)
             {
-                return;
+                return false;
             }
 
             pending = false;
@@ -353,6 +357,8 @@ public sealed class PipeReaderMemoryRegressionTests
             {
                 core.SetResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
             }
+
+            return true;
         }
 
         public override void AdvanceTo(SequencePosition consumed) { }

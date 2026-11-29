@@ -2436,6 +2436,60 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_DelayedDeliveryWrappedRealPipeThrowsAfterQueueing_DrainsAndAllowsRetry()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await AssertDelayedDeliveryRealPipeDrainsAsync(
+            "a,b\nc,d\n"u8.ToArray(),
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ["a", "c"],
+            row => row[0].ToString(),
+            ct);
+
+        await AssertDelayedDeliveryRealPipeDrainsAsync(
+            "ROW1\nROW2\n"u8.ToArray(),
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ["ROW1", "ROW2"],
+            row => row.ToDecodedString(),
+            ct);
+
+        await AssertDelayedDeliveryRealPipeDrainsAsync(
+            "{\"k\":1}\n{\"k\":2}\n"u8.ToArray(),
+            (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ["{\"k\":1}", "{\"k\":2}"],
+            line => line.ToString(),
+            ct);
+
+        static async Task AssertDelayedDeliveryRealPipeDrainsAsync<T>(
+            byte[] payload,
+            Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            string[] expectedRows,
+            Func<T, string> formatRow,
+            CancellationToken token)
+        {
+            using var pipe = new DelayedDeliveryRealPipeReader(payload);
+            await using var enumerator = createEnumerator(pipe, token);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal("oncompleted-delayed-delivery", ex.Message);
+
+            // Release delayed completion AFTER MoveNextAsync already faulted and observe the callback drain.
+            await pipe.DeliverDelayedReadAsync(token);
+
+            var actual = new List<string>();
+            while (await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token))
+            {
+                actual.Add(formatRow(enumerator.Current));
+            }
+
+            Assert.Equal(expectedRows, actual);
+        }
+    }
+
     private sealed class DispatchThenThrowOnCompletedPipeReader(byte[] firstChunk)
         : PipeReader, IValueTaskSource<ReadResult>, IDisposable
     {
@@ -2665,6 +2719,64 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             }
 
             throw new InvalidOperationException("oncompleted-over-real-pipe");
+        }
+    }
+
+    private sealed class DelayedDeliveryRealPipeReader(byte[] payload)
+        : PipeReader, IValueTaskSource<ReadResult>, IDisposable
+    {
+        private readonly Pipe innerPipe = new();
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+        private ValueTask<ReadResult> pendingInnerRead;
+        private int interceptFirstRead = 1;
+        private bool disposed;
+
+        public async Task DeliverDelayedReadAsync(CancellationToken token)
+        {
+            await innerPipe.Writer.WriteAsync(payload, token);
+            await innerPipe.Writer.CompleteAsync();
+            ReadResult innerResult = await pendingInnerRead.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            core.SetResult(innerResult);
+        }
+
+        public void Dispose()
+        {
+            if (disposed)
+            {
+                return;
+            }
+
+            disposed = true;
+            innerPipe.Writer.Complete();
+            innerPipe.Reader.Complete();
+        }
+
+        public override bool TryRead(out ReadResult result) => innerPipe.Reader.TryRead(out result);
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref interceptFirstRead, 0) == 1)
+            {
+                pendingInnerRead = innerPipe.Reader.ReadAsync(cancellationToken);
+                core.Reset();
+                return new ValueTask<ReadResult>(this, core.Version);
+            }
+
+            return innerPipe.Reader.ReadAsync(cancellationToken);
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => innerPipe.Reader.AdvanceTo(consumed);
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => innerPipe.Reader.AdvanceTo(consumed, examined);
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) => innerPipe.Reader.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => innerPipe.Reader.CompleteAsync(exception);
+        public ReadResult GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            core.OnCompleted(continuation, state, token, flags);
+            throw new InvalidOperationException("oncompleted-delayed-delivery");
         }
     }
 

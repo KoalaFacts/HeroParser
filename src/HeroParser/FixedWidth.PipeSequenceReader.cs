@@ -4,17 +4,16 @@ using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 
 namespace HeroParser;
 
-internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
+internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePendingReadHost
 {
     private readonly PipeReader reader;
     private readonly FixedWidthReadOptions options;
     private readonly bool trackSourceLineNumbers;
-    private PendingRead? pendingRead;
+    private PipePendingRead<FixedWidthPipeSequenceReader>? pendingRead;
 
     private bool disposed;
     private bool completed;
@@ -159,7 +158,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                     ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
-                        return (pendingRead ??= new PendingRead(this)).Start(
+                        return (pendingRead ??= new PipePendingRead<FixedWidthPipeSequenceReader>(this)).Start(
                             readTask.ConfigureAwait(false).GetAwaiter(),
                             cancellationToken);
                     }
@@ -267,483 +266,44 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             || assembly == typeof(byte[]).Assembly;
     }
 
-    private sealed class PendingRead : IValueTaskSource<bool>
+    PipeReader IPipePendingReadHost.PipeReader => reader;
+    bool IPipePendingReadHost.IsDisposed => Volatile.Read(ref disposed);
+
+    void IPipePendingReadHost.DetachPendingRead() => pendingRead = null;
+
+    void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
     {
-        private const int HANDOFF_NONE = 0;
-        private const int HANDOFF_REGISTERING = 1;
-        private const int HANDOFF_CONTINUE = 2;
-        private const int HANDOFF_DONE_RESULT = 3;
-        private const int HANDOFF_DONE_EXCEPTION = 4;
-        private const int HANDOFF_ABORTED = 5;
-        private const int HANDOFF_CALLBACK_ACTIVE = 6;
-        private const int HANDOFF_ABORT_REQUESTED = 7;
-        private const int HANDOFF_ABORT_DRAINING = 8;
-
-        private static readonly ContextCallback registerInContext = static state =>
+        if (preserveRowResult)
         {
-            var self = (PendingRead)state!;
-            self.readAwaiter.OnCompleted(self.onReadCompleted);
-        };
-
-        private readonly FixedWidthPipeSequenceReader owner;
-        private readonly Action onReadCompleted;
-        private ManualResetValueTaskSourceCore<bool> core;
-        private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
-        private CancellationToken cancellationToken;
-        private ExecutionContext? pendingExecutionContext;
-        private bool pendingFlowSuppressed;
-        private int handoffState;
-        private bool pendingResult;
-        private Exception? pendingException;
-        private Exception? abortedException;
-
-        public PendingRead(FixedWidthPipeSequenceReader owner)
-        {
-            this.owner = owner;
-            onReadCompleted = OnReadCompleted;
-        }
-
-        public ValueTask<bool> Start(
-            ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter awaiter,
-            CancellationToken cancellationToken)
-        {
-            core.Reset();
-            core.RunContinuationsAsynchronously = false;
-            this.cancellationToken = cancellationToken;
-            readAwaiter = awaiter;
-            pendingExecutionContext = null;
-            pendingFlowSuppressed = false;
-            abortedException = null;
-            Volatile.Write(ref handoffState, HANDOFF_NONE);
-            short token = core.Version;
-            if (TryRegisterAwaiterLoop(out bool result, out Exception? exception))
+            hasDeferredResult = true;
+            deferredResult = pendingResult;
+            if (!pendingResult)
             {
-                if (exception is not null)
-                {
-                    CompleteException(exception);
-                }
-                else
-                {
-                    CompleteResult(result);
-                }
-            }
-
-            return new ValueTask<bool>(this, token);
-        }
-
-        private bool TryRegisterAwaiterLoop(out bool result, out Exception? exception)
-        {
-            while (true)
-            {
-                ExecutionContext? context = pendingExecutionContext;
-                bool suppressFlow = pendingFlowSuppressed;
-                pendingExecutionContext = null;
-                pendingFlowSuppressed = false;
-                Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
-                try
-                {
-                    if (context is not null)
-                    {
-                        ExecutionContext.Run(context, registerInContext, this);
-                    }
-                    else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
-                    {
-                        using (ExecutionContext.SuppressFlow())
-                        {
-                            readAwaiter.OnCompleted(onReadCompleted);
-                        }
-                    }
-                    else
-                    {
-                        readAwaiter.OnCompleted(onReadCompleted);
-                    }
-                }
-                catch (Exception ex) when (ex is not StackOverflowException)
-                {
-                    int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_REGISTERING);
-                    if (failedState == HANDOFF_REGISTERING)
-                    {
-                        try
-                        {
-                            if (!readAwaiter.IsCompleted)
-                            {
-                                owner.reader.CancelPendingRead();
-                            }
-
-                            if (readAwaiter.IsCompleted)
-                            {
-                                ReadResult drained = readAwaiter.GetResult();
-                                owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                            }
-                        }
-                        catch (Exception drainEx) when (drainEx is not StackOverflowException)
-                        {
-                            // Ignore drain failure and surface the original OnCompleted registration fault.
-                        }
-
-                        readAwaiter = default;
-                        owner.pendingRead = null;
-                        cancellationToken = default;
-                        Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-                        result = false;
-                        exception = ex;
-                        return true;
-                    }
-
-                    if (failedState == HANDOFF_CALLBACK_ACTIVE)
-                    {
-                        abortedException = ex;
-                        int activeState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_REQUESTED, HANDOFF_CALLBACK_ACTIVE);
-                        if (activeState == HANDOFF_CALLBACK_ACTIVE)
-                        {
-                            result = false;
-                            exception = null;
-                            return false;
-                        }
-
-                        abortedException = null;
-                        failedState = activeState;
-                    }
-
-                    Volatile.Write(ref handoffState, HANDOFF_NONE);
-                    if (failedState == HANDOFF_CONTINUE)
-                    {
-                        continue;
-                    }
-
-                    readAwaiter = default;
-                    cancellationToken = default;
-                    if (failedState == HANDOFF_DONE_RESULT)
-                    {
-                        result = pendingResult;
-                        exception = null;
-                        return true;
-                    }
-
-                    if (failedState == HANDOFF_DONE_EXCEPTION)
-                    {
-                        exception = pendingException;
-                        pendingException = null;
-                        result = false;
-                        return true;
-                    }
-
-                    result = false;
-                    exception = ex;
-                    return true;
-                }
-
-                int state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_REGISTERING);
-                if (state == HANDOFF_REGISTERING)
-                {
-                    result = false;
-                    exception = null;
-                    return false;
-                }
-
-                if (state == HANDOFF_CALLBACK_ACTIVE)
-                {
-                    state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_CALLBACK_ACTIVE);
-                    if (state == HANDOFF_CALLBACK_ACTIVE)
-                    {
-                        result = false;
-                        exception = null;
-                        return false;
-                    }
-                }
-
-                Volatile.Write(ref handoffState, HANDOFF_NONE);
-                if (state == HANDOFF_CONTINUE)
-                {
-                    continue;
-                }
-
-                if (state == HANDOFF_DONE_RESULT)
-                {
-                    result = pendingResult;
-                    exception = null;
-                    return true;
-                }
-
-                if (state == HANDOFF_DONE_EXCEPTION)
-                {
-                    exception = pendingException;
-                    pendingException = null;
-                    result = false;
-                    return true;
-                }
-
-                result = false;
-                exception = null;
-                return false;
+                currentRowData = default;
             }
         }
-
-        private void OnReadCompleted()
+        else
         {
-            var scope = new CallbackScope(this);
-            var builder = AsyncValueTaskMethodBuilder.Create();
-            builder.Start(ref scope);
+            hasDeferredResult = false;
+            deferredResult = false;
+            currentRowData = default;
         }
 
-        private Exception ConsumeAbortException(bool preserveRowResult = false)
-        {
-            owner.pendingRead = null;
-            if (preserveRowResult)
-            {
-                owner.hasDeferredResult = true;
-                owner.deferredResult = pendingResult;
-                if (!pendingResult)
-                {
-                    owner.currentRowData = default;
-                }
-            }
-            else
-            {
-                owner.hasDeferredResult = false;
-                owner.deferredResult = false;
-                owner.currentRowData = default;
-            }
+        hasCurrent = false;
+    }
 
-            owner.hasCurrent = false;
-            readAwaiter = default;
-            cancellationToken = default;
-            Exception abortEx = abortedException!;
-            abortedException = null;
-            Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-            return abortEx;
+    void IPipePendingReadHost.ProcessPendingReadResult(ReadResult result, CancellationToken cancellationToken)
+        => ProcessReadResult(result, cancellationToken);
+
+    bool IPipePendingReadHost.TryAdvancePendingBuffered(CancellationToken cancellationToken, out bool hasRow)
+    {
+        if (hasBufferedRead)
+        {
+            return TryAdvanceBuffered(cancellationToken, allowRelease: true, out hasRow);
         }
 
-        private bool TryBeginAbortDrain(out Exception? abortFailure)
-        {
-            try
-            {
-                if (!readAwaiter.IsCompleted)
-                {
-                    owner.reader.CancelPendingRead();
-                }
-
-                if (readAwaiter.IsCompleted)
-                {
-                    ReadResult drained = readAwaiter.GetResult();
-                    owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                    abortFailure = ConsumeAbortException();
-                    return true;
-                }
-
-                readAwaiter.OnCompleted(onReadCompleted);
-                abortFailure = null;
-                return false;
-            }
-            catch (Exception ex) when (ex is not StackOverflowException)
-            {
-                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_REQUESTED) == HANDOFF_ABORT_REQUESTED)
-                {
-                    abortFailure = ConsumeAbortException();
-                    return true;
-                }
-
-                abortFailure = null;
-                return false;
-            }
-        }
-
-        private void OnReadCompletedCore()
-        {
-            int entryState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-            if (entryState is HANDOFF_ABORTED or HANDOFF_ABORT_DRAINING)
-            {
-                return;
-            }
-
-            if (entryState == HANDOFF_ABORT_REQUESTED)
-            {
-                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_REQUESTED) != HANDOFF_ABORT_REQUESTED)
-                {
-                    return;
-                }
-
-                Exception abortEx;
-                try
-                {
-                    ReadResult drained = readAwaiter.GetResult();
-                    owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                }
-                catch (Exception ex) when (ex is not StackOverflowException)
-                {
-                    // Ignore drain failure and surface the original OnCompleted registration fault.
-                }
-                finally
-                {
-                    abortEx = ConsumeAbortException();
-                }
-
-                CompleteException(abortEx);
-                return;
-            }
-
-            bool hasResult = false;
-            bool completionResult = false;
-            bool continueLoop = false;
-            Exception? failure = null;
-            Exception? abortFailure = null;
-            try
-            {
-                ReadResult result = readAwaiter.GetResult();
-                readAwaiter = default;
-                if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
-                {
-                    owner.reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
-                    abortFailure = ConsumeAbortException();
-                }
-                else
-                {
-                    owner.ProcessReadResult(result, cancellationToken);
-
-                    while (true)
-                    {
-                        if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
-                        {
-                            abortFailure = ConsumeAbortException();
-                            break;
-                        }
-
-                        if (owner.hasBufferedRead && owner.TryAdvanceBuffered(cancellationToken, allowRelease: true, out bool hasMore))
-                        {
-                            cancellationToken = default;
-                            pendingResult = hasMore;
-                            int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_CALLBACK_ACTIVE);
-                            if (previousState == HANDOFF_CALLBACK_ACTIVE)
-                            {
-                                return;
-                            }
-
-                            if (previousState == HANDOFF_ABORT_REQUESTED)
-                            {
-                                abortFailure = ConsumeAbortException(preserveRowResult: true);
-                                break;
-                            }
-
-                            hasResult = true;
-                            completionResult = hasMore;
-                            break;
-                        }
-
-                        if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
-                        {
-                            abortFailure = ConsumeAbortException();
-                            break;
-                        }
-
-                        ValueTask<ReadResult> nextRead = owner.reader.ReadAsync(cancellationToken);
-                        if (!nextRead.IsCompleted)
-                        {
-                            readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
-                            pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
-                            pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
-                            int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_CALLBACK_ACTIVE);
-                            if (previousState == HANDOFF_CALLBACK_ACTIVE)
-                            {
-                                return;
-                            }
-
-                            pendingExecutionContext = null;
-                            pendingFlowSuppressed = false;
-                            if (previousState == HANDOFF_ABORT_REQUESTED)
-                            {
-                                if (TryBeginAbortDrain(out abortFailure))
-                                {
-                                    break;
-                                }
-
-                                return;
-                            }
-
-                            continueLoop = true;
-                            break;
-                        }
-
-                        ReadResult nextResult = nextRead.Result;
-                        if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
-                        {
-                            owner.reader.AdvanceTo(nextResult.Buffer.Start, nextResult.Buffer.Start);
-                            abortFailure = ConsumeAbortException();
-                            break;
-                        }
-
-                        owner.ProcessReadResult(nextResult, cancellationToken);
-                    }
-                }
-            }
-            catch (Exception ex) when (ex is not StackOverflowException)
-            {
-                readAwaiter = default;
-                cancellationToken = default;
-                pendingException = ex;
-                int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_CALLBACK_ACTIVE);
-                if (previousState == HANDOFF_CALLBACK_ACTIVE)
-                {
-                    return;
-                }
-
-                pendingException = null;
-                if (previousState == HANDOFF_ABORT_REQUESTED)
-                {
-                    abortFailure = ConsumeAbortException();
-                }
-                else
-                {
-                    failure = ex;
-                }
-            }
-
-            if (abortFailure is not null)
-            {
-                CompleteException(abortFailure);
-            }
-            else if (continueLoop && TryRegisterAwaiterLoop(out bool loopResult, out Exception? loopFailure))
-            {
-                if (loopFailure is not null)
-                {
-                    CompleteException(loopFailure);
-                }
-                else
-                {
-                    CompleteResult(loopResult);
-                }
-            }
-            else if (failure is not null)
-            {
-                CompleteException(failure);
-            }
-            else if (hasResult)
-            {
-                CompleteResult(completionResult);
-            }
-        }
-
-        private void CompleteResult(bool result)
-        {
-            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            core.SetResult(result);
-        }
-
-        private void CompleteException(Exception exception)
-        {
-            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            core.SetException(exception);
-        }
-
-        public bool GetResult(short token) => core.GetResult(token);
-        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
-        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => PipeSynchronizationContextContinuation.OnCompleted(ref core, continuation, state, token, flags);
-
-        private struct CallbackScope(PendingRead owner) : IAsyncStateMachine
-        {
-            public readonly void MoveNext() => owner.OnReadCompletedCore();
-            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
-        }
+        hasRow = false;
+        return false;
     }
 
     private bool TryAdvanceBuffered(CancellationToken cancellationToken, bool allowRelease, out bool hasMore)
@@ -1033,12 +593,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
     public ValueTask DisposeAsync()
     {
-        if (disposed)
+        if (Volatile.Read(ref disposed))
         {
             return default;
         }
 
-        disposed = true;
+        Volatile.Write(ref disposed, true);
         completed = true;
         hasDeferredResult = false;
         deferredResult = false;

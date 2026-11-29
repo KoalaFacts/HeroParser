@@ -1042,81 +1042,120 @@ public class FixedWidthPipeReaderParsingTests
     public async Task FixedWidthPipeReader_Latin1WithNonAsciiComment_MatchesDecodingWithoutComment()
     {
         var ct = TestContext.Current.CancellationToken;
-        byte[] bomPayload = [0xEF, 0xBB, 0xBF, 0xE9, (byte)'\n'];
+        byte[] latin1Payload = [0xE9, (byte)'\n'];
 
-        var withoutComment = new List<string?>();
-        {
-            var pipe = new Pipe();
-            await pipe.Writer.WriteAsync(bomPayload, ct);
-            await pipe.Writer.CompleteAsync();
-
-            await foreach (var record in FixedWidth.Read<GeneratedSplitUtf8Record>()
-                .WithEncoding(Encoding.Latin1)
-                .FromPipeReaderAsync(pipe.Reader, ct)
-                .WithCancellation(ct))
-            {
-                withoutComment.Add(record.Name);
-            }
-        }
-
-        var withNonAsciiComment = new List<string?>();
-        {
-            var pipe = new Pipe();
-            await pipe.Writer.WriteAsync(bomPayload, ct);
-            await pipe.Writer.CompleteAsync();
-
-            await foreach (var record in FixedWidth.Read<GeneratedSplitUtf8Record>()
-                .WithEncoding(Encoding.Latin1)
-                .WithCommentCharacter('ø')
-                .FromPipeReaderAsync(pipe.Reader, ct)
-                .WithCancellation(ct))
-            {
-                withNonAsciiComment.Add(record.Name);
-            }
-        }
+        var withoutComment = await ReadNamesAsync(latin1Payload, commentChar: null, ct);
+        var withNonAsciiComment = await ReadNamesAsync(latin1Payload, commentChar: 'ø', ct);
 
         Assert.Equal(["é"], withoutComment);
         Assert.Equal(withoutComment, withNonAsciiComment);
 
-        // Encoded Latin-1 comment lines ('ø' = 0xF8) must be skipped cleanly without corrupting data rows.
-        byte[] commentedPayload = [0xF8, (byte)'A', (byte)'\n', 0xE9, (byte)'\n'];
+        // UTF-8 BOM-prefixed input with Encoding.Latin1 must switch to UTF-8 for named-header validation and rows,
+        // matching FromStreamAsync both with and without non-ASCII comment filtering.
+        byte[] bomNamedHeaderPayload = [0xEF, 0xBB, 0xBF, .. Encoding.UTF8.GetBytes("é\nødrop\nAB\n")];
+        var headerBuilder = FixedWidth.Read<GeneratedPipeNameRecord>()
+            .WithEncoding(Encoding.Latin1)
+            .WithCommentCharacter('ø')
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(2).WithHeaderName("é"));
+
+        var streamHeaderRows = new List<string?>();
+        await using (var ms = new MemoryStream(bomNamedHeaderPayload, writable: false))
+        {
+            await foreach (var record in headerBuilder.FromStreamAsync(ms, ct).WithCancellation(ct))
+            {
+                streamHeaderRows.Add(record.Name);
+            }
+        }
+
+        var pipeHeaderRows = new List<string?>();
         {
             var pipe = new Pipe();
-            await pipe.Writer.WriteAsync(commentedPayload, ct);
+            await pipe.Writer.WriteAsync(bomNamedHeaderPayload, ct);
             await pipe.Writer.CompleteAsync();
 
-            var rows = new List<string?>();
-            await foreach (var record in FixedWidth.Read<GeneratedSplitUtf8Record>()
-                .WithEncoding(Encoding.Latin1)
-                .WithCommentCharacter('ø')
-                .FromPipeReaderAsync(pipe.Reader, ct)
-                .WithCancellation(ct))
+            await foreach (var record in headerBuilder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
             {
-                rows.Add(record.Name);
+                pipeHeaderRows.Add(record.Name);
             }
-
-            Assert.Equal(["é"], rows);
         }
+
+        Assert.Equal(["AB"], streamHeaderRows);
+        Assert.Equal(streamHeaderRows, pipeHeaderRows);
+
+        // Encoded Latin-1 comment lines ('ø' = 0xF8) must be skipped cleanly without corrupting data rows.
+        byte[] commentedPayload = [0xF8, (byte)'A', (byte)'\n', 0xE9, (byte)'\n'];
+        Assert.Equal(["é"], await ReadNamesAsync(commentedPayload, commentChar: 'ø', ct));
 
         // An unencodable comment marker ('中') must not falsely match Latin-1 replacement byte '?'.
         byte[] questionPayload = [(byte)'?', (byte)'\n', 0xE9, (byte)'\n'];
+        Assert.Equal(["?", "é"], await ReadNamesAsync(questionPayload, commentChar: '中', ct));
+
+        static async Task<List<string?>> ReadNamesAsync(byte[] data, char? commentChar, CancellationToken token)
         {
+            var builder = FixedWidth.Read<GeneratedSplitUtf8Record>().WithEncoding(Encoding.Latin1);
+            if (commentChar.HasValue)
+            {
+                builder = builder.WithCommentCharacter(commentChar.Value);
+            }
+
             var pipe = new Pipe();
-            await pipe.Writer.WriteAsync(questionPayload, ct);
+            await pipe.Writer.WriteAsync(data, token);
             await pipe.Writer.CompleteAsync();
 
             var rows = new List<string?>();
-            await foreach (var record in FixedWidth.Read<GeneratedSplitUtf8Record>()
-                .WithEncoding(Encoding.Latin1)
-                .WithCommentCharacter('中')
-                .FromPipeReaderAsync(pipe.Reader, ct)
-                .WithCancellation(ct))
+            await foreach (var record in builder.FromPipeReaderAsync(pipe.Reader, token).WithCancellation(token))
             {
                 rows.Add(record.Name);
             }
 
-            Assert.Equal(["?", "é"], rows);
+            return rows;
         }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_RebuiltTailSegmentsAcrossSplitUtf32Bom_StripsBomOnce()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var pipe = new RebuiltTailSplitUtf32BomPipeReader();
+        var options = new FixedWidthReadOptions { RecordLength = 4 };
+
+        var records = new List<GeneratedSplitUtf8Record>();
+        await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedSplitUtf8Record>(
+            pipe,
+            options,
+            Encoding.UTF32,
+            cancellationToken: ct).WithCancellation(ct))
+        {
+            records.Add(record);
+        }
+
+        Assert.Equal("A", Assert.Single(records).Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_BufferedCommentDecoderThrowsOperationCanceled_SurfacesCancellationNotArgumentOutOfRange()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = [(byte)'A', (byte)'B', (byte)'\n', 0x80, (byte)'X', (byte)'\n'];
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(payload, ct);
+        await pipe.Writer.CompleteAsync();
+
+        await using var enumerator = FixedWidth.Read<GeneratedPipeNameRecord>()
+            .WithEncoding(new ThrowingCommentDecoderEncoding())
+            .WithCommentCharacter('中')
+            .FromPipeReaderAsync(pipe.Reader, ct)
+            .GetAsyncEnumerator(ct);
+
+        Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("AB", enumerator.Current.Name);
+
+        // Second row stays on the buffered fast path; uncanceled OCE from comment decoding must surface directly.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
     }
 
     [Fact(Timeout = 15_000)]
@@ -1535,6 +1574,102 @@ public class FixedWidthPipeReaderParsingTests
         }
 
         public override int GetMaxByteCount(int charCount) => charCount * 2;
+        public override int GetMaxCharCount(int byteCount) => byteCount;
+    }
+
+    private sealed class RebuiltTailSplitUtf32BomPipeReader : PipeReader
+    {
+        private readonly MutableSegment head = new([0xFF], 0);
+        private int readCount;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            readCount++;
+            if (readCount == 1)
+            {
+                var seg2 = new MutableSegment([0xFE], 1);
+                head.SetNext(seg2);
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, seg2, 1), isCanceled: false, isCompleted: false));
+            }
+
+            var tail = new MutableSegment([0xFE, 0x00, 0x00, (byte)'A', 0x00, 0x00, 0x00], 1);
+            head.SetNext(tail);
+            return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length), isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        private sealed class MutableSegment : ReadOnlySequenceSegment<byte>
+        {
+            public MutableSegment(byte[] memory, long runningIndex)
+            {
+                Memory = memory;
+                RunningIndex = runningIndex;
+            }
+
+            public void SetNext(ReadOnlySequenceSegment<byte> next) => Next = next;
+        }
+    }
+
+    private sealed class ThrowingCommentDecoderEncoding : Encoding
+    {
+        public override int GetByteCount(char[] chars, int index, int count)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                if (chars[index + i] > 0x7F)
+                {
+                    throw new NotSupportedException();
+                }
+            }
+
+            return count;
+        }
+
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+        {
+            for (int i = 0; i < charCount; i++)
+            {
+                char ch = chars[charIndex + i];
+                if (ch > 0x7F)
+                {
+                    throw new NotSupportedException();
+                }
+
+                bytes[byteIndex + i] = (byte)ch;
+            }
+
+            return charCount;
+        }
+
+        public override int GetCharCount(byte[] bytes, int index, int count) => count;
+
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+        {
+            for (int i = 0; i < byteCount; i++)
+            {
+                byte b = bytes[byteIndex + i];
+                if (b >= 0x80)
+                {
+                    throw new OperationCanceledException("decoder-canceled");
+                }
+
+                chars[charIndex + i] = (char)b;
+            }
+
+            return byteCount;
+        }
+
+        public override int GetMaxByteCount(int charCount) => charCount;
         public override int GetMaxCharCount(int byteCount) => byteCount;
     }
 }

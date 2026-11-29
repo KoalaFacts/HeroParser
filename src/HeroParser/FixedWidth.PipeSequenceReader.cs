@@ -28,8 +28,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private bool lastMoveNextAbortedForRetry;
     private bool bomProcessed;
     private int nonUtf8BomMatched;
-    private SequencePosition nonUtf8BomStartPosition;
-    private SequencePosition nonUtf8BomResumePosition;
 
     internal bool Utf8BomDetected { get; private set; }
     private bool hasCurrent;
@@ -180,8 +178,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         bool isCompleted,
         byte[] bom,
         ref int bomMatched,
-        ref SequencePosition bomStartPos,
-        ref SequencePosition bomResumePos,
         ref bool bomProcessed)
     {
         if (bomProcessed)
@@ -189,25 +185,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return true;
         }
 
-        SequenceReader<byte> probe;
-        int startIndex;
-        if (bomMatched > 0 && buffer.Start.Equals(bomStartPos))
+        var probe = new SequenceReader<byte>(buffer);
+        long advance = Math.Min(bomMatched, buffer.Length);
+        if (advance > 0)
         {
-            probe = new SequenceReader<byte>(buffer.Slice(bomResumePos));
-            startIndex = bomMatched;
-        }
-        else
-        {
-            probe = new SequenceReader<byte>(buffer);
-            long advance = Math.Min(bomMatched, buffer.Length);
-            if (advance > 0)
-            {
-                probe.Advance(advance);
-            }
-
-            startIndex = (int)advance;
+            probe.Advance(advance);
         }
 
+        int startIndex = (int)advance;
         for (int i = startIndex; i < bom.Length; i++)
         {
             if (!probe.TryRead(out byte b))
@@ -215,29 +200,21 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 if (!isCompleted)
                 {
                     bomMatched = i;
-                    bomStartPos = buffer.Start;
-                    bomResumePos = probe.Position;
                     return false;
                 }
 
-                bomStartPos = default;
-                bomResumePos = default;
                 bomProcessed = true;
                 return true;
             }
 
             if (b != bom[i])
             {
-                bomStartPos = default;
-                bomResumePos = default;
                 bomProcessed = true;
                 return true;
             }
         }
 
         buffer = buffer.Slice(probe.Position);
-        bomStartPos = default;
-        bomResumePos = default;
         bomProcessed = true;
         return true;
     }
@@ -309,7 +286,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             }
             catch (OperationCanceledException oce)
             {
-                return ValueTask.FromCanceled<bool>(oce.CancellationToken.CanBeCanceled ? oce.CancellationToken : cancellationToken);
+                return FromCanceledException(oce);
             }
             catch (FixedWidthException ex)
             {
@@ -434,8 +411,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 result.IsCompleted,
                 nonUtf8Bom,
                 ref nonUtf8BomMatched,
-                ref nonUtf8BomStartPosition,
-                ref nonUtf8BomResumePosition,
                 ref bomProcessed))
             {
                 reader.AdvanceTo(buffer.Start, buffer.End);
@@ -765,7 +740,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private bool StartsWithComment(ReadOnlySequence<byte> rowData, char commentChar)
     {
-        if (commentPrefix is null)
+        if (commentPrefix is null || (Utf8BomDetected && nonUtf8Bom is null))
         {
             return new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
         }
@@ -917,8 +892,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         try
         {
             abandonedPendingRead = null;
-            nonUtf8BomStartPosition = default;
-            nonUtf8BomResumePosition = default;
             ExceptionDispatchInfo? releaseFailure = null;
             if (hasBufferedRead)
             {

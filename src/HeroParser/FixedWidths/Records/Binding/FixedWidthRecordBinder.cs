@@ -375,7 +375,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
 
     internal static Encoding ResolveEffectivePipeEncoding(Encoding encoding, bool utf8BomDetected)
     {
-        if (!utf8BomDetected || !Utf8SpanParser.IsUtf8Encoding(encoding))
+        if (!utf8BomDetected)
         {
             return encoding;
         }

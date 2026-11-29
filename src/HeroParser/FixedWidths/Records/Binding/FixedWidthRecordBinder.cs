@@ -6,6 +6,7 @@ using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Unicode;
 using HeroParser.FixedWidths;
 using HeroParser.FixedWidths.Records;
 using HeroParser.FixedWidths.Streaming;
@@ -372,6 +373,11 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
         });
     }
 
+    internal static Encoding ResolveEffectivePipeEncoding(Encoding encoding, bool utf8BomDetected)
+        => utf8BomDetected && Utf8SpanParser.IsUtf8Encoding(encoding) && encoding.Preamble.Length == 0
+            ? Encoding.UTF8
+            : encoding;
+
     /// <summary>
     /// Binds records from pipe-backed fixed-width rows asynchronously.
     /// </summary>
@@ -389,12 +395,13 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
     {
         if (errorHandler is null &&
             customConverters is null &&
-            Utf8SpanParser.SupportsDirectUtf8Bytes(encoding) &&
+            Utf8SpanParser.IsUtf8Encoding(encoding) &&
             FixedWidthRecordBinderFactory.TryCreateGeneratedByteBinder<T>(culture, nullValues, out var generatedByteBinder))
         {
             await foreach (var record in BindAsync(
                 reader,
                 generatedByteBinder!,
+                encoding,
                 progress,
                 progressIntervalRows,
                 cancellationToken).ConfigureAwait(false))
@@ -433,12 +440,14 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
     internal static async IAsyncEnumerable<T> BindAsync(
         FixedWidthPipeSequenceReader reader,
         IFixedWidthByteSourceBinder<T> binder,
+        Encoding encoding,
         IProgress<FixedWidthProgress>? progress = null,
         int progressIntervalRows = 1000,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(binder);
+        ArgumentNullException.ThrowIfNull(encoding);
 
         int recordsProcessed = 0;
         byte[]? contiguousRowBuffer = null;
@@ -449,11 +458,18 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var row = reader.Current;
+                var effectiveEncoding = ResolveEffectivePipeEncoding(encoding, reader.Utf8BomDetected);
+                bool validateUtf8Fallback = !Utf8SpanParser.SupportsDirectUtf8Bytes(effectiveEncoding);
 
                 bool bound;
                 T record;
                 if (row.TryGetContiguousRow(out var contiguousRow))
                 {
+                    if (validateUtf8Fallback && !Utf8.IsValid(contiguousRow.RawRecord))
+                    {
+                        _ = effectiveEncoding.GetCharCount(contiguousRow.RawRecord);
+                    }
+
                     bound = binder.TryBind(contiguousRow, out record, errors: null);
                 }
                 else
@@ -471,7 +487,13 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     }
 
                     row.CopyTo(contiguousRowBuffer);
-                    bound = binder.TryBind(row.CreateContiguousRow(contiguousRowBuffer.AsSpan(0, rowLength)), out record, errors: null);
+                    var rawSpan = contiguousRowBuffer.AsSpan(0, rowLength);
+                    if (validateUtf8Fallback && !Utf8.IsValid(rawSpan))
+                    {
+                        _ = effectiveEncoding.GetCharCount(rawSpan);
+                    }
+
+                    bound = binder.TryBind(row.CreateContiguousRow(rawSpan), out record, errors: null);
                 }
 
                 recordsProcessed++;
@@ -522,11 +544,12 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
         ArgumentNullException.ThrowIfNull(binder);
         ArgumentNullException.ThrowIfNull(encoding);
 
-        if (Utf8SpanParser.SupportsDirectUtf8Bytes(encoding) && binder is IFixedWidthByteSourceBinder<T> byteBinder)
+        if (Utf8SpanParser.IsUtf8Encoding(encoding) && binder is IFixedWidthByteSourceBinder<T> byteBinder)
         {
             await foreach (var record in BindAsync(
                 reader,
                 byteBinder,
+                encoding,
                 progress,
                 progressIntervalRows,
                 cancellationToken).ConfigureAwait(false))
@@ -571,7 +594,8 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     rawRecord = contiguousRowBuffer.AsSpan(0, rowLength);
                 }
 
-                int charCount = encoding.GetCharCount(rawRecord);
+                var effectiveEncoding = ResolveEffectivePipeEncoding(encoding, reader.Utf8BomDetected);
+                int charCount = effectiveEncoding.GetCharCount(rawRecord);
                 if (decodedBuffer is null || decodedBuffer.Length < charCount)
                 {
                     if (decodedBuffer is { } oldDecoded)
@@ -583,7 +607,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     decodedBuffer = ArrayPool<char>.Shared.Rent(charCount);
                 }
 
-                int charsWritten = encoding.GetChars(rawRecord, decodedBuffer);
+                int charsWritten = effectiveEncoding.GetChars(rawRecord, decodedBuffer);
                 var decodedRow = new FixedWidthCharSpanRow(
                     decodedBuffer.AsSpan(0, charsWritten),
                     row.RecordNumber,

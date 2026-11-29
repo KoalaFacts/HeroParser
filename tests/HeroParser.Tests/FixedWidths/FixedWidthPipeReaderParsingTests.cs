@@ -1,0 +1,663 @@
+using System.Buffers;
+using System.IO.Pipelines;
+using System.Text;
+using HeroParser.FixedWidths;
+using Xunit;
+
+namespace HeroParser.Tests.FixedWidths;
+
+/// <summary>
+/// Parsing, header validation, padding, and encoding tests for fixed-width <see cref="PipeReader"/> readers.
+/// </summary>
+public class FixedWidthPipeReaderParsingTests
+{
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_TypedBuilder_ValidatesHeaderNamesLikeSyncAndStream()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var fixedBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithRecordLength(4)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        var syncEx = Assert.Throws<InvalidOperationException>(() => fixedBuilder.FromText("OopsJOHN"));
+        var badPipe = new Pipe();
+        await badPipe.Writer.WriteAsync("OopsJOHN"u8.ToArray(), ct);
+        await badPipe.Writer.CompleteAsync();
+        var pipeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in fixedBuilder.FromPipeReaderAsync(badPipe.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
+        Assert.Equal(syncEx.Message, pipeEx.Message);
+
+        var goodPipe = new Pipe();
+        await goodPipe.Writer.WriteAsync("NameJOHN"u8.ToArray(), ct);
+        await goodPipe.Writer.CompleteAsync();
+        var goodRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in fixedBuilder.FromPipeReaderAsync(goodPipe.Reader, ct).WithCancellation(ct))
+        {
+            goodRecords.Add(item);
+        }
+
+        var singleFixed = Assert.Single(goodRecords);
+        Assert.Equal("JOHN", singleFixed.Name);
+
+        var blankLineBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithHeader()
+            .SkipEmptyLines()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        var blankPipe = new Pipe();
+        await blankPipe.Writer.WriteAsync("\nName\nJOHN\n"u8.ToArray(), ct);
+        await blankPipe.Writer.CompleteAsync();
+        var blankRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in blankLineBuilder.FromPipeReaderAsync(blankPipe.Reader, ct).WithCancellation(ct))
+        {
+            blankRecords.Add(item);
+        }
+
+        var singleBlank = Assert.Single(blankRecords);
+        Assert.Equal("JOHN", singleBlank.Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_FixedLengthMaxRecordCountWithTrailingPartial_ThrowsTooManyRecords()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync("ABC"u8.ToArray(), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var options = new FixedWidthReadOptions { RecordLength = 2, MaxRecordCount = 1 };
+        await using var enumerator = FixedWidth.ReadFromPipeReaderAsync(pipe.Reader, options, ct).GetAsyncEnumerator(ct);
+        Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("AB", Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+
+        var ex = await Assert.ThrowsAsync<FixedWidthException>(async () =>
+            await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal(FixedWidthErrorCode.TooManyRecords, ex.ErrorCode);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_TypedBuilder_Utf8HeaderValidationUsesByteOffsets()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var utf8Builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(2).Length(4).WithHeaderName("Name"));
+
+        var validPipe = new Pipe();
+        await validPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes("éName\néJOHN\n"), ct);
+        await validPipe.Writer.CompleteAsync();
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in utf8Builder.FromPipeReaderAsync(validPipe.Reader, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        var single = Assert.Single(records);
+        Assert.Equal("JOHN", single.Name);
+
+        var badPipe = new Pipe();
+        await badPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes("éOops\néJOHN\n"), ct);
+        await badPipe.Writer.CompleteAsync();
+        var badEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        {
+            await foreach (var _ in utf8Builder.FromPipeReaderAsync(badPipe.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
+        Assert.Contains("expected 'Name' but found 'Oops'", badEx.Message, StringComparison.Ordinal);
+
+        var latin1Builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(Encoding.Latin1)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(1).Length(4).WithHeaderName("Name"));
+
+        var latin1Pipe = new Pipe();
+        await latin1Pipe.Writer.WriteAsync(Encoding.Latin1.GetBytes("éName\néJOHN\n"), ct);
+        await latin1Pipe.Writer.CompleteAsync();
+        var latin1Records = new List<PipeHeaderRecord>();
+        await foreach (var item in latin1Builder.FromPipeReaderAsync(latin1Pipe.Reader, ct).WithCancellation(ct))
+        {
+            latin1Records.Add(item);
+        }
+
+        var singleLatin1 = Assert.Single(latin1Records);
+        Assert.Equal("JOHN", singleLatin1.Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_TypedBuilder_HeaderValidationHonorsCenterNoneAndMaxLength()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var builder = FixedWidth.Read<MultiFieldHeaderRecord>()
+            .WithHeader()
+            .AllowShortRows()
+            .Map(x => x.CenterField, f => f.Start(0).Length(6).Alignment(FieldAlignment.Center).WithHeaderName("Name"))
+            .Map(x => x.NoneField, f => f.Start(6).Length(6).Alignment(FieldAlignment.None).WithHeaderName("Code  "))
+            .Map(x => x.TailField, f => f.Start(12).Length(int.MaxValue - 12).WithHeaderName("Tail"));
+
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(" Name Code  Tail\n JOHN A1    X\n"u8.ToArray(), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var records = new List<MultiFieldHeaderRecord>();
+        await foreach (var item in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        var single = Assert.Single(records);
+        Assert.Equal("JOHN", single.CenterField);
+        Assert.Equal("A1    ", single.NoneField);
+        Assert.Equal("X", single.TailField);
+
+        var rangeOverflowBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithHeader()
+            .AllowShortRows()
+            .Map(x => x.Name, f => f.Start(1).Length(int.MaxValue).WithHeaderName("Name"));
+
+        var rangePipe = new Pipe();
+        await rangePipe.Writer.WriteAsync(" Name\n JOHN\n"u8.ToArray(), ct);
+        await rangePipe.Writer.CompleteAsync();
+        await Assert.ThrowsAsync<FixedWidthException>(async () =>
+        {
+            await foreach (var _ in rangeOverflowBuilder.FromPipeReaderAsync(rangePipe.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_NamedHeaderOnEmptyOrSkippedEofPipe_DoesNotReadAfterEof()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var emptyBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        var emptyPipe = new SingleEofPipeReader([]);
+        var emptyRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in emptyBuilder.FromPipeReaderAsync(emptyPipe, ct).WithCancellation(ct))
+        {
+            emptyRecords.Add(item);
+        }
+
+        Assert.Empty(emptyRecords);
+        Assert.Equal(1, emptyPipe.ReadCalls);
+
+        var skipBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .SkipRows(1)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        var skippedPipe = new SingleEofPipeReader("SKIP\n"u8.ToArray());
+        var skippedRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in skipBuilder.FromPipeReaderAsync(skippedPipe, ct).WithCancellation(ct))
+        {
+            skippedRecords.Add(item);
+        }
+
+        Assert.Empty(skippedRecords);
+        Assert.Equal(1, skippedPipe.ReadCalls);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_TypedBuilder_Utf16LeAndUtf16Be_PreserveLineEndingsAndHeaders()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        foreach (var encoding in new[] { Encoding.Unicode, Encoding.BigEndianUnicode })
+        {
+            var builder = FixedWidth.Read<PipeHeaderRecord>()
+                .WithEncoding(encoding)
+                .WithHeader()
+                .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(encoding.GetBytes("Name\r\nJohn\r\n"), ct);
+            await pipe.Writer.CompleteAsync();
+
+            var records = new List<PipeHeaderRecord>();
+            await foreach (var item in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+            {
+                records.Add(item);
+            }
+
+            var single = Assert.Single(records);
+            Assert.Equal("John", single.Name);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_TypedBuilder_Utf8MultibytePadChar_TrimsHeaderAndDataConsistently()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(3).PadChar('é').WithHeaderName("A"));
+
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(Encoding.UTF8.GetBytes("Aé\nBé\n"), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        var single = Assert.Single(records);
+        Assert.Equal("B", single.Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_Utf16Fallback_CompletesPipeAsyncEvenWithCachedLeaveOpenStreamAndBackpressure()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+        ValueTask<FlushResult> pausedFlush = pipe.Writer.WriteAsync(new byte[32], ct);
+        Assert.False(pausedFlush.IsCompleted);
+
+        // Cache the internal leaveOpen adapter first to ensure fallback does not rely on adapter disposal to complete the pipe.
+        using Stream cachedStream = pipe.Reader.AsStream(leaveOpen: true);
+
+        using var preCanceledCts = new CancellationTokenSource();
+        await preCanceledCts.CancelAsync();
+
+        try
+        {
+            var builder = FixedWidth.Read<PipeHeaderRecord>()
+                .WithEncoding(Encoding.Unicode)
+                .WithHeader()
+                .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            {
+                await foreach (var _ in builder.FromPipeReaderAsync(pipe.Reader, preCanceledCts.Token))
+                {
+                }
+            });
+
+            FlushResult flushResult = await pausedFlush.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(flushResult.IsCanceled);
+        }
+        finally
+        {
+            await pipe.Writer.CompleteAsync();
+        }
+
+        var trackingPipe = new TrackingAsyncCompletePipeReader(Encoding.Unicode.GetBytes("JOHN\r\n"));
+        var trackingBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(Encoding.Unicode)
+            .Map(x => x.Name, f => f.Start(0).Length(4));
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in trackingBuilder.FromPipeReaderAsync(trackingPipe, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        var single = Assert.Single(records);
+        Assert.Equal("JOHN", single.Name);
+        Assert.Equal(1, trackingPipe.CompleteAsyncCalls);
+        Assert.Equal(0, trackingPipe.CompleteSyncCalls);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_Latin1NonAsciiCommentCharacter_SkipsCommentsLikeStream()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(Encoding.Latin1)
+            .WithCommentCharacter('é')
+            .Map(x => x.Name, f => f.Start(0).Length(4));
+
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(Encoding.Latin1.GetBytes("ébad\nGOOD\n"), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        var single = Assert.Single(records);
+        Assert.Equal("GOOD", single.Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_StrictUtf8Encoding_ThrowsDecoderFallbackExceptionOnInvalidDataByte()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        var builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(strictUtf8)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(4).WithHeaderName("Name"));
+
+        var pipe = new Pipe();
+        byte[] payload = [(byte)'N', (byte)'a', (byte)'m', (byte)'e', (byte)'\n', 0xFF, (byte)'A', (byte)'B', (byte)'C', (byte)'\n'];
+        await pipe.Writer.WriteAsync(payload, ct);
+        await pipe.Writer.CompleteAsync();
+
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+        {
+            await foreach (var _ in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_StrictUtf8Encoding_ValidMultibytePreservesByteOffsetsAndHeaders()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
+        var dataBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(strictUtf8)
+            .Map(x => x.Name, f => f.Start(2).Length(2));
+
+        var dataPipe = new Pipe();
+        await dataPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes("éABX\n"), ct);
+        await dataPipe.Writer.CompleteAsync();
+
+        var dataRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in dataBuilder.FromPipeReaderAsync(dataPipe.Reader, ct).WithCancellation(ct))
+        {
+            dataRecords.Add(item);
+        }
+
+        Assert.Equal("AB", Assert.Single(dataRecords).Name);
+
+        var headerBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(strictUtf8)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(2).Length(2).WithHeaderName("H1"));
+
+        var headerPipe = new Pipe();
+        await headerPipe.Writer.WriteAsync(Encoding.UTF8.GetBytes("éH1X\néABX\n"), ct);
+        await headerPipe.Writer.CompleteAsync();
+
+        var headerRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in headerBuilder.FromPipeReaderAsync(headerPipe.Reader, ct).WithCancellation(ct))
+        {
+            headerRecords.Add(item);
+        }
+
+        Assert.Equal("AB", Assert.Single(headerRecords).Name);
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_StrictUtf8Encoding_InvalidUnmappedHeaderByteThrowsDecoderFallbackException()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        var builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(strictUtf8)
+            .WithHeader()
+            .Map(x => x.Name, f => f.Start(0).Length(2).WithHeaderName("H1"));
+
+        var pipe = new Pipe();
+        byte[] payload = [(byte)'H', (byte)'1', 0xFF, (byte)'\n', (byte)'O', (byte)'K', (byte)'\n'];
+        await pipe.Writer.WriteAsync(payload, ct);
+        await pipe.Writer.CompleteAsync();
+
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+        {
+            await foreach (var _ in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_StrictUtf8Bom_MatchesFromStreamAsyncFallbackBehavior()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = [0xEF, 0xBB, 0xBF, 0xFF, (byte)'\n'];
+
+        var bomlessStrict = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        var bomlessBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(bomlessStrict)
+            .Map(x => x.Name, f => f.Start(0).Length(1));
+
+        await using var streamForBomless = new MemoryStream(payload);
+        var streamRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in bomlessBuilder.FromStreamAsync(streamForBomless, ct).WithCancellation(ct))
+        {
+            streamRecords.Add(item);
+        }
+
+        var pipeForBomless = new Pipe();
+        await pipeForBomless.Writer.WriteAsync(payload, ct);
+        await pipeForBomless.Writer.CompleteAsync();
+        var pipeRecords = new List<PipeHeaderRecord>();
+        await foreach (var item in bomlessBuilder.FromPipeReaderAsync(pipeForBomless.Reader, ct).WithCancellation(ct))
+        {
+            pipeRecords.Add(item);
+        }
+
+        Assert.Equal("\uFFFD", Assert.Single(streamRecords).Name);
+        Assert.Equal(Assert.Single(streamRecords).Name, Assert.Single(pipeRecords).Name);
+
+        var bomStrict = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true, throwOnInvalidBytes: true);
+        var bomStrictBuilder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(bomStrict)
+            .Map(x => x.Name, f => f.Start(0).Length(1));
+
+        await using var streamForBomStrict = new MemoryStream(payload);
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+        {
+            await foreach (var _ in bomStrictBuilder.FromStreamAsync(streamForBomStrict, ct).WithCancellation(ct))
+            {
+            }
+        });
+
+        var pipeForBomStrict = new Pipe();
+        await pipeForBomStrict.Writer.WriteAsync(payload, ct);
+        await pipeForBomStrict.Writer.CompleteAsync();
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+        {
+            await foreach (var _ in bomStrictBuilder.FromPipeReaderAsync(pipeForBomStrict.Reader, ct).WithCancellation(ct))
+            {
+            }
+        });
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_FixedLengthWithNonAsciiCommentAndMultibyteEncoding_PreservesByteFraming()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var mbcsEncoding = new TwoByteNonAsciiTestEncoding();
+        var builder = FixedWidth.Read<PipeHeaderRecord>()
+            .WithEncoding(mbcsEncoding)
+            .WithRecordLength(4)
+            .WithCommentCharacter('é')
+            .Map(x => x.Name, f => f.Start(0).Length(3));
+
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(mbcsEncoding.GetBytes("あABあCD"), ct);
+        await pipe.Writer.CompleteAsync();
+
+        var records = new List<PipeHeaderRecord>();
+        await foreach (var item in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        Assert.Equal(["あAB", "あCD"], records.Select(r => r.Name).ToArray());
+    }
+
+    private sealed class PipeHeaderRecord
+    {
+        public string? Name { get; set; }
+    }
+
+    private sealed class MultiFieldHeaderRecord
+    {
+        public string? CenterField { get; set; }
+        public string? NoneField { get; set; }
+        public string? TailField { get; set; }
+    }
+
+    private sealed class SingleEofPipeReader(byte[] payload) : PipeReader
+    {
+        public int ReadCalls { get; private set; }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (++ReadCalls > 1)
+            {
+                throw new InvalidOperationException("PipeReader read after EOF.");
+            }
+
+            return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+    }
+
+    private sealed class TrackingAsyncCompletePipeReader(byte[] payload) : PipeReader
+    {
+        private bool served;
+        private int completeSyncCalls;
+        private int completeAsyncCalls;
+
+        public int CompleteSyncCalls => Volatile.Read(ref completeSyncCalls);
+        public int CompleteAsyncCalls => Volatile.Read(ref completeAsyncCalls);
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!served)
+            {
+                served = true;
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) => Interlocked.Increment(ref completeSyncCalls);
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            Interlocked.Increment(ref completeAsyncCalls);
+            return default;
+        }
+    }
+
+    /// <summary>
+    /// Minimal ASCII-newline-compatible multibyte encoding mapping 'あ' to 2 bytes [0x82, 0xA0]
+    /// and ASCII characters 1:1 to verify fixed-length byte framing without external code-page registration.
+    /// </summary>
+    private sealed class TwoByteNonAsciiTestEncoding : Encoding
+    {
+        public override int GetByteCount(char[] chars, int index, int count)
+        {
+            int bytes = 0;
+            for (int i = 0; i < count; i++)
+            {
+                bytes += chars[index + i] == 'あ' ? 2 : 1;
+            }
+
+            return bytes;
+        }
+
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+        {
+            int written = 0;
+            for (int i = 0; i < charCount; i++)
+            {
+                char ch = chars[charIndex + i];
+                if (ch == 'あ')
+                {
+                    bytes[byteIndex + written++] = 0x82;
+                    bytes[byteIndex + written++] = 0xA0;
+                }
+                else
+                {
+                    bytes[byteIndex + written++] = checked((byte)ch);
+                }
+            }
+
+            return written;
+        }
+
+        public override int GetCharCount(byte[] bytes, int index, int count)
+        {
+            int chars = 0;
+            for (int i = 0; i < count; i++)
+            {
+                if (bytes[index + i] == 0x82 && i + 1 < count && bytes[index + i + 1] == 0xA0)
+                {
+                    i++;
+                }
+
+                chars++;
+            }
+
+            return chars;
+        }
+
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+        {
+            int written = 0;
+            for (int i = 0; i < byteCount; i++)
+            {
+                byte b = bytes[byteIndex + i];
+                if (b == 0x82 && i + 1 < byteCount && bytes[byteIndex + i + 1] == 0xA0)
+                {
+                    chars[charIndex + written++] = 'あ';
+                    i++;
+                }
+                else
+                {
+                    chars[charIndex + written++] = (char)b;
+                }
+            }
+
+            return written;
+        }
+
+        public override int GetMaxByteCount(int charCount) => charCount * 2;
+        public override int GetMaxCharCount(int byteCount) => byteCount;
+    }
+}

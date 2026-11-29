@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq.Expressions;
 using System.Reflection;
 using System.Text;
+using System.Text.Unicode;
 using HeroParser.FixedWidths.Records.Binding;
 using HeroParser.Internal;
 using HeroParser.SeparatedValues.Mapping;
@@ -64,7 +65,7 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
         bool caseSensitive)
     {
         ArgumentNullException.ThrowIfNull(encoding);
-        if (!Utf8SpanParser.SupportsDirectUtf8Bytes(encoding))
+        if (!Utf8SpanParser.IsUtf8Encoding(encoding))
         {
             if (headerSequence.IsEmpty)
             {
@@ -86,6 +87,35 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
             finally
             {
                 ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+            }
+        }
+
+        if (!Utf8SpanParser.SupportsDirectUtf8Bytes(encoding) && !headerSequence.IsEmpty)
+        {
+            if (headerSequence.IsSingleSegment)
+            {
+                if (!Utf8.IsValid(headerSequence.FirstSpan))
+                {
+                    _ = encoding.GetCharCount(headerSequence.FirstSpan);
+                }
+            }
+            else
+            {
+                int byteLength = checked((int)headerSequence.Length);
+                byte[] rented = ArrayPool<byte>.Shared.Rent(byteLength);
+                try
+                {
+                    headerSequence.CopyTo(rented);
+                    ReadOnlySpan<byte> fullHeader = rented.AsSpan(0, byteLength);
+                    if (!Utf8.IsValid(fullHeader))
+                    {
+                        _ = encoding.GetCharCount(fullHeader);
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented, clearArray: false);
+                }
             }
         }
 

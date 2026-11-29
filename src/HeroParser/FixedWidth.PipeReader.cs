@@ -33,8 +33,9 @@ public static partial class FixedWidth
         return new FixedWidthPipeRowAsyncEnumerable(reader, options, cancellationToken);
     }
 
-    internal static bool TryProcessUtf8Bom(ref ReadOnlySequence<byte> buffer, bool isCompleted, ref bool bomProcessed)
+    internal static bool TryProcessUtf8Bom(ref ReadOnlySequence<byte> buffer, bool isCompleted, ref bool bomProcessed, out bool bomDetected)
     {
+        bomDetected = false;
         if (bomProcessed)
         {
             return true;
@@ -69,6 +70,7 @@ public static partial class FixedWidth
         if (prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF)
         {
             buffer = buffer.Slice(3);
+            bomDetected = true;
         }
 
         bomProcessed = true;

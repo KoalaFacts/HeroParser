@@ -21,6 +21,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
     private bool hasDeferredResult;
     private bool deferredResult;
     private bool bomProcessed;
+
+    internal bool Utf8BomDetected { get; private set; }
     private bool hasCurrent;
     private bool hasBufferedRead;
     private bool bufferedIsTrustedMemory;
@@ -228,11 +230,16 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         }
 
         var buffer = originalBuffer;
-        if (!FixedWidth.TryProcessUtf8Bom(ref buffer, result.IsCompleted, ref bomProcessed))
+        if (!FixedWidth.TryProcessUtf8Bom(ref buffer, result.IsCompleted, ref bomProcessed, out bool bomDetected))
         {
             reader.AdvanceTo(buffer.Start, buffer.End);
             previousUnreadBytes = buffer.Length;
             return;
+        }
+
+        if (bomDetected)
+        {
+            Utf8BomDetected = true;
         }
 
         bufferedData = buffer;
@@ -353,10 +360,31 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORTED, HANDOFF_REGISTERING);
+                    int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_REGISTERING);
                     if (failedState == HANDOFF_REGISTERING)
                     {
+                        try
+                        {
+                            if (!readAwaiter.IsCompleted)
+                            {
+                                owner.reader.CancelPendingRead();
+                            }
+
+                            if (readAwaiter.IsCompleted)
+                            {
+                                ReadResult drained = readAwaiter.GetResult();
+                                owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                            }
+                        }
+                        catch (Exception drainEx) when (drainEx is not StackOverflowException)
+                        {
+                            // Ignore drain failure and surface the original OnCompleted registration fault.
+                        }
+
+                        readAwaiter = default;
                         owner.pendingRead = null;
+                        cancellationToken = default;
+                        Volatile.Write(ref handoffState, HANDOFF_ABORTED);
                         result = false;
                         exception = ex;
                         return true;
@@ -490,7 +518,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         {
             try
             {
-                owner.reader.CancelPendingRead();
+                if (!readAwaiter.IsCompleted)
+                {
+                    owner.reader.CancelPendingRead();
+                }
+
                 if (readAwaiter.IsCompleted)
                 {
                     ReadResult drained = readAwaiter.GetResult();
@@ -519,7 +551,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         private void OnReadCompletedCore()
         {
             int entryState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-            if (entryState == HANDOFF_ABORTED)
+            if (entryState is HANDOFF_ABORTED or HANDOFF_ABORT_DRAINING)
             {
                 return;
             }

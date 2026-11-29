@@ -983,10 +983,31 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORTED, HANDOFF_REGISTERING);
+                    int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_REGISTERING);
                     if (failedState == HANDOFF_REGISTERING)
                     {
+                        try
+                        {
+                            if (!readAwaiter.IsCompleted)
+                            {
+                                owner.reader.CancelPendingRead();
+                            }
+
+                            if (readAwaiter.IsCompleted)
+                            {
+                                ReadResult drained = readAwaiter.GetResult();
+                                owner.reader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                            }
+                        }
+                        catch (Exception drainEx) when (drainEx is not StackOverflowException)
+                        {
+                            // Ignore drain failure and surface the original OnCompleted registration fault.
+                        }
+
+                        readAwaiter = default;
                         owner.pendingRead = null;
+                        cancellationToken = default;
+                        Volatile.Write(ref handoffState, HANDOFF_ABORTED);
                         result = false;
                         exception = ex;
                         return true;
@@ -1118,7 +1139,11 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         {
             try
             {
-                owner.reader.CancelPendingRead();
+                if (!readAwaiter.IsCompleted)
+                {
+                    owner.reader.CancelPendingRead();
+                }
+
                 if (readAwaiter.IsCompleted)
                 {
                     ReadResult drained = readAwaiter.GetResult();
@@ -1147,7 +1172,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         private void OnReadCompletedCore()
         {
             int entryState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-            if (entryState == HANDOFF_ABORTED)
+            if (entryState is HANDOFF_ABORTED or HANDOFF_ABORT_DRAINING)
             {
                 return;
             }
@@ -1350,7 +1375,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryMoveNextBorrowedRow(out CsvPipeRow row)
     {
-        if (!disposed && cursor is not null)
+        if (!disposed && !hasDeferredResult && cursor is not null)
         {
             hasCurrent = false;
             currentFromBatch = false;

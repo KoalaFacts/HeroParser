@@ -726,7 +726,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
 
         var options = GetOptions();
         if (!IsAsciiNewlineCompatible(encoding) ||
-            (options.CommentCharacter is { } commentChar && commentChar > 0x7F && !Utf8SpanParser.IsUtf8Encoding(encoding)))
+            (!options.RecordLength.HasValue && options.CommentCharacter is { } commentChar && commentChar > 0x7F && !Utf8SpanParser.IsUtf8Encoding(encoding)))
         {
             await using var pipeStream = reader.AsStream(leaveOpen: true);
             try
@@ -755,7 +755,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
                 && await sequenceReader.TryReadHeaderRowAsync(cancellationToken).ConfigureAwait(false)
                 ? inlineWrapper.BuildReadDescriptor(
                     sequenceReader.ConsumeCapturedHeaderRow(),
-                    encoding,
+                    FixedWidthRecordBinder<T>.ResolveEffectivePipeEncoding(encoding, sequenceReader.Utf8BomDetected),
                     options.CaseSensitiveHeaders)
                 : readMapSource.BuildReadDescriptor();
 

@@ -148,6 +148,11 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
             }
 
             ValueTask<bool> moveNextTask = sr.MoveNextAsync(cancellationToken);
+            if (!moveNextTask.IsCompleted)
+            {
+                return (pendingMoveNext ??= new PendingMoveNext(this)).Start(moveNextTask);
+            }
+
             if (moveNextTask.IsCompletedSuccessfully)
             {
                 if (!moveNextTask.Result)
@@ -160,12 +165,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                 return ValueTask.FromResult(true);
             }
 
-            if (moveNextTask.IsCompleted)
-            {
-                return moveNextTask;
-            }
-
-            return (pendingMoveNext ??= new PendingMoveNext(this)).Start(moveNextTask);
+            return moveNextTask;
         }
 
         private sealed class PendingMoveNext : IValueTaskSource<bool>
@@ -186,7 +186,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                 core.Reset();
                 moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
                 short token = core.Version;
-                moveNextAwaiter.UnsafeOnCompleted(onMoveNextCompleted);
+                moveNextAwaiter.OnCompleted(onMoveNextCompleted);
                 return new ValueTask<bool>(this, token);
             }
 
@@ -207,7 +207,7 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                     owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
                     core.SetResult(true);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     moveNextAwaiter = default;
                     core.SetException(ex);

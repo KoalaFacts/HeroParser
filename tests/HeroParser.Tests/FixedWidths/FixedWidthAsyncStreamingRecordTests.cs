@@ -518,6 +518,89 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_FragmentedPreambleWithOddBufferSize_PreservesLogicalReadSize()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] secondChunk = [0xBB, 0xBF, .. Encoding.UTF8.GetBytes("ALICE\n" + new string('B', 200))];
+        await using var multiChunk = new MultiChunkReadStream([0xEF], secondChunk);
+        var options = new FixedWidthReadOptions { MaxInputSize = 129 };
+
+        await using var reader = FixedWidth.CreateAsyncStreamReader(
+            multiChunk,
+            options,
+            Encoding.UTF8,
+            leaveOpen: true,
+            bufferSize: 129);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal("ALICE", reader.Current.RawRecord.ToString());
+        Assert.Equal(129, reader.BytesRead);
+
+        var ex = await Assert.ThrowsAsync<FixedWidthException>(async () => await reader.MoveNextAsync(ct));
+        Assert.Equal(FixedWidthErrorCode.InvalidOptions, ex.ErrorCode);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_AtBufferCap_PreservesIntactMultibyteWithStatelessDefaultDecoder()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] chunk1 = [.. Encoding.UTF8.GetBytes(new string('a', 4000) + "\n" + new string('b', 90))];
+        byte[] chunk2 = [.. Encoding.UTF8.GetBytes(new string('b', 100) + "é\n")];
+        await using var multiChunk = new MultiChunkReadStream(chunk1, chunk2);
+
+        await using var reader = new FixedWidthAsyncStreamReader(
+            multiChunk,
+            FixedWidthReadOptions.Default,
+            new DefaultDecoderUtf8Encoding(),
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 4096);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal(new string('a', 4000), reader.Current.RawRecord.ToString());
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal(new string('b', 190) + "é", reader.Current.RawRecord.ToString());
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CreateAsyncStreamReader_AtBufferCapOverflowAndSurrogatePair_ThrowsParseErrorAndPreservesFallbackException()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        byte[] exactFillPlusOne = [.. Encoding.UTF8.GetBytes(new string('a', 4096)), (byte)'x'];
+        using (var ms = new MemoryStream(exactFillPlusOne, writable: false))
+        await using (var reader = new FixedWidthAsyncStreamReader(
+            ms, FixedWidthReadOptions.Default, Encoding.UTF8, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096))
+        {
+            var ex = await Assert.ThrowsAsync<FixedWidthException>(async () => await reader.MoveNextAsync(ct));
+            Assert.Equal(FixedWidthErrorCode.ParseError, ex.ErrorCode);
+        }
+
+        byte[] surrogateAtLastSlot = [.. Encoding.UTF8.GetBytes(new string('a', 4095)), 0xF0, 0x9F, 0x98, 0x80];
+        using (var ms = new MemoryStream(surrogateAtLastSlot, writable: false))
+        await using (var reader = new FixedWidthAsyncStreamReader(
+            ms, FixedWidthReadOptions.Default, Encoding.UTF8, leaveOpen: true, initialBufferSize: 128, maxBufferSize: 4096))
+        {
+            var ex = await Assert.ThrowsAsync<FixedWidthException>(async () => await reader.MoveNextAsync(ct));
+            Assert.Equal(FixedWidthErrorCode.ParseError, ex.ErrorCode);
+        }
+
+        byte[] invalidBytes = [.. Encoding.UTF8.GetBytes("aaaaaaaaaa"), 0xFF];
+        using (var ms = new MemoryStream(invalidBytes, writable: false))
+        await using (var reader = new FixedWidthAsyncStreamReader(
+            ms,
+            FixedWidthReadOptions.Default,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true),
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 4096))
+        {
+            await Assert.ThrowsAsync<DecoderFallbackException>(async () => await reader.MoveNextAsync(ct));
+        }
+    }
+
     [GenerateBinder]
     public sealed class LongLineRecord
     {
@@ -624,8 +707,14 @@ public sealed class FixedWidthAsyncStreamingRecordTests
                 return ValueTask.FromResult(0);
 
             byte[] chunk = chunks[index++];
-            chunk.CopyTo(buffer);
-            return ValueTask.FromResult(chunk.Length);
+            int toCopy = Math.Min(buffer.Length, chunk.Length);
+            chunk.AsMemory(0, toCopy).CopyTo(buffer);
+            if (toCopy < chunk.Length)
+            {
+                chunks[--index] = chunk[toCopy..];
+            }
+
+            return ValueTask.FromResult(toCopy);
         }
     }
 

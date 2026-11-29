@@ -472,11 +472,14 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 }
             }
         }
-        catch (OperationCanceledException oce) when (oce.CancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException oce)
         {
-            return ValueTask.FromCanceled<bool>(oce.CancellationToken);
+            return ValueTask.FromCanceled<bool>(
+                oce.CancellationToken.IsCancellationRequested
+                    ? oce.CancellationToken
+                    : new CancellationToken(canceled: true));
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             return ValueTask.FromException<bool>(ex);
         }
@@ -820,13 +823,20 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
     private sealed class PendingRead : IValueTaskSource<bool>
     {
+        private const int HANDOFF_NONE = 0;
+        private const int HANDOFF_REGISTERING = 1;
+        private const int HANDOFF_CONTINUE = 2;
+        private const int HANDOFF_DONE_RESULT = 3;
+        private const int HANDOFF_DONE_EXCEPTION = 4;
+
         private readonly CsvPipeSequenceReader owner;
         private readonly Action onReadCompleted;
         private ManualResetValueTaskSourceCore<bool> core;
         private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
         private CancellationToken cancellationToken;
-        private bool inContinuation;
-        private bool resumedSynchronously;
+        private int handoffState;
+        private bool pendingResult;
+        private Exception? pendingException;
 
         public PendingRead(CsvPipeSequenceReader owner)
         {
@@ -842,24 +852,37 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
             this.cancellationToken = cancellationToken;
             readAwaiter = awaiter;
             short token = core.Version;
+            RegisterAwaiterLoop();
+            return new ValueTask<bool>(this, token);
+        }
 
+        private void RegisterAwaiterLoop()
+        {
             while (true)
             {
-                resumedSynchronously = false;
-                inContinuation = true;
-                readAwaiter.UnsafeOnCompleted(onReadCompleted);
-                if (!inContinuation)
+                Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
+                readAwaiter.OnCompleted(onReadCompleted);
+                int state = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
+                if (state == HANDOFF_CONTINUE)
                 {
-                    if (!resumedSynchronously)
-                    {
-                        return new ValueTask<bool>(this, token);
-                    }
-
                     continue;
                 }
 
-                inContinuation = false;
-                return new ValueTask<bool>(this, token);
+                if (state == HANDOFF_DONE_RESULT)
+                {
+                    core.SetResult(pendingResult);
+                    return;
+                }
+
+                if (state == HANDOFF_DONE_EXCEPTION)
+                {
+                    Exception ex = pendingException!;
+                    pendingException = null;
+                    core.SetException(ex);
+                    return;
+                }
+
+                return;
             }
         }
 
@@ -875,8 +898,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                 {
                     if (owner.hasBufferedRead && owner.TryProcessBuffered(out bool hasRow))
                     {
-                        inContinuation = false;
                         cancellationToken = default;
+                        pendingResult = hasRow;
+                        if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                        {
+                            return;
+                        }
+
                         core.SetResult(hasRow);
                         return;
                     }
@@ -885,25 +913,29 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                     if (!nextRead.IsCompleted)
                     {
                         readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
-                        if (inContinuation)
+                        if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
                         {
-                            resumedSynchronously = true;
-                            inContinuation = false;
                             return;
                         }
 
-                        readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                        RegisterAwaiterLoop();
                         return;
                     }
 
                     owner.ProcessReadResult(nextRead.Result, cancellationToken);
                 }
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 readAwaiter = default;
                 cancellationToken = default;
-                inContinuation = false;
+                pendingException = ex;
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                {
+                    return;
+                }
+
+                pendingException = null;
                 core.SetException(ex);
             }
         }

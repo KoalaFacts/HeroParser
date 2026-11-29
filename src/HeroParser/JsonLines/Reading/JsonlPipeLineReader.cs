@@ -169,11 +169,14 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     }
                 }
             }
-            catch (OperationCanceledException oce) when (oce.CancellationToken.IsCancellationRequested)
+            catch (OperationCanceledException oce)
             {
-                return ValueTask.FromCanceled<bool>(oce.CancellationToken);
+                return ValueTask.FromCanceled<bool>(
+                    oce.CancellationToken.IsCancellationRequested
+                        ? oce.CancellationToken
+                        : new CancellationToken(canceled: true));
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OutOfMemoryException)
             {
                 return ValueTask.FromException<bool>(ex);
             }
@@ -195,12 +198,19 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
         private sealed class PendingRead : IValueTaskSource<bool>
         {
+            private const int HANDOFF_NONE = 0;
+            private const int HANDOFF_REGISTERING = 1;
+            private const int HANDOFF_CONTINUE = 2;
+            private const int HANDOFF_DONE_RESULT = 3;
+            private const int HANDOFF_DONE_EXCEPTION = 4;
+
             private readonly Enumerator owner;
             private readonly Action onReadCompleted;
             private ManualResetValueTaskSourceCore<bool> core;
             private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
-            private bool inContinuation;
-            private bool resumedSynchronously;
+            private int handoffState;
+            private bool pendingResult;
+            private Exception? pendingException;
 
             public PendingRead(Enumerator owner)
             {
@@ -213,24 +223,37 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 core.Reset();
                 readAwaiter = awaiter;
                 short token = core.Version;
+                RegisterAwaiterLoop();
+                return new ValueTask<bool>(this, token);
+            }
 
+            private void RegisterAwaiterLoop()
+            {
                 while (true)
                 {
-                    resumedSynchronously = false;
-                    inContinuation = true;
-                    readAwaiter.UnsafeOnCompleted(onReadCompleted);
-                    if (!inContinuation)
+                    Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
+                    readAwaiter.OnCompleted(onReadCompleted);
+                    int state = Interlocked.Exchange(ref handoffState, HANDOFF_NONE);
+                    if (state == HANDOFF_CONTINUE)
                     {
-                        if (!resumedSynchronously)
-                        {
-                            return new ValueTask<bool>(this, token);
-                        }
-
                         continue;
                     }
 
-                    inContinuation = false;
-                    return new ValueTask<bool>(this, token);
+                    if (state == HANDOFF_DONE_RESULT)
+                    {
+                        core.SetResult(pendingResult);
+                        return;
+                    }
+
+                    if (state == HANDOFF_DONE_EXCEPTION)
+                    {
+                        Exception ex = pendingException!;
+                        pendingException = null;
+                        core.SetException(ex);
+                        return;
+                    }
+
+                    return;
                 }
             }
 
@@ -247,15 +270,25 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                         BufferedStep step = owner.TryAdvanceBuffered(out JsonlLine next);
                         if (step == BufferedStep.Produced)
                         {
-                            inContinuation = false;
                             owner.Current = next;
+                            pendingResult = true;
+                            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                            {
+                                return;
+                            }
+
                             core.SetResult(true);
                             return;
                         }
 
                         if (step == BufferedStep.Completed)
                         {
-                            inContinuation = false;
+                            pendingResult = false;
+                            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                            {
+                                return;
+                            }
+
                             core.SetResult(false);
                             return;
                         }
@@ -264,24 +297,28 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                         if (!nextRead.IsCompleted)
                         {
                             readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
-                            if (inContinuation)
+                            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
                             {
-                                resumedSynchronously = true;
-                                inContinuation = false;
                                 return;
                             }
 
-                            readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                            RegisterAwaiterLoop();
                             return;
                         }
 
                         owner.ProcessReadResult(nextRead.Result);
                     }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     readAwaiter = default;
-                    inContinuation = false;
+                    pendingException = ex;
+                    if (Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
+                    {
+                        return;
+                    }
+
+                    pendingException = null;
                     core.SetException(ex);
                 }
             }

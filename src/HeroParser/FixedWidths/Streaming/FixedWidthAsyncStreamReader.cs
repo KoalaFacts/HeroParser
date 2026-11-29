@@ -24,6 +24,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private Encoding activeEncoding;
     private Decoder decoder;
     private char[] buffer;
+    private char[]? stagedChars;
+    private int stagedOffset;
+    private int stagedLength;
     private byte[] byteBuffer;
     private int byteOffset;
     private int byteLength;
@@ -520,6 +523,29 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         while (true)
         {
+            if (stagedOffset < stagedLength)
+            {
+                int stagedCapacity = Math.Min(buffer.Length, maxBufferSize);
+                int availableForStaged = stagedCapacity - length;
+                if (availableForStaged == 0)
+                {
+                    GrowCharBuffer();
+                    continue;
+                }
+
+                int toCopy = Math.Min(stagedLength - stagedOffset, availableForStaged);
+                stagedChars.AsSpan(stagedOffset, toCopy).CopyTo(buffer.AsSpan(length));
+                stagedOffset += toCopy;
+                length += toCopy;
+                if (stagedOffset == stagedLength)
+                {
+                    stagedOffset = 0;
+                    stagedLength = 0;
+                }
+
+                return;
+            }
+
             if (!configuredPreambleSettled)
             {
                 if (byteOffset == byteLength && !streamEof)
@@ -554,8 +580,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         GrowByteBuffer();
                     }
 
+                    int preambleTarget = Math.Max(readChunkSize, configuredPreamble.Length);
+                    int remainingTarget = preambleTarget - byteLength;
+                    int bytesToRead = Math.Min(remainingTarget, Math.Min(readChunkSize, byteBuffer.Length - byteLength));
                     int bomRead = await countingStream.ReadAsync(
-                        byteBuffer.AsMemory(byteLength, Math.Min(readChunkSize, byteBuffer.Length - byteLength)),
+                        byteBuffer.AsMemory(byteLength, bytesToRead),
                         cancellationToken).ConfigureAwait(false);
                     if (bomRead == 0)
                     {
@@ -591,9 +620,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 int availableChars = charCapacity - length;
 
                 // Keep each stream read's byte chunk intact for stateless DefaultDecoder implementations by
-                // growing buffer before decoding until GetMaxCharCount(availableBytes) fits. At maxBufferSize,
-                // fall back to Decoder.Convert to fill any remaining character slots before throwing.
-                if (activeEncoding.GetMaxCharCount(availableBytes) > availableChars)
+                // growing buffer until GetMaxCharCount(availableBytes) fits. At maxBufferSize, decode the
+                // full chunk via GetChars into a pooled staging buffer and copy as many chars as fit.
+                int maxCharsNeeded = activeEncoding.GetMaxCharCount(availableBytes);
+                if (maxCharsNeeded > availableChars)
                 {
                     if (charCapacity < maxBufferSize)
                     {
@@ -601,33 +631,48 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         continue;
                     }
 
-                    bool isFinalSliceAtCap = streamEof;
-                    decoder.Convert(
-                        byteBuffer.AsSpan(byteOffset, availableBytes),
-                        buffer.AsSpan(length, availableChars),
-                        flush: isFinalSliceAtCap,
-                        out int bytesUsed,
-                        out int convertedChars,
-                        out bool convertCompleted);
+                    if (stagedChars is null || stagedChars.Length < maxCharsNeeded)
+                    {
+                        if (stagedChars is { } previousStaged)
+                        {
+                            stagedChars = null;
+                            ReturnBuffer(previousStaged);
+                        }
 
-                    byteOffset += bytesUsed;
-                    length += convertedChars;
-                    if (isFinalSliceAtCap && byteOffset == byteLength && convertCompleted)
+                        stagedChars = RentBuffer(maxCharsNeeded);
+                    }
+
+                    bool isFinalSliceAtCap = streamEof;
+                    int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars, 0, flush: isFinalSliceAtCap);
+                    byteOffset += availableBytes;
+                    if (isFinalSliceAtCap)
                     {
                         decoderFlushed = true;
                     }
 
-                    if (convertedChars > 0)
+                    if (decoded == 0)
                     {
-                        return;
+                        continue;
                     }
 
-                    if (!convertCompleted && bytesUsed == 0)
+                    stagedOffset = 0;
+                    stagedLength = decoded;
+                    if (availableChars == 0)
                     {
                         GrowCharBuffer();
                     }
 
-                    continue;
+                    int toCopy = Math.Min(decoded, availableChars);
+                    stagedChars.AsSpan(0, toCopy).CopyTo(buffer.AsSpan(length));
+                    stagedOffset = toCopy;
+                    length += toCopy;
+                    if (stagedOffset == stagedLength)
+                    {
+                        stagedOffset = 0;
+                        stagedLength = 0;
+                    }
+
+                    return;
                 }
 
                 bool isFinalSlice = streamEof;
@@ -859,6 +904,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         hasCurrent = false;
         ReturnBuffer(buffer);
         buffer = null!; // Prevent use-after-free
+        if (stagedChars is { } staged)
+        {
+            stagedChars = null;
+            stagedOffset = 0;
+            stagedLength = 0;
+            ReturnBuffer(staged);
+        }
         bytePool.Return(byteBuffer, clearArray: true);
         byteBuffer = null!;
         return countingStream.DisposeAsync();

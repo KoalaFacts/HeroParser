@@ -293,6 +293,11 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             }
 
             ValueTask<bool> moveNextTask = sequenceReader.MoveNextAsync(cancellationToken);
+            if (!moveNextTask.IsCompleted)
+            {
+                return (pendingMoveNext ??= new PendingMoveNext(this)).Start(moveNextTask);
+            }
+
             if (moveNextTask.IsCompletedSuccessfully)
             {
                 if (!moveNextTask.Result)
@@ -305,12 +310,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 return ValueTask.FromResult(true);
             }
 
-            if (moveNextTask.IsCompleted)
-            {
-                return moveNextTask;
-            }
-
-            return (pendingMoveNext ??= new PendingMoveNext(this)).Start(moveNextTask);
+            return moveNextTask;
         }
 
         private sealed class PendingMoveNext : IValueTaskSource<bool>
@@ -331,7 +331,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 core.Reset();
                 moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
                 short token = core.Version;
-                moveNextAwaiter.UnsafeOnCompleted(onMoveNextCompleted);
+                moveNextAwaiter.OnCompleted(onMoveNextCompleted);
                 return new ValueTask<bool>(this, token);
             }
 
@@ -352,7 +352,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
                     core.SetResult(true);
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OutOfMemoryException)
                 {
                     moveNextAwaiter = default;
                     core.SetException(ex);

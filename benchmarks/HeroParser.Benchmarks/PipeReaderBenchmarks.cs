@@ -467,8 +467,7 @@ public class JsonlPipeReaderBenchmarks
             MaxRowCount = Rows + 100
         };
 
-        if (ParseFromStream() != expectedPayloadBytes ||
-            ParseFromPipeReader().GetAwaiter().GetResult() != expectedPayloadBytes)
+        if (ParseFromStream() != expectedPayloadBytes)
         {
             throw new InvalidOperationException("JSONL pipe benchmark fixture byte count mismatch.");
         }

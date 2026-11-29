@@ -38,6 +38,17 @@ internal readonly ref struct Utf8SpanParser(ReadOnlySpan<byte> utf8)
         return encoding.CodePage == Encoding.UTF8.CodePage;
     }
 
+    /// <summary>
+    /// Returns <see langword="true"/> when UTF-8 byte spans can be decoded using standard replacement semantics
+    /// without invoking a custom or exception-throwing <see cref="DecoderFallback"/>.
+    /// </summary>
+    internal static bool SupportsDirectUtf8Bytes(Encoding encoding)
+    {
+        ArgumentNullException.ThrowIfNull(encoding);
+        return encoding.CodePage == Encoding.UTF8.CodePage
+            && encoding.DecoderFallback is DecoderReplacementFallback { DefaultString: "\uFFFD" };
+    }
+
     /// <summary>Decodes the UTF-8 span to a managed string.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal string Decode() => Encoding.UTF8.GetString(utf8);

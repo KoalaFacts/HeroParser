@@ -331,6 +331,9 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
     private PendingRead? pendingRead;
 
     private bool disposed;
+    private bool hasDeferredResult;
+    private bool deferredResult;
+    private bool deferredFromBatch;
     private int windowConsumed;                   // offset into the buffered first segment the cursor has consumed
     private bool currentFromBatch;
     private CsvBatchRow currentBatchRow;
@@ -427,6 +430,21 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
         if (cancellationToken.IsCancellationRequested)
             return ValueTask.FromCanceled<bool>(cancellationToken);
+
+        if (hasDeferredResult)
+        {
+            hasDeferredResult = false;
+            if (deferredResult)
+            {
+                hasCurrent = true;
+                currentFromBatch = deferredFromBatch;
+                deferredFromBatch = false;
+                return ValueTask.FromResult(true);
+            }
+
+            deferredFromBatch = false;
+            return ValueTask.FromResult(false);
+        }
 
         if (cursor is not null)
         {
@@ -882,6 +900,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         private const int HANDOFF_ABORTED = 5;
         private const int HANDOFF_CALLBACK_ACTIVE = 6;
         private const int HANDOFF_ABORT_REQUESTED = 7;
+        private const int HANDOFF_ABORT_DRAINING = 8;
 
         private static readonly ContextCallback registerInContext = static state =>
         {
@@ -1069,9 +1088,22 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
             builder.Start(ref scope);
         }
 
-        private Exception ConsumeAbortException()
+        private Exception ConsumeAbortException(bool preserveRowResult = false)
         {
             owner.pendingRead = null;
+            if (preserveRowResult)
+            {
+                owner.hasDeferredResult = true;
+                owner.deferredResult = pendingResult;
+                owner.deferredFromBatch = owner.currentFromBatch;
+            }
+            else
+            {
+                owner.hasDeferredResult = false;
+                owner.deferredResult = false;
+                owner.deferredFromBatch = false;
+            }
+
             owner.hasCurrent = false;
             owner.currentFromBatch = false;
             readAwaiter = default;
@@ -1101,7 +1133,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
-                if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_REQUESTED) == HANDOFF_ABORT_REQUESTED)
                 {
                     abortFailure = ConsumeAbortException();
                     return true;
@@ -1122,6 +1154,11 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
             if (entryState == HANDOFF_ABORT_REQUESTED)
             {
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_REQUESTED) != HANDOFF_ABORT_REQUESTED)
+                {
+                    return;
+                }
+
                 Exception abortEx;
                 try
                 {
@@ -1179,7 +1216,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
 
                             if (previousState == HANDOFF_ABORT_REQUESTED)
                             {
-                                abortFailure = ConsumeAbortException();
+                                abortFailure = ConsumeAbortException(preserveRowResult: true);
                                 break;
                             }
 
@@ -1296,7 +1333,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         public bool GetResult(short token) => core.GetResult(token);
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => PipeValueTaskScheduling.OnCompleted(ref core, continuation, state, token, flags);
+            => PipeSynchronizationContextContinuation.OnCompleted(ref core, continuation, state, token, flags);
 
         private struct CallbackScope(PendingRead owner) : IAsyncStateMachine
         {
@@ -1477,6 +1514,9 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         }
 
         disposed = true;
+        hasDeferredResult = false;
+        deferredResult = false;
+        deferredFromBatch = false;
         var scope = new DisposeScope(this);
         var builder = AsyncValueTaskMethodBuilder.Create();
         builder.Start(ref scope);

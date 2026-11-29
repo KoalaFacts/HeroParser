@@ -64,7 +64,7 @@ internal sealed class InlineFixedWidthMapWrapper<T> : IFixedWidthReadMapSource<T
         bool caseSensitive)
     {
         ArgumentNullException.ThrowIfNull(encoding);
-        if (!Utf8SpanParser.IsUtf8Encoding(encoding))
+        if (!Utf8SpanParser.SupportsDirectUtf8Bytes(encoding))
         {
             if (headerSequence.IsEmpty)
             {

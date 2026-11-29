@@ -389,7 +389,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
     {
         if (errorHandler is null &&
             customConverters is null &&
-            Utf8SpanParser.IsUtf8Encoding(encoding) &&
+            Utf8SpanParser.SupportsDirectUtf8Bytes(encoding) &&
             FixedWidthRecordBinderFactory.TryCreateGeneratedByteBinder<T>(culture, nullValues, out var generatedByteBinder))
         {
             await foreach (var record in BindAsync(
@@ -522,7 +522,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
         ArgumentNullException.ThrowIfNull(binder);
         ArgumentNullException.ThrowIfNull(encoding);
 
-        if (Utf8SpanParser.IsUtf8Encoding(encoding) && binder is IFixedWidthByteSourceBinder<T> byteBinder)
+        if (Utf8SpanParser.SupportsDirectUtf8Bytes(encoding) && binder is IFixedWidthByteSourceBinder<T> byteBinder)
         {
             await foreach (var record in BindAsync(
                 reader,

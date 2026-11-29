@@ -724,18 +724,26 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
     {
         ArgumentNullException.ThrowIfNull(reader);
 
-        if (!IsAsciiNewlineCompatible(encoding))
+        var options = GetOptions();
+        if (!IsAsciiNewlineCompatible(encoding) ||
+            (options.CommentCharacter is { } commentChar && commentChar > 0x7F && !Utf8SpanParser.IsUtf8Encoding(encoding)))
         {
-            await using var pipeStream = reader.AsStream(leaveOpen: false);
-            await foreach (var record in FromStreamAsync(pipeStream, cancellationToken).ConfigureAwait(false))
+            await using var pipeStream = reader.AsStream(leaveOpen: true);
+            try
             {
-                yield return record;
+                await foreach (var record in FromStreamAsync(pipeStream, cancellationToken).ConfigureAwait(false))
+                {
+                    yield return record;
+                }
+            }
+            finally
+            {
+                await reader.CompleteAsync().ConfigureAwait(false);
             }
 
             yield break;
         }
 
-        var options = GetOptions();
         var sequenceReader = new FixedWidthPipeSequenceReader(reader, options);
         await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
 

@@ -18,6 +18,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
     private bool disposed;
     private bool completed;
+    private bool hasDeferredResult;
+    private bool deferredResult;
     private bool bomProcessed;
     private bool hasCurrent;
     private bool hasBufferedRead;
@@ -80,6 +82,19 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         if (cancellationToken.IsCancellationRequested)
         {
             return ValueTask.FromCanceled<bool>(cancellationToken);
+        }
+
+        if (hasDeferredResult)
+        {
+            hasDeferredResult = false;
+            if (deferredResult)
+            {
+                hasCurrent = true;
+                return ValueTask.FromResult(true);
+            }
+
+            completed = true;
+            return ValueTask.FromResult(false);
         }
 
         if (completed)
@@ -255,6 +270,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         private const int HANDOFF_ABORTED = 5;
         private const int HANDOFF_CALLBACK_ACTIVE = 6;
         private const int HANDOFF_ABORT_REQUESTED = 7;
+        private const int HANDOFF_ABORT_DRAINING = 8;
 
         private static readonly ContextCallback registerInContext = static state =>
         {
@@ -442,11 +458,26 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             builder.Start(ref scope);
         }
 
-        private Exception ConsumeAbortException()
+        private Exception ConsumeAbortException(bool preserveRowResult = false)
         {
             owner.pendingRead = null;
+            if (preserveRowResult)
+            {
+                owner.hasDeferredResult = true;
+                owner.deferredResult = pendingResult;
+                if (!pendingResult)
+                {
+                    owner.currentRowData = default;
+                }
+            }
+            else
+            {
+                owner.hasDeferredResult = false;
+                owner.deferredResult = false;
+                owner.currentRowData = default;
+            }
+
             owner.hasCurrent = false;
-            owner.currentRowData = default;
             readAwaiter = default;
             cancellationToken = default;
             Exception abortEx = abortedException!;
@@ -474,7 +505,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
-                if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_REQUESTED) == HANDOFF_ABORT_REQUESTED)
                 {
                     abortFailure = ConsumeAbortException();
                     return true;
@@ -495,6 +526,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
             if (entryState == HANDOFF_ABORT_REQUESTED)
             {
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_REQUESTED) != HANDOFF_ABORT_REQUESTED)
+                {
+                    return;
+                }
+
                 Exception abortEx;
                 try
                 {
@@ -552,7 +588,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
                             if (previousState == HANDOFF_ABORT_REQUESTED)
                             {
-                                abortFailure = ConsumeAbortException();
+                                abortFailure = ConsumeAbortException(preserveRowResult: true);
                                 break;
                             }
 
@@ -669,7 +705,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         public bool GetResult(short token) => core.GetResult(token);
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => PipeValueTaskScheduling.OnCompleted(ref core, continuation, state, token, flags);
+            => PipeSynchronizationContextContinuation.OnCompleted(ref core, continuation, state, token, flags);
 
         private struct CallbackScope(PendingRead owner) : IAsyncStateMachine
         {
@@ -972,6 +1008,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
         disposed = true;
         completed = true;
+        hasDeferredResult = false;
+        deferredResult = false;
         var scope = new DisposeScope(this);
         var builder = AsyncValueTaskMethodBuilder.Create();
         builder.Start(ref scope);

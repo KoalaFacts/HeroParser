@@ -23,6 +23,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private bool hasDeferredResult;
     private bool deferredResult;
     private bool bomProcessed;
+    private int nonUtf8BomMatched;
 
     internal bool Utf8BomDetected { get; private set; }
     private bool hasCurrent;
@@ -75,7 +76,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         };
     }
 
-    private static bool TryProcessNonUtf8Bom(ref ReadOnlySequence<byte> buffer, bool isCompleted, byte[] bom, ref bool bomProcessed)
+    private static bool TryProcessNonUtf8Bom(
+        ref ReadOnlySequence<byte> buffer,
+        bool isCompleted,
+        byte[] bom,
+        ref int bomMatched,
+        ref bool bomProcessed)
     {
         if (bomProcessed)
         {
@@ -83,12 +89,19 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
 
         var probe = new SequenceReader<byte>(buffer);
-        for (int i = 0; i < bom.Length; i++)
+        long advance = Math.Min(bomMatched, buffer.Length);
+        if (advance > 0)
+        {
+            probe.Advance(advance);
+        }
+
+        for (int i = (int)advance; i < bom.Length; i++)
         {
             if (!probe.TryRead(out byte b))
             {
                 if (!isCompleted)
                 {
+                    bomMatched = i;
                     return false;
                 }
 
@@ -283,13 +296,18 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         if (newBytes > 0)
         {
             totalBytesRead += newBytes;
+            if (options.MaxInputSize.HasValue && totalBytesRead > options.MaxInputSize.Value)
+            {
+                reader.AdvanceTo(originalBuffer.Start, originalBuffer.Start);
+            }
+
             options.ValidateInputSize(totalBytesRead);
         }
 
         var buffer = originalBuffer;
         if (nonUtf8Bom is not null)
         {
-            if (!TryProcessNonUtf8Bom(ref buffer, result.IsCompleted, nonUtf8Bom, ref bomProcessed))
+            if (!TryProcessNonUtf8Bom(ref buffer, result.IsCompleted, nonUtf8Bom, ref nonUtf8BomMatched, ref bomProcessed))
             {
                 reader.AdvanceTo(buffer.Start, buffer.End);
                 previousUnreadBytes = buffer.Length;

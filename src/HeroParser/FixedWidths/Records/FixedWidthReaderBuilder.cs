@@ -600,7 +600,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         cancellationToken.ThrowIfCancellationRequested();
 
         var options = GetOptions();
-        var streamReader = FixedWidthFactory.CreateAsyncStreamReader(path, options, encoding);
+        var streamReader = FixedWidthFactory.CreateDeserializationStreamReader(path, options, encoding);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
 
         if (readMapSource is not null)
@@ -649,7 +649,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         cancellationToken.ThrowIfCancellationRequested();
 
         var options = GetOptions();
-        var streamReader = FixedWidthFactory.CreateAsyncStreamReader(stream, options, encoding, leaveOpen: true);
+        var streamReader = FixedWidthFactory.CreateDeserializationStreamReader(stream, options, encoding, leaveOpen: true);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
 
         if (readMapSource is not null)

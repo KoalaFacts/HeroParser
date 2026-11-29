@@ -177,7 +177,8 @@ jobs:
           IFS='|' read -r GROUP DIR FILTER EXTRA <<< "$entry"
 
           cd "$RUNNER_TEMP/base/benchmarks/HeroParser.Benchmarks"
-          if dotnet run -c Release --framework ${{ matrix.framework }} --no-build -- "$GROUP" --filter "$FILTER" --list flat 2>/dev/null | grep -q "Benchmarks\."; then
+          LIST_OUT=$(dotnet run -c Release --framework ${{ matrix.framework }} --no-build -- "$GROUP" --filter "$FILTER" --list flat)
+          if grep -q "Benchmarks\." <<< "$LIST_OUT"; then
             dotnet run -c Release \
               --framework ${{ matrix.framework }} \
               --no-build \

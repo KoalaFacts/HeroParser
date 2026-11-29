@@ -216,6 +216,31 @@ public static partial class FixedWidth
         FixedWidthReadOptions? options = null,
         Encoding? encoding = null,
         int bufferSize = 16 * 1024)
+        => CreateAsyncStreamReaderCore(
+            path,
+            options,
+            encoding,
+            bufferSize,
+            FixedWidthAsyncStreamReader.ABSOLUTE_MAX_BUFFER_SIZE);
+
+    internal static FixedWidthAsyncStreamReader CreateDeserializationStreamReader(
+        string path,
+        FixedWidthReadOptions? options = null,
+        Encoding? encoding = null,
+        int bufferSize = 16 * 1024)
+        => CreateAsyncStreamReaderCore(
+            path,
+            options,
+            encoding,
+            bufferSize,
+            Array.MaxLength);
+
+    private static FixedWidthAsyncStreamReader CreateAsyncStreamReaderCore(
+        string path,
+        FixedWidthReadOptions? options,
+        Encoding? encoding,
+        int bufferSize,
+        int maxBufferSize)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         encoding ??= Encoding.UTF8;
@@ -231,7 +256,13 @@ public static partial class FixedWidth
 
         try
         {
-            return new FixedWidthAsyncStreamReader(stream, options, encoding, leaveOpen: false, initialBufferSize: bufferSize);
+            return new FixedWidthAsyncStreamReader(
+                stream,
+                options,
+                encoding,
+                leaveOpen: false,
+                initialBufferSize: bufferSize,
+                maxBufferSize: maxBufferSize);
         }
         catch
         {
@@ -256,6 +287,35 @@ public static partial class FixedWidth
         Encoding? encoding = null,
         bool leaveOpen = true,
         int bufferSize = 16 * 1024)
+        => CreateAsyncStreamReaderCore(
+            stream,
+            options,
+            encoding,
+            leaveOpen,
+            bufferSize,
+            FixedWidthAsyncStreamReader.ABSOLUTE_MAX_BUFFER_SIZE);
+
+    internal static FixedWidthAsyncStreamReader CreateDeserializationStreamReader(
+        Stream stream,
+        FixedWidthReadOptions? options = null,
+        Encoding? encoding = null,
+        bool leaveOpen = true,
+        int bufferSize = 16 * 1024)
+        => CreateAsyncStreamReaderCore(
+            stream,
+            options,
+            encoding,
+            leaveOpen,
+            bufferSize,
+            Array.MaxLength);
+
+    private static FixedWidthAsyncStreamReader CreateAsyncStreamReaderCore(
+        Stream stream,
+        FixedWidthReadOptions? options,
+        Encoding? encoding,
+        bool leaveOpen,
+        int bufferSize,
+        int maxBufferSize)
     {
         ArgumentNullException.ThrowIfNull(stream);
         encoding ??= Encoding.UTF8;
@@ -266,7 +326,13 @@ public static partial class FixedWidth
             options.ValidateInputSize(stream.Length - stream.Position);
         }
 
-        return new FixedWidthAsyncStreamReader(stream, options, encoding, leaveOpen, initialBufferSize: bufferSize);
+        return new FixedWidthAsyncStreamReader(
+            stream,
+            options,
+            encoding,
+            leaveOpen,
+            initialBufferSize: bufferSize,
+            maxBufferSize: maxBufferSize);
     }
 
     /// <summary>
@@ -349,7 +415,7 @@ public static partial class FixedWidth
         options ??= FixedWidthReadOptions.Default;
         culture ??= CultureInfo.InvariantCulture;
 
-        var streamReader = CreateAsyncStreamReader(path, options, encoding);
+        var streamReader = CreateDeserializationStreamReader(path, options, encoding);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
 
         await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
@@ -389,7 +455,7 @@ public static partial class FixedWidth
         options ??= FixedWidthReadOptions.Default;
         culture ??= CultureInfo.InvariantCulture;
 
-        var streamReader = CreateAsyncStreamReader(stream, options, encoding, leaveOpen);
+        var streamReader = CreateDeserializationStreamReader(stream, options, encoding, leaveOpen);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
 
         await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(

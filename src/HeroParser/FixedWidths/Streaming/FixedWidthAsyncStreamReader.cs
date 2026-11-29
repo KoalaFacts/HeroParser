@@ -11,7 +11,7 @@ namespace HeroParser.FixedWidths.Streaming;
 public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 {
     // Absolute maximum buffer size (128 MB) to prevent unbounded memory growth
-    private const int ABSOLUTE_MAX_BUFFER_SIZE = 128 * 1024 * 1024;
+    internal const int ABSOLUTE_MAX_BUFFER_SIZE = 128 * 1024 * 1024;
 
     private const int LEASE_DISPOSED_BIT = 0x4000_0000;
     private const int LEASE_ACTIVE_MASK = 0x3FFF_FFFF;
@@ -23,6 +23,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private readonly bool trackLineNumbers;
     private readonly int readChunkSize;
     private readonly int maxBufferSize;
+
+    internal int GetMaxBufferSize() => maxBufferSize;
     private readonly byte[] configuredPreamble;
     private Encoding activeEncoding;
     private Decoder decoder;

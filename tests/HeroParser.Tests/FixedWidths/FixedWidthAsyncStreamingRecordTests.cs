@@ -656,6 +656,39 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CreateDeserializationStreamReader_AllowsLargeUnboundedRecords_WhileCreateAsyncStreamReaderKeeps128MiCap()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var ms = new MemoryStream("00001Hello\n"u8.ToArray());
+
+        await using var rawReader = FixedWidth.CreateAsyncStreamReader(ms);
+        Assert.Equal(128 * 1024 * 1024, rawReader.GetMaxBufferSize());
+
+        await using var typedReader = FixedWidth.CreateDeserializationStreamReader(
+            ms,
+            FixedWidthReadOptions.Default,
+            Encoding.UTF8,
+            leaveOpen: true);
+        Assert.Equal(Array.MaxLength, typedReader.GetMaxBufferSize());
+
+        string longPayload = new('X', 512 * 1024);
+        string line = "00007" + longPayload + "\n";
+        using var recordStream = new NonSeekableStream(Encoding.UTF8.GetBytes(line));
+
+        var staticRecords = new List<LongLineRecord>();
+        await foreach (var item in FixedWidth.DeserializeRecordsAsync<LongLineRecord>(
+            recordStream,
+            cancellationToken: ct))
+        {
+            staticRecords.Add(item);
+        }
+
+        var single = Assert.Single(staticRecords);
+        Assert.Equal(7, single.Id);
+        Assert.Equal(longPayload, single.Payload);
+    }
+
     [GenerateBinder]
     public sealed class LongLineRecord
     {

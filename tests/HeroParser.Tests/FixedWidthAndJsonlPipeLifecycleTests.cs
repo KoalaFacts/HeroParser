@@ -6,6 +6,8 @@ using System.Text;
 using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 using HeroParser.JsonLines;
+using HeroParser.SeparatedValues.Core;
+using HeroParser.SeparatedValues.Reading.Rows;
 using Xunit;
 
 namespace HeroParser.Tests;
@@ -42,6 +44,86 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         finally
         {
             await pipe.Writer.CompleteAsync();
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_TerminalReadFailure_CompletesPipeReaderAndUnblocksBackpressuredWriterBeforeMoveNextThrows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Synchronous and suspended async refill read failure paths on Fixed-Width and CSV real pipes.
+        await AssertTerminalFailureUnblocksWriterBeforeDisposeAsync<FixedWidthPipeRow, FixedWidthException>(
+            firstChunk: null,
+            r => FixedWidth.ReadFromPipeReaderAsync(r, new FixedWidthReadOptions { MaxInputSize = 8 }, ct).GetAsyncEnumerator(ct),
+            ct);
+        await AssertTerminalFailureUnblocksWriterBeforeDisposeAsync<CsvPipeRow, CsvException>(
+            firstChunk: null,
+            r => Csv.ReadFromPipeReaderAsync(r, new CsvReadOptions { MaxInputSize = 8 }, ct).GetAsyncEnumerator(ct),
+            ct);
+        await AssertTerminalFailureUnblocksWriterBeforeDisposeAsync<FixedWidthPipeRow, FixedWidthException>(
+            firstChunk: "abcd"u8.ToArray(),
+            r => FixedWidth.ReadFromPipeReaderAsync(r, new FixedWidthReadOptions { MaxInputSize = 8 }, ct).GetAsyncEnumerator(ct),
+            ct);
+        await AssertTerminalFailureUnblocksWriterBeforeDisposeAsync<CsvPipeRow, CsvException>(
+            firstChunk: "a,b,"u8.ToArray(),
+            r => Csv.ReadFromPipeReaderAsync(r, new CsvReadOptions { MaxInputSize = 8 }, ct).GetAsyncEnumerator(ct),
+            ct);
+
+        static async Task AssertTerminalFailureUnblocksWriterBeforeDisposeAsync<TRow, TException>(
+            byte[]? firstChunk,
+            Func<PipeReader, IAsyncEnumerator<TRow>> createEnumerator,
+            CancellationToken token)
+            where TException : Exception
+        {
+            var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+            ValueTask<FlushResult> pausedFlush;
+            ValueTask<bool> pendingMove;
+            if (firstChunk is not null)
+            {
+                await pipe.Writer.WriteAsync(firstChunk, token);
+                await using var enumerator = createEnumerator(pipe.Reader);
+                pendingMove = enumerator.MoveNextAsync();
+                Assert.False(pendingMove.IsCompleted);
+                pausedFlush = pipe.Writer.WriteAsync(new byte[32], token);
+                Assert.False(pausedFlush.IsCompleted);
+
+                try
+                {
+                    await Assert.ThrowsAsync<TException>(async () =>
+                        await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+
+                    // Writer must already be unblocked BEFORE DisposeAsync() runs.
+                    FlushResult flush = await pausedFlush.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                    Assert.False(flush.IsCanceled);
+                }
+                finally
+                {
+                    await pipe.Writer.CompleteAsync();
+                }
+
+                return;
+            }
+
+            await using var syncEnumerator = createEnumerator(pipe.Reader);
+            pausedFlush = pipe.Writer.WriteAsync(new byte[32], token);
+            Assert.False(pausedFlush.IsCompleted);
+            pendingMove = syncEnumerator.MoveNextAsync();
+
+            try
+            {
+                await Assert.ThrowsAsync<TException>(async () =>
+                    await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+
+                // Writer must already be unblocked BEFORE DisposeAsync() runs.
+                FlushResult flush = await pausedFlush.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                Assert.False(flush.IsCanceled);
+            }
+            finally
+            {
+                await pipe.Writer.CompleteAsync();
+            }
         }
     }
 

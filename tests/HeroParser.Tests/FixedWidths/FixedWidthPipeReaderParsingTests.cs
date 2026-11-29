@@ -984,6 +984,81 @@ public class FixedWidthPipeReaderParsingTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_LongFragmentedCustomPreamble_CompletesLinearly()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] preamble = new byte[16 * 1024];
+        Array.Fill(preamble, (byte)'P');
+        var customEncoding = new LongPreambleNonUtf8Encoding(preamble);
+
+        byte[] body = customEncoding.GetBytes("ABCD");
+        byte[] payload = [.. preamble, .. body];
+        var fragmentedPipe = new FragmentedSingleBytePipeReader(payload);
+
+        var options = new FixedWidthReadOptions { RecordLength = 4 };
+        var records = new List<GeneratedFourCharRecord>();
+        await foreach (var item in FixedWidth.DeserializeRecordsAsync<GeneratedFourCharRecord>(
+            fragmentedPipe,
+            options,
+            customEncoding,
+            cancellationToken: ct).WithCancellation(ct))
+        {
+            records.Add(item);
+        }
+
+        Assert.Equal("ABCD", Assert.Single(records).Name);
+        Assert.Equal(payload.Length, fragmentedPipe.ReadCalls);
+    }
+
+    private sealed class LongPreambleNonUtf8Encoding(byte[] preamble) : Encoding
+    {
+        public override byte[] GetPreamble() => [.. preamble];
+        public override int GetByteCount(char[] chars, int index, int count) => ASCII.GetByteCount(chars, index, count);
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+            => ASCII.GetBytes(chars, charIndex, charCount, bytes, byteIndex);
+        public override int GetCharCount(byte[] bytes, int index, int count) => ASCII.GetCharCount(bytes, index, count);
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+            => ASCII.GetChars(bytes, byteIndex, byteCount, chars, charIndex);
+        public override int GetMaxByteCount(int charCount) => ASCII.GetMaxByteCount(charCount);
+        public override int GetMaxCharCount(int byteCount) => ASCII.GetMaxCharCount(byteCount);
+    }
+
+    private sealed class FragmentedSingleBytePipeReader(byte[] payload) : PipeReader
+    {
+        private int start;
+        private int length;
+        public int ReadCalls { get; private set; }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            ReadCalls++;
+            if (length < payload.Length)
+            {
+                length++;
+            }
+
+            bool completed = length >= payload.Length;
+            return ValueTask.FromResult(new ReadResult(
+                new ReadOnlySequence<byte>(payload.AsMemory(start, length - start)),
+                isCanceled: false,
+                isCompleted: completed));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => start = consumed.GetInteger();
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => AdvanceTo(consumed);
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+    }
+
     [GenerateBinder]
     public sealed class GeneratedFourCharRecord
     {

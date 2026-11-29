@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading.Tasks.Sources;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Shared;
@@ -179,11 +180,70 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    return ValueTask.FromException<bool>(ex);
+                    return ex is CsvException or IOException
+                        ? DisposeAndRethrowAsync(ex)
+                        : ValueTask.FromException<bool>(ex);
                 }
             }
 
-            return moveNextTask;
+            return moveNextTask.IsFaulted
+                ? DisposeOnTerminalFailureAsync(moveNextTask)
+                : moveNextTask;
+        }
+
+        private ValueTask CompleteSequenceReaderOnTerminalFailure()
+        {
+            completed = true;
+            Current = default;
+            if (rentedRowBuffer is { } bufferToReturn)
+            {
+                rentedRowBuffer = null;
+                ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
+            }
+
+            if (sequenceReader is { } readerToDispose)
+            {
+                sequenceReader = null;
+                return readerToDispose.DisposeAsync();
+            }
+
+            return default;
+        }
+
+        private async ValueTask<bool> DisposeOnTerminalFailureAsync(ValueTask<bool> failedTask)
+        {
+            try
+            {
+                return await failedTask.ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is CsvException or IOException)
+            {
+                try
+                {
+                    await CompleteSequenceReaderOnTerminalFailure().ConfigureAwait(false);
+                }
+                catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
+                {
+                    // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
+                }
+
+                throw;
+            }
+        }
+
+        private async ValueTask<bool> DisposeAndRethrowAsync(Exception failure)
+        {
+            try
+            {
+                await CompleteSequenceReaderOnTerminalFailure().ConfigureAwait(false);
+            }
+            catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
+            {
+                // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
+            }
+
+            ExceptionDispatchInfo.Capture(failure).Throw();
+            return false;
         }
 
         private sealed class PendingMoveNext : IValueTaskSource<bool>
@@ -243,12 +303,50 @@ internal sealed class CsvPipeRowAsyncEnumerable : IAsyncEnumerable<CsvPipeRow>
 
                 if (failure is not null)
                 {
-                    CompleteException(failure);
+                    if (failure is CsvException or IOException)
+                    {
+                        ValueTask disposeTask = owner.CompleteSequenceReaderOnTerminalFailure();
+                        if (disposeTask.IsCompleted)
+                        {
+                            try
+                            {
+                                disposeTask.GetAwaiter().GetResult();
+                            }
+                            catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
+                            {
+                                // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
+                            }
+
+                            CompleteException(failure);
+                        }
+                        else
+                        {
+                            _ = CompleteAfterFailureDisposeAsync(disposeTask, failure);
+                        }
+                    }
+                    else
+                    {
+                        CompleteException(failure);
+                    }
                 }
                 else
                 {
                     CompleteResult(result);
                 }
+            }
+
+            private async Task CompleteAfterFailureDisposeAsync(ValueTask disposeTask, Exception failure)
+            {
+                try
+                {
+                    await disposeTask.ConfigureAwait(false);
+                }
+                catch (Exception disposeEx) when (disposeEx is not StackOverflowException)
+                {
+                    // Preserve the primary read failure if PipeReader.CompleteAsync also throws.
+                }
+
+                CompleteException(failure);
             }
 
             private void CompleteResult(bool result)

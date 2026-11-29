@@ -235,7 +235,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
             else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
-                if (!TryResolveTrailingCrFromStaged())
+                if (!await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false))
                 {
                     scanned = lineEnd;
                     await FillBufferAsync(cancellationToken).ConfigureAwait(false);
@@ -314,7 +314,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             // A split CRLF is one terminator, not a CR record followed by an empty LF record.
             if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
-                if (!TryResolveTrailingCrFromStaged())
+                if (!await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false))
                 {
                     scanned = lineEnd;
                     await FillBufferAsync(cancellationToken).ConfigureAwait(false);
@@ -450,7 +450,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
             {
                 // Back up one character so the trailing CR is paired with any incoming LF.
-                if (!TryResolveTrailingCrFromStaged())
+                if (!await TryResolveTrailingCrAsync(available, cancellationToken).ConfigureAwait(false))
                 {
                     scanned = lineEnd;
                     await FillBufferAsync(cancellationToken).ConfigureAwait(false);
@@ -703,20 +703,100 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return;
             }
 
-            byteOffset = 0;
-            byteLength = 0;
-            int read = await countingStream.ReadAsync(byteBuffer.AsMemory(0, readChunkSize), cancellationToken).ConfigureAwait(false);
-            if (read == 0)
+            await ReadNextByteChunkAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private ValueTask<bool> TryResolveTrailingCrAsync(int available, CancellationToken cancellationToken)
+    {
+        if (TryResolveTrailingCrFromStaged())
+        {
+            return ValueTask.FromResult(true);
+        }
+
+        if (available < maxBufferSize)
+        {
+            return ValueTask.FromResult(false);
+        }
+
+        return TryResolveTrailingCrAtCapAsync(cancellationToken);
+    }
+
+    private async ValueTask<bool> TryResolveTrailingCrAtCapAsync(CancellationToken cancellationToken)
+    {
+        await FillStagedForCrLookaheadAsync(cancellationToken).ConfigureAwait(false);
+        return TryResolveTrailingCrFromStaged() || endOfStream;
+    }
+
+    private async ValueTask FillStagedForCrLookaheadAsync(CancellationToken cancellationToken)
+    {
+        while (stagedOffset >= stagedLength && !endOfStream)
+        {
+            if (byteOffset < byteLength)
             {
-                streamEof = true;
+                int availableBytes = byteLength - byteOffset;
+                EnsureStagedBuffer(activeEncoding.GetMaxCharCount(availableBytes));
+
+                bool isFinalSlice = streamEof;
+                int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars!, 0, flush: isFinalSlice);
+                byteOffset += availableBytes;
+                if (isFinalSlice)
+                {
+                    decoderFlushed = true;
+                }
+
+                if (decoded > 0)
+                {
+                    stagedOffset = 0;
+                    stagedLength = decoded;
+                    return;
+                }
+
                 continue;
             }
 
-            byteLength = read;
-            if (detectEncoding)
+            if (streamEof)
             {
-                DetectStandardBom();
+                if (decoderFlushed)
+                {
+                    endOfStream = true;
+                    return;
+                }
+
+                int maxFlushChars = Math.Max(activeEncoding.GetMaxCharCount(2), activeEncoding.GetMaxCharCount(0) * 2);
+                EnsureStagedBuffer(maxFlushChars);
+                int flushedChars = decoder.GetChars(byteBuffer, 0, 0, stagedChars!, 0, flush: true);
+                decoderFlushed = true;
+                if (flushedChars == 0)
+                {
+                    endOfStream = true;
+                    return;
+                }
+
+                stagedOffset = 0;
+                stagedLength = flushedChars;
+                return;
             }
+
+            await ReadNextByteChunkAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask ReadNextByteChunkAsync(CancellationToken cancellationToken)
+    {
+        byteOffset = 0;
+        byteLength = 0;
+        int read = await countingStream.ReadAsync(byteBuffer.AsMemory(0, readChunkSize), cancellationToken).ConfigureAwait(false);
+        if (read == 0)
+        {
+            streamEof = true;
+            return;
+        }
+
+        byteLength = read;
+        if (detectEncoding)
+        {
+            DetectStandardBom();
         }
     }
 
@@ -901,6 +981,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         decoder = detected.GetDecoder();
     }
 
+    internal void Dispose()
+    {
+        if (disposed)
+            return;
+
+        ReleaseBuffers();
+        countingStream.Dispose();
+    }
+
     /// <summary>
     /// Asynchronously releases resources used by the reader.
     /// </summary>
@@ -913,6 +1002,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         if (disposed)
             return ValueTask.CompletedTask;
 
+        ReleaseBuffers();
+        return countingStream.DisposeAsync();
+    }
+
+    private void ReleaseBuffers()
+    {
         disposed = true;
         hasCurrent = false;
         ReturnBuffer(buffer);
@@ -926,7 +1021,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
         bytePool.Return(byteBuffer, clearArray: true);
         byteBuffer = null!;
-        return countingStream.DisposeAsync();
     }
 
     private char[] RentBuffer(int minimumLength)

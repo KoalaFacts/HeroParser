@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.IO.Pipelines;
+using System.Reflection;
 using System.Text;
 using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
@@ -425,46 +426,173 @@ public class FixedWidthAndJsonlPipeAllocationTests
     public async Task PipeReaders_InlineHandoff_PreservesCallbackExecutionContext()
     {
         var ct = TestContext.Current.CancellationToken;
-        var ambient = new AsyncLocal<string?> { Value = "caller" };
+        var ambient = new AsyncLocal<string?>();
 
-        var csvPipe = new InlineHandoffContextPipeReader(
-            ambient,
-            Encoding.UTF8.GetBytes("alpha,"),
-            Encoding.UTF8.GetBytes("beta,"),
-            Encoding.UTF8.GetBytes("gamma\n"),
+        await AssertHandoffContextAsync(
+            suppressFlowInCallback: false,
+            suppressFlowAtCaller: false,
+            expectedThirdReadAmbient: "refill-context",
             ct);
-        await using (var csvEnum = Csv.ReadFromPipeReaderAsync(csvPipe, cancellationToken: ct).GetAsyncEnumerator(ct))
+
+        await AssertHandoffContextAsync(
+            suppressFlowInCallback: true,
+            suppressFlowAtCaller: false,
+            expectedThirdReadAmbient: null,
+            ct);
+
+        await AssertHandoffContextAsync(
+            suppressFlowInCallback: true,
+            suppressFlowAtCaller: true,
+            expectedThirdReadAmbient: null,
+            ct);
+
+        async Task AssertHandoffContextAsync(
+            bool suppressFlowInCallback,
+            bool suppressFlowAtCaller,
+            string? expectedThirdReadAmbient,
+            CancellationToken token)
         {
-            Assert.True(await csvEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
-            Assert.Equal("gamma", csvEnum.Current[2].ToString());
-            Assert.Equal("refill-context", csvPipe.ObservedThirdReadAmbient);
+            ambient.Value = "caller";
+            var csvPipe = new InlineHandoffContextPipeReader(
+                ambient,
+                Encoding.UTF8.GetBytes("alpha,"),
+                Encoding.UTF8.GetBytes("beta,"),
+                Encoding.UTF8.GetBytes("gamma\n"),
+                token,
+                suppressFlowInCallback);
+            await using (var csvEnum = Csv.ReadFromPipeReaderAsync(csvPipe, cancellationToken: token).GetAsyncEnumerator(token))
+            {
+                ValueTask<bool> csvMove = suppressFlowAtCaller ? MoveWithSuppressedFlow(csvEnum) : csvEnum.MoveNextAsync();
+                Assert.True(await csvMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                Assert.Equal("gamma", csvEnum.Current[2].ToString());
+                Assert.Equal(expectedThirdReadAmbient, csvPipe.ObservedThirdReadAmbient);
+            }
+
+            ambient.Value = "caller";
+            var fwPipe = new InlineHandoffContextPipeReader(
+                ambient,
+                Encoding.UTF8.GetBytes("AL"),
+                Encoding.UTF8.GetBytes("IC"),
+                Encoding.UTF8.GetBytes("E\n"),
+                token,
+                suppressFlowInCallback);
+            await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(fwPipe, cancellationToken: token).GetAsyncEnumerator(token))
+            {
+                ValueTask<bool> fwMove = suppressFlowAtCaller ? MoveWithSuppressedFlow(fwEnum) : fwEnum.MoveNextAsync();
+                Assert.True(await fwMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                Assert.Equal("ALICE", fwEnum.Current.ToDecodedString());
+                Assert.Equal(expectedThirdReadAmbient, fwPipe.ObservedThirdReadAmbient);
+            }
+
+            ambient.Value = "caller";
+            var jsonlPipe = new InlineHandoffContextPipeReader(
+                ambient,
+                Encoding.UTF8.GetBytes("{\"a\":"),
+                Encoding.UTF8.GetBytes("1,"),
+                Encoding.UTF8.GetBytes("\"b\":2}\n"),
+                token,
+                suppressFlowInCallback);
+            await using var jsonlEnum = Jsonl.ReadLinesAsync(jsonlPipe, cancellationToken: token).GetAsyncEnumerator(token);
+            ValueTask<bool> jsonlMove = suppressFlowAtCaller ? MoveWithSuppressedFlow(jsonlEnum) : jsonlEnum.MoveNextAsync();
+            Assert.True(await jsonlMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal("{\"a\":1,\"b\":2}", jsonlEnum.Current.ToString());
+            Assert.Equal(expectedThirdReadAmbient, jsonlPipe.ObservedThirdReadAmbient);
         }
 
-        ambient.Value = "caller";
-        var fwPipe = new InlineHandoffContextPipeReader(
-            ambient,
-            Encoding.UTF8.GetBytes("AL"),
-            Encoding.UTF8.GetBytes("IC"),
-            Encoding.UTF8.GetBytes("E\n"),
-            ct);
-        await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(fwPipe, cancellationToken: ct).GetAsyncEnumerator(ct))
+        static ValueTask<bool> MoveWithSuppressedFlow<T>(IAsyncEnumerator<T> enumerator)
         {
-            Assert.True(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
-            Assert.Equal("ALICE", fwEnum.Current.ToDecodedString());
-            Assert.Equal("refill-context", fwPipe.ObservedThirdReadAmbient);
+            using (ExecutionContext.SuppressFlow())
+            {
+                return enumerator.MoveNextAsync();
+            }
         }
+    }
 
-        ambient.Value = "caller";
-        var jsonlPipe = new InlineHandoffContextPipeReader(
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_BufferedAdvanceTo_IsolatesCallerExecutionAndSyncContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?>();
+
+        await AssertBufferedAdvanceIsolatedAsync(
             ambient,
-            Encoding.UTF8.GetBytes("{\"a\":"),
-            Encoding.UTF8.GetBytes("1,"),
-            Encoding.UTF8.GetBytes("\"b\":2}\n"),
+            "caller-csv",
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            Encoding.UTF8.GetBytes("a,1\n"),
+            Encoding.UTF8.GetBytes("b,2\n"),
             ct);
-        await using var jsonlEnum = Jsonl.ReadLinesAsync(jsonlPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
-        Assert.True(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
-        Assert.Equal("{\"a\":1,\"b\":2}", jsonlEnum.Current.ToString());
-        Assert.Equal("refill-context", jsonlPipe.ObservedThirdReadAmbient);
+
+        await AssertBufferedAdvanceIsolatedAsync(
+            ambient,
+            "caller-fw",
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            Encoding.UTF8.GetBytes("ALICE\n"),
+            Encoding.UTF8.GetBytes("BOB\n"),
+            ct);
+
+        await AssertBufferedAdvanceIsolatedAsync(
+            ambient,
+            "caller-jsonl",
+            (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            Encoding.UTF8.GetBytes("{\"id\":1}\n"),
+            Encoding.UTF8.GetBytes("{\"id\":2}\n"),
+            ct);
+
+        static async Task AssertBufferedAdvanceIsolatedAsync<T>(
+            AsyncLocal<string?> ambientLocal,
+            string expectedAmbient,
+            Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            byte[] chunk1,
+            byte[] chunk2,
+            CancellationToken token)
+        {
+            var originalSyncCtx = new SynchronizationContext();
+            var priorSyncCtx = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(originalSyncCtx);
+            try
+            {
+                ambientLocal.Value = expectedAmbient;
+                var reader1 = new BufferedAdvanceMutatingPipeReader(ambientLocal, chunk1, chunk2);
+                await using (var enumerator1 = createEnumerator(reader1, token))
+                {
+                    for (int step = 0; step < 3; step++)
+                    {
+                        ValueTask<bool> move = enumerator1.MoveNextAsync();
+                        Assert.Equal(expectedAmbient, ambientLocal.Value);
+                        Assert.Same(originalSyncCtx, SynchronizationContext.Current);
+                        bool hasRow = await move.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                        Assert.Equal(step < 2, hasRow);
+                    }
+                }
+                Assert.True(reader1.AdvanceCalledCount > 0);
+
+                ambientLocal.Value = expectedAmbient;
+                var reader2 = new BufferedAdvanceMutatingPipeReader(ambientLocal, chunk1, chunk2);
+                await using var enumerator2 = createEnumerator(reader2, token);
+                for (int step = 0; step < 3; step++)
+                {
+                    ValueTask<bool> suppressedMove = MoveWithSuppressedFlow(enumerator2);
+                    Assert.Equal(expectedAmbient, ambientLocal.Value);
+                    Assert.Same(originalSyncCtx, SynchronizationContext.Current);
+                    bool hasRow = await suppressedMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                    Assert.Equal(step < 2, hasRow);
+                }
+                Assert.True(reader2.AdvanceCalledCount > 0);
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(priorSyncCtx);
+            }
+
+            static ValueTask<bool> MoveWithSuppressedFlow(IAsyncEnumerator<T> enumerator)
+            {
+                using (ExecutionContext.SuppressFlow())
+                {
+                    return enumerator.MoveNextAsync();
+                }
+            }
+        }
     }
 
     [Fact(Timeout = 15_000)]
@@ -480,18 +608,31 @@ public class FixedWidthAndJsonlPipeAllocationTests
             new SyncThrowCompletePipeReader(Encoding.UTF8.GetBytes("ALICE\n")),
             cancellationToken: methodCts.Token).GetAsyncEnumerator(enumCts.Token))
         {
+            var fwLinkedCts = GetLinkedCancellationSource(fwEnum);
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await fwEnum.MoveNextAsync());
             var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () => await fwEnum.DisposeAsync());
             Assert.Equal("sync-complete-failure", ex.Message);
+            Assert.Throws<ObjectDisposedException>(() => _ = fwLinkedCts.Token);
         }
 
         using var activeMethodCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         await using var csvEnum = Csv.ReadFromPipeReaderAsync(
             new SyncThrowCompletePipeReader(Encoding.UTF8.GetBytes("a,b\n")),
             cancellationToken: activeMethodCts.Token).GetAsyncEnumerator(enumCts.Token);
+        var csvLinkedCts = GetLinkedCancellationSource(csvEnum);
         Assert.True(await csvEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         var csvEx = await Assert.ThrowsAsync<InvalidOperationException>(async () => await csvEnum.DisposeAsync());
         Assert.Equal("sync-complete-failure", csvEx.Message);
+        Assert.Throws<ObjectDisposedException>(() => _ = csvLinkedCts.Token);
+
+        static CancellationTokenSource GetLinkedCancellationSource(object enumerator)
+        {
+            var field = enumerator.GetType().GetField("linkedCancellationSource", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(field);
+            var cts = field.GetValue(enumerator) as CancellationTokenSource;
+            Assert.NotNull(cts);
+            return cts;
+        }
     }
 
     private sealed class CrossThreadTwoChunkPipeReader(byte[] chunk1, byte[] chunk2, CancellationToken testCt)
@@ -753,12 +894,56 @@ public class FixedWidthAndJsonlPipeAllocationTests
         public override void Complete(Exception? exception = null) { }
     }
 
+    private sealed class BufferedAdvanceMutatingPipeReader(AsyncLocal<string?> ambient, byte[] chunk1, byte[] chunk2) : PipeReader
+    {
+        private int step;
+
+        public int AdvanceCalledCount { get; private set; }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            step++;
+            if (step == 1)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(chunk1), isCanceled: false, isCompleted: false));
+            }
+
+            if (step == 2)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(chunk2), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed)
+            => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            AdvanceCalledCount++;
+            ambient.Value = "mutated-by-advance";
+            SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+        }
+
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+    }
+
     private sealed class InlineHandoffContextPipeReader(
         AsyncLocal<string?> ambient,
         byte[] chunk1,
         byte[] chunk2,
         byte[] chunk3,
-        CancellationToken testCt) : PipeReader, IValueTaskSource<ReadResult>
+        CancellationToken testCt,
+        bool suppressFlowInCallback = false) : PipeReader, IValueTaskSource<ReadResult>
     {
         private ManualResetValueTaskSourceCore<ReadResult> core;
         private int step;
@@ -787,12 +972,28 @@ public class FixedWidthAndJsonlPipeAllocationTests
             {
                 core.Reset();
                 short token = core.Version;
-                _ = Task.Run(async () =>
+                if (!ExecutionContext.IsFlowSuppressed())
                 {
-                    await Task.Delay(5, testCt).ConfigureAwait(false);
-                    core.SetResult(new ReadResult(new ReadOnlySequence<byte>(combined12), isCanceled: false, isCompleted: false));
-                }, testCt);
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        ScheduleSecondRead();
+                    }
+                }
+                else
+                {
+                    ScheduleSecondRead();
+                }
+
                 return new ValueTask<ReadResult>(this, token);
+
+                void ScheduleSecondRead()
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(5, testCt).ConfigureAwait(false);
+                        core.SetResult(new ReadResult(new ReadOnlySequence<byte>(combined12), isCanceled: false, isCompleted: false));
+                    }, testCt);
+                }
             }
 
             ObservedThirdReadAmbient = ambient.Value;
@@ -810,9 +1011,35 @@ public class FixedWidthAndJsonlPipeAllocationTests
         {
             if (step == 1)
             {
-                ambient.Value = "refill-context";
                 core.SetResult(new ReadResult(new ReadOnlySequence<byte>(chunk1), isCanceled: false, isCompleted: false));
-                continuation(state);
+                if (suppressFlowInCallback)
+                {
+                    if (!ExecutionContext.IsFlowSuppressed())
+                    {
+                        using (ExecutionContext.SuppressFlow())
+                        {
+                            continuation(state);
+                        }
+                    }
+                    else
+                    {
+                        continuation(state);
+                    }
+                }
+                else if (ExecutionContext.Capture() is { } captured)
+                {
+                    ExecutionContext.Run(captured, static tuple =>
+                    {
+                        var (ambientLocal, cont, st) = ((AsyncLocal<string?>, Action<object?>, object?))tuple!;
+                        ambientLocal.Value = "refill-context";
+                        cont(st);
+                    }, (ambient, continuation, state));
+                }
+                else
+                {
+                    continuation(state);
+                }
+
                 return;
             }
 

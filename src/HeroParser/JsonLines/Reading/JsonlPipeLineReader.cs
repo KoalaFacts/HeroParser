@@ -102,26 +102,10 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
-            if (hasBufferedRead)
+            if (hasBufferedRead && TryTakeBufferedLine(out JsonlLine next))
             {
-                try
-                {
-                    BufferedStep step = TryAdvanceBuffered(out JsonlLine next);
-                    if (step == BufferedStep.Produced)
-                    {
-                        Current = next;
-                        return ValueTask.FromResult(true);
-                    }
-
-                    if (step == BufferedStep.Completed)
-                    {
-                        return ValueTask.FromResult(false);
-                    }
-                }
-                catch (JsonlException ex)
-                {
-                    return ValueTask.FromException<bool>(ex);
-                }
+                Current = next;
+                return ValueTask.FromResult(true);
             }
 
             return MoveNextSlow();
@@ -235,6 +219,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             private ManualResetValueTaskSourceCore<bool> core;
             private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
             private ExecutionContext? pendingExecutionContext;
+            private bool pendingFlowSuppressed;
             private int handoffState;
             private bool pendingResult;
             private Exception? pendingException;
@@ -250,6 +235,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 core.Reset();
                 readAwaiter = awaiter;
                 pendingExecutionContext = null;
+                pendingFlowSuppressed = false;
                 short token = core.Version;
                 RegisterAwaiterLoop();
                 return new ValueTask<bool>(this, token);
@@ -260,11 +246,20 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 while (true)
                 {
                     ExecutionContext? context = pendingExecutionContext;
+                    bool suppressFlow = pendingFlowSuppressed;
                     pendingExecutionContext = null;
+                    pendingFlowSuppressed = false;
                     Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
                     if (context is not null)
                     {
                         ExecutionContext.Run(context, registerInContext, this);
+                    }
+                    else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
+                    {
+                        using (ExecutionContext.SuppressFlow())
+                        {
+                            readAwaiter.OnCompleted(onReadCompleted);
+                        }
                     }
                     else
                     {
@@ -335,13 +330,15 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                         if (!nextRead.IsCompleted)
                         {
                             readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
-                            pendingExecutionContext = ExecutionContext.Capture();
+                            pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+                            pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
                             if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
                             {
                                 return;
                             }
 
                             pendingExecutionContext = null;
+                            pendingFlowSuppressed = false;
                             RegisterAwaiterLoop();
                             return;
                         }
@@ -369,44 +366,63 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 => core.OnCompleted(continuation, state, token, flags);
         }
 
-        private BufferedStep TryAdvanceBuffered(out JsonlLine nextLine)
+        private bool TryTakeBufferedLine(out JsonlLine nextLine)
         {
-            if (TryReadLine(ref bufferedData, out ReadOnlySequence<byte> lineSeq))
+            var candidate = bufferedData;
+            if (TryReadLine(ref candidate, out ReadOnlySequence<byte> lineSeq))
             {
                 if (lineSeq.Length > options.MaxLineSizeBytes)
                 {
-                    ReleaseBufferedRead(bufferedData.Start, bufferedExamined);
-                    throw new JsonlException(
-                        JsonlErrorCode.LineTooLong,
-                        string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
-                        lineNumber + 1);
+                    nextLine = default;
+                    return false;
                 }
 
+                bufferedData = candidate;
                 ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, ref firstLineEmitted, ref rentedLineBuffer);
                 lineNumber++;
                 nextLine = new JsonlLine(utf8, lineNumber);
+                return true;
+            }
+
+            if (bufferedIsCompleted && !bufferedData.IsEmpty && bufferedData.Length <= options.MaxLineSizeBytes)
+            {
+                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, ref firstLineEmitted, ref rentedLineBuffer);
+                // Keep hasBufferedRead true until the next MoveNextAsync or DisposeAsync so the borrowed pipe segment stays valid.
+                bufferedData = bufferedData.Slice(bufferedData.Length);
+                lineNumber++;
+                nextLine = new JsonlLine(utf8, lineNumber);
+                return true;
+            }
+
+            nextLine = default;
+            return false;
+        }
+
+        private BufferedStep TryAdvanceBuffered(out JsonlLine nextLine)
+        {
+            if (TryTakeBufferedLine(out nextLine))
+            {
                 return BufferedStep.Produced;
+            }
+
+            if (TryReadLine(ref bufferedData, out _))
+            {
+                ReleaseBufferedRead(bufferedData.Start, bufferedExamined);
+                throw new JsonlException(
+                    JsonlErrorCode.LineTooLong,
+                    string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
+                    lineNumber + 1);
             }
 
             if (bufferedIsCompleted)
             {
                 if (!bufferedData.IsEmpty)
                 {
-                    if (bufferedData.Length > options.MaxLineSizeBytes)
-                    {
-                        ReleaseBufferedRead(bufferedData.End, bufferedData.End);
-                        throw new JsonlException(
-                            JsonlErrorCode.LineTooLong,
-                            string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
-                            lineNumber + 1);
-                    }
-
-                    ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, ref firstLineEmitted, ref rentedLineBuffer);
-                    // Keep hasBufferedRead true until the next MoveNextAsync or DisposeAsync so the borrowed pipe segment stays valid.
-                    bufferedData = bufferedData.Slice(bufferedData.Length);
-                    lineNumber++;
-                    nextLine = new JsonlLine(utf8, lineNumber);
-                    return BufferedStep.Produced;
+                    ReleaseBufferedRead(bufferedData.End, bufferedData.End);
+                    throw new JsonlException(
+                        JsonlErrorCode.LineTooLong,
+                        string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
+                        lineNumber + 1);
                 }
 
                 ReleaseBufferedRead(bufferedData.End, bufferedData.End);

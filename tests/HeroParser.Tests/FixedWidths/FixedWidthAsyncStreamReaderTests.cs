@@ -736,6 +736,132 @@ public class FixedWidthAsyncStreamReaderTests
         Assert.Equal("TEST DATA", new string(reader.Current.RawRecord));
     }
 
+    [Theory(Timeout = 15_000)]
+    [InlineData("X\n")]
+    [InlineData("\nX\n")]
+    [InlineData("")]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task MoveNextAsync_TrailingCrAtMaxBufferSize_AcrossSeparateReads_ReadsCleanly(string tailChunk)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string maxLine = new('A', 4095);
+        byte[] firstChunk = Encoding.UTF8.GetBytes(maxLine + "\r");
+        byte[] secondChunk = Encoding.UTF8.GetBytes(tailChunk);
+
+        await using var stream = new TwoChunkStream(firstChunk, secondChunk);
+        await using var reader = new FixedWidthAsyncStreamReader(
+            stream,
+            FixedWidthReadOptions.Default,
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 4096);
+
+        Assert.True(await reader.MoveNextAsync(ct));
+        Assert.Equal(maxLine, new string(reader.Current.RawRecord));
+
+        if (tailChunk.Length > 0)
+        {
+            Assert.True(await reader.MoveNextAsync(ct));
+            Assert.Equal("X", new string(reader.Current.RawRecord));
+        }
+
+        Assert.False(await reader.MoveNextAsync(ct));
+    }
+
+    [Theory(Timeout = 15_000)]
+    [InlineData("DATA\n")]
+    [InlineData("\nDATA\n")]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task SkipRowsAndHeader_TrailingCrAtMaxBufferSize_AcrossSeparateReads_ReadsCleanly(string tailChunk)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string maxLine = new('H', 4095);
+        byte[] firstChunk = Encoding.UTF8.GetBytes(maxLine + "\r");
+        byte[] secondChunk = Encoding.UTF8.GetBytes(tailChunk);
+
+        await using var skipStream = new TwoChunkStream(firstChunk, secondChunk);
+        await using (var skipReader = new FixedWidthAsyncStreamReader(
+            skipStream,
+            new FixedWidthReadOptions { SkipRows = 1 },
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 4096))
+        {
+            Assert.True(await skipReader.MoveNextAsync(ct));
+            Assert.Equal("DATA", new string(skipReader.Current.RawRecord));
+            Assert.False(await skipReader.MoveNextAsync(ct));
+        }
+
+        await using var headerStream = new TwoChunkStream(firstChunk, secondChunk);
+        await using var headerReader = new FixedWidthAsyncStreamReader(
+            headerStream,
+            FixedWidthReadOptions.Default,
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 4096);
+        string? header = await headerReader.ReadHeaderRowTextAsync(ct);
+        Assert.Equal(maxLine, header);
+        Assert.True(await headerReader.MoveNextAsync(ct));
+        Assert.Equal("DATA", new string(headerReader.Current.RawRecord));
+        Assert.False(await headerReader.MoveNextAsync(ct));
+    }
+
+    private sealed class TwoChunkStream(byte[] firstChunk, byte[] secondChunk) : Stream
+    {
+        private int stage;
+        private int stageOffset;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+
+        public override int Read(Span<byte> buffer)
+        {
+            while (true)
+            {
+                byte[] source = stage switch
+                {
+                    0 => firstChunk,
+                    1 => secondChunk,
+                    _ => []
+                };
+                if (stage > 1)
+                {
+                    return 0;
+                }
+
+                if (stageOffset >= source.Length)
+                {
+                    stage++;
+                    stageOffset = 0;
+                    continue;
+                }
+
+                int toCopy = Math.Min(buffer.Length, source.Length - stageOffset);
+                source.AsSpan(stageOffset, toCopy).CopyTo(buffer);
+                stageOffset += toCopy;
+                return toCopy;
+            }
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(Read(buffer.Span));
+        }
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     private static MemoryStream CreateStream(string content, Encoding? encoding = null)
     {
         encoding ??= Encoding.UTF8;

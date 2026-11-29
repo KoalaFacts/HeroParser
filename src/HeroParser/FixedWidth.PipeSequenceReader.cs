@@ -78,7 +78,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         {
             try
             {
-                if (TryAdvanceBuffered(cancellationToken, out bool hasMore))
+                if (TryAdvanceBuffered(cancellationToken, allowRelease: false, out bool hasMore))
                 {
                     return ValueTask.FromResult(hasMore);
                 }
@@ -127,7 +127,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                     }
                 }
 
-                if (TryAdvanceBuffered(cancellationToken, out bool hasMore))
+                if (TryAdvanceBuffered(cancellationToken, allowRelease: true, out bool hasMore))
                 {
                     return ValueTask.FromResult(hasMore);
                 }
@@ -210,6 +210,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
         private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
         private CancellationToken cancellationToken;
         private ExecutionContext? pendingExecutionContext;
+        private bool pendingFlowSuppressed;
         private int handoffState;
         private bool pendingResult;
         private Exception? pendingException;
@@ -228,6 +229,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             this.cancellationToken = cancellationToken;
             readAwaiter = awaiter;
             pendingExecutionContext = null;
+            pendingFlowSuppressed = false;
             short token = core.Version;
             RegisterAwaiterLoop();
             return new ValueTask<bool>(this, token);
@@ -238,11 +240,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             while (true)
             {
                 ExecutionContext? context = pendingExecutionContext;
+                bool suppressFlow = pendingFlowSuppressed;
                 pendingExecutionContext = null;
+                pendingFlowSuppressed = false;
                 Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
                 if (context is not null)
                 {
                     ExecutionContext.Run(context, registerInContext, this);
+                }
+                else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        readAwaiter.OnCompleted(onReadCompleted);
+                    }
                 }
                 else
                 {
@@ -283,7 +294,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
 
                 while (true)
                 {
-                    if (owner.hasBufferedRead && owner.TryAdvanceBuffered(cancellationToken, out bool hasMore))
+                    if (owner.hasBufferedRead && owner.TryAdvanceBuffered(cancellationToken, allowRelease: true, out bool hasMore))
                     {
                         cancellationToken = default;
                         pendingResult = hasMore;
@@ -300,13 +311,15 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                     if (!nextRead.IsCompleted)
                     {
                         readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
-                        pendingExecutionContext = ExecutionContext.Capture();
+                        pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+                        pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
                         if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
                         {
                             return;
                         }
 
                         pendingExecutionContext = null;
+                        pendingFlowSuppressed = false;
                         RegisterAwaiterLoop();
                         return;
                     }
@@ -335,7 +348,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
             => core.OnCompleted(continuation, state, token, flags);
     }
 
-    private bool TryAdvanceBuffered(CancellationToken cancellationToken, out bool hasMore)
+    private bool TryAdvanceBuffered(CancellationToken cancellationToken, bool allowRelease, out bool hasMore)
     {
         var unreadBuffer = bufferedData;
         if (options.RecordLength is { } recordLength)
@@ -438,6 +451,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable
                 hasMore = true;
                 return true;
             }
+        }
+
+        if (!allowRelease)
+        {
+            bufferedData = unreadBuffer;
+            hasMore = false;
+            return false;
         }
 
         if (!bufferedIsCompleted)

@@ -861,6 +861,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
         private ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter readAwaiter;
         private CancellationToken cancellationToken;
         private ExecutionContext? pendingExecutionContext;
+        private bool pendingFlowSuppressed;
         private int handoffState;
         private bool pendingResult;
         private Exception? pendingException;
@@ -879,6 +880,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
             this.cancellationToken = cancellationToken;
             readAwaiter = awaiter;
             pendingExecutionContext = null;
+            pendingFlowSuppressed = false;
             short token = core.Version;
             RegisterAwaiterLoop();
             return new ValueTask<bool>(this, token);
@@ -889,11 +891,20 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
             while (true)
             {
                 ExecutionContext? context = pendingExecutionContext;
+                bool suppressFlow = pendingFlowSuppressed;
                 pendingExecutionContext = null;
+                pendingFlowSuppressed = false;
                 Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
                 if (context is not null)
                 {
                     ExecutionContext.Run(context, registerInContext, this);
+                }
+                else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        readAwaiter.OnCompleted(onReadCompleted);
+                    }
                 }
                 else
                 {
@@ -951,13 +962,15 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable
                     if (!nextRead.IsCompleted)
                     {
                         readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
-                        pendingExecutionContext = ExecutionContext.Capture();
+                        pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+                        pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
                         if (Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_REGISTERING) == HANDOFF_REGISTERING)
                         {
                             return;
                         }
 
                         pendingExecutionContext = null;
+                        pendingFlowSuppressed = false;
                         RegisterAwaiterLoop();
                         return;
                     }

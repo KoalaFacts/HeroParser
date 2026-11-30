@@ -49,6 +49,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         public long BomSegmentsVisited;
         public PipePendingRead<FixedWidthPipeSequenceReader>? PendingRead;
         public PipePendingRead<FixedWidthPipeSequenceReader>? AbandonedPendingRead;
+        public SequencePosition UnadvancedPosition;
+        public bool HasUnadvancedRead;
         public bool HasDeferredResult;
         public bool DeferredResult;
     }
@@ -209,7 +211,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         sourceLineNumber = options.TrackSourceLineNumbers ? 1 : 0;
         bool isUtf8 = encoding is null || Utf8SpanParser.IsUtf8Encoding(encoding);
         byte[]? bom;
-        if (encoding is null || ReferenceEquals(encoding, Encoding.UTF8))
+        if (encoding is null)
+        {
+            stateFlags |= FLAG_CONFIGURED_HAS_UTF8_PREAMBLE;
+            bom = null;
+        }
+        else if (ReferenceEquals(encoding, Encoding.UTF8))
         {
             stateFlags |= FLAG_CONFIGURED_HAS_UTF8_PREAMBLE | FLAG_UTF8_REPLACEMENT_FALLBACK;
             bom = null;
@@ -707,6 +714,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                         throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
                     }
 
+                    if (auxState is { HasUnadvancedRead: true } unadvanced)
+                    {
+                        SequencePosition pos = unadvanced.UnadvancedPosition;
+                        reader.AdvanceTo(pos, pos);
+                        unadvanced.HasUnadvancedRead = false;
+                        unadvanced.UnadvancedPosition = default;
+                    }
+
                     ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
@@ -807,13 +822,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         {
             // CancelPendingRead can cancel a read without canceling the caller's token.
             // Keep any buffered data unconsumed and unexamined so a retry can resume.
-            AdvanceZeroSuppressingErrors(result.Buffer.Start);
+            ReleaseOrRetainUnadvancedRead(result.Buffer.Start);
             throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
         }
 
         if (cancellationToken.IsCancellationRequested)
         {
-            AdvanceZeroSuppressingErrors(result.Buffer.Start);
+            ReleaseOrRetainUnadvancedRead(result.Buffer.Start);
             cancellationToken.ThrowIfCancellationRequested();
         }
 
@@ -824,7 +839,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             totalBytesRead += newBytes;
             if (options.MaxInputSize.HasValue && totalBytesRead > options.MaxInputSize.Value)
             {
-                AdvanceZeroSuppressingErrors(originalBuffer.Start);
+                ReleaseOrRetainUnadvancedRead(originalBuffer.Start);
             }
 
             options.ValidateInputSize(totalBytesRead);
@@ -1544,6 +1559,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                     releaseFailure = ExceptionDispatchInfo.Capture(ex);
                 }
             }
+            else if (auxState is { HasUnadvancedRead: true } unadvanced)
+            {
+                SequencePosition pos = unadvanced.UnadvancedPosition;
+                unadvanced.HasUnadvancedRead = false;
+                unadvanced.UnadvancedPosition = default;
+                try
+                {
+                    reader.AdvanceTo(pos, pos);
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    // Preserve the primary cancellation or limit failure when best-effort cleanup AdvanceTo repeats its fault.
+                }
+            }
 
             RetainedTrustedTail = false;
             bufferedData = default;
@@ -1786,7 +1815,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
-    private void AdvanceZeroSuppressingErrors(SequencePosition position)
+    private void ReleaseOrRetainUnadvancedRead(SequencePosition position)
     {
         try
         {
@@ -1794,7 +1823,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
-            // Preserve the primary limit or cancellation exception when cleanup AdvanceTo faults.
+            AuxState state = auxState ??= new AuxState();
+            state.HasUnadvancedRead = true;
+            state.UnadvancedPosition = position;
         }
     }
 

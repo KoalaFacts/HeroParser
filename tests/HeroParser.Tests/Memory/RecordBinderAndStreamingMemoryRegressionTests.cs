@@ -688,6 +688,53 @@ public sealed class RecordBinderAndStreamingMemoryRegressionTests
             deltaRows,
             scenario: "FixedWidth.CreateAsyncStreamReader fixed-length (suspending 4 KiB chunks)");
 
+        // Verify BridgePendingFileStreamReadAsync is never compiled as runtime-async (0x2000)
+        // and allocates O(1) across suspended reads on both net10.0 and net11.0.
+        System.Reflection.MethodInfo? csvBridgeMethod = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+            .GetMethod("BridgePendingFileStreamReadAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        Assert.NotNull(csvBridgeMethod);
+        Assert.Equal((System.Reflection.MethodImplAttributes)0, csvBridgeMethod.MethodImplementationFlags & (System.Reflection.MethodImplAttributes)0x2000);
+        var csvBridge = csvBridgeMethod.CreateDelegate<Func<ValueTask<int>, ValueTask<int>>>();
+
+        System.Reflection.MethodInfo? fwBridgeMethod = typeof(HeroParser.FixedWidths.Streaming.CountingReadStream)
+            .GetMethod("BridgePendingFileStreamReadAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        Assert.NotNull(fwBridgeMethod);
+        Assert.Equal((System.Reflection.MethodImplAttributes)0, fwBridgeMethod.MethodImplementationFlags & (System.Reflection.MethodImplAttributes)0x2000);
+
+        byte[] scratch = new byte[chunkSize];
+        async Task RunBridgeLoopAsync(int reads, bool useCsvBridge)
+        {
+            await using var stream = new SuspendingChunkReadStream(largeCsvBytes, chunkSize: 16);
+            int total = 0;
+            for (int i = 0; i < reads; i++)
+            {
+                ValueTask<int> raw = stream.ReadAsync(scratch, ct);
+                ValueTask<int> bridged = useCsvBridge
+                    ? csvBridge(raw)
+                    : HeroParser.FixedWidths.Streaming.CountingReadStream.BridgePendingFileStreamReadAsync(raw);
+                if (!bridged.IsCompleted)
+                {
+                    Assert.True(stream.TryCompletePendingRead());
+                }
+
+                total += await bridged;
+            }
+
+            Assert.True(total > 0);
+        }
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunBridgeLoopAsync(200, useCsvBridge: true),
+            () => RunBridgeLoopAsync(2_000, useCsvBridge: true),
+            deltaRows: 1_800,
+            scenario: "CsvAsyncStreamReader.BridgePendingFileStreamReadAsync");
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunBridgeLoopAsync(200, useCsvBridge: false),
+            () => RunBridgeLoopAsync(2_000, useCsvBridge: false),
+            deltaRows: 1_800,
+            scenario: "CountingReadStream.BridgePendingFileStreamReadAsync");
+
         // Exercise real sequential file handles end-to-end across 50,000 rows as well.
         string csvPath = Path.Combine(Path.GetTempPath(), $"heroparser-csv-alloc-{Guid.NewGuid():N}.csv");
         string fwPath = Path.Combine(Path.GetTempPath(), $"heroparser-fw-alloc-{Guid.NewGuid():N}.txt");

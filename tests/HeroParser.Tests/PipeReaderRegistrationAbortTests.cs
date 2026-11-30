@@ -3390,6 +3390,8 @@ public class PipeReaderRegistrationAbortTests
         // Call 2 returns 4 bytes ("AAAA"), then call 3 returns 4 bytes ("BBB\r") hitting maxBufferSize=8 and triggering HANDOFF_CAP_FALLBACK,
         // completing "AAAABBB" while thread 3's registering OnCompleted is still blocked before unwinding.
         ValueTask<bool> capMoveTask = fw.MoveNextAsync(ct);
+        Assert.False(capMoveTask.IsCompleted);
+        stream.AllowCall2Completion();
         Assert.True(await capMoveTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal("AAAABBB", fw.Current.RawRecord.ToString());
         Assert.True(stream.OldRegistrationPaused.Wait(TimeSpan.FromSeconds(5), ct));
@@ -3539,6 +3541,7 @@ public class PipeReaderRegistrationAbortTests
 
     private sealed class CapFallbackRaceStream(CancellationToken testToken) : Stream, IValueTaskSource<int>, IDisposable
     {
+        private readonly ManualResetEventSlim allowCall2Completion = new(false);
         private readonly ManualResetEventSlim allowOldRegistrationUnwind = new(false);
         private int calls;
         private Memory<byte> call2Destination;
@@ -3588,6 +3591,8 @@ public class PipeReaderRegistrationAbortTests
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
+        public void AllowCall2Completion() => allowCall2Completion.Set();
+
         public void AllowOldRegistrationUnwind() => allowOldRegistrationUnwind.Set();
 
         public void CompleteRow3()
@@ -3636,6 +3641,11 @@ public class PipeReaderRegistrationAbortTests
             {
                 new Thread(() =>
                 {
+                    if (!allowCall2Completion.Wait(TimeSpan.FromSeconds(5), testToken))
+                    {
+                        return;
+                    }
+
                     "AAAA"u8.CopyTo(call2Destination.Span);
                     call2Core.SetResult(4);
                     continuation(state);
@@ -3683,6 +3693,8 @@ public class PipeReaderRegistrationAbortTests
         {
             if (disposing)
             {
+                allowCall2Completion.Set();
+                allowCall2Completion.Dispose();
                 allowOldRegistrationUnwind.Set();
                 allowOldRegistrationUnwind.Dispose();
                 OldRegistrationPaused.Dispose();

@@ -47,7 +47,10 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         public CancellationTokenSource? LinkedCancellationSource;
         public PipePendingRead<LineEnumerator>? PendingRead;
         public PipePendingRead<LineEnumerator>? AbandonedPendingRead;
+        public SequencePosition UnadvancedConsumed;
+        public SequencePosition UnadvancedExamined;
         public JsonlLine DeferredLine;
+        public bool HasUnadvancedRead;
         public bool HasDeferredResult;
         public bool DeferredResult;
 
@@ -189,89 +192,80 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
             }
 
-            bool handedOffToSlow = false;
-            try
+            Current = default;
+
+            if (Completed)
             {
-                Current = default;
-
-                if (Completed)
-                {
-                    return ValueTask.FromResult(false);
-                }
-
-                if (!Validated)
-                {
-                    handedOffToSlow = true;
-                    return MoveNextSlow();
-                }
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return ValueTask.FromCanceled<bool>(cancellationToken);
-                }
-
-                if (asyncState is { HasDeferredResult: true } cold)
-                {
-                    cold.HasDeferredResult = false;
-                    if (cold.DeferredResult)
-                    {
-                        Current = cold.DeferredLine;
-                        cold.DeferredLine = default;
-                        return ValueTask.FromResult(true);
-                    }
-
-                    cold.DeferredLine = default;
-                    Completed = true;
-                    return ValueTask.FromResult(false);
-                }
-
-                TakeBufferedResult preScan = TakeBufferedResult.None;
-                SequencePosition preScanOversizedNextStart = default;
-                if (hasBufferedRead && bufferedIsTrustedMemory)
-                {
-                    preScan = TryTakeBufferedLine(out JsonlLine next, out preScanOversizedNextStart);
-                    if (preScan == TakeBufferedResult.Produced)
-                    {
-                        Current = next;
-                        return ValueTask.FromResult(true);
-                    }
-                }
-
-                handedOffToSlow = true;
-                return MoveNextSlow(preScan, preScanOversizedNextStart);
+                Volatile.Write(ref lifecycleState, STATE_IDLE);
+                return ValueTask.FromResult(false);
             }
-            catch (OperationCanceledException oce)
+
+            if (Validated
+                && !cancellationToken.IsCancellationRequested
+                && asyncState is not { HasDeferredResult: true }
+                && hasBufferedRead
+                && bufferedIsTrustedMemory
+                && TryTakeTrustedSingleSegmentLine(out JsonlLine next))
             {
-                var builder = AsyncValueTaskMethodBuilder<bool>.Create();
-                builder.SetException(oce);
-                return builder.Task;
+                Current = next;
+                Volatile.Write(ref lifecycleState, STATE_IDLE);
+                return ValueTask.FromResult(true);
             }
-            catch (Exception ex) when (ex is not StackOverflowException)
-            {
-                return ValueTask.FromException<bool>(ex);
-            }
-            finally
-            {
-                if (!handedOffToSlow)
-                {
-                    Volatile.Write(ref lifecycleState, STATE_IDLE);
-                }
-            }
+
+            return MoveNextSlow();
         }
 
-        private ValueTask<bool> MoveNextSlow(
-            TakeBufferedResult preScan = TakeBufferedResult.None,
-            SequencePosition preScanOversizedNextStart = default)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryTakeTrustedSingleSegmentLine(out JsonlLine nextLine)
         {
-            var scope = new MoveNextSlowScope(this, preScan, preScanOversizedNextStart);
+            if (!bufferedData.IsSingleSegment)
+            {
+                nextLine = default;
+                return false;
+            }
+
+            ReadOnlyMemory<byte> first = bufferedData.First;
+            ReadOnlySpan<byte> span = first.Span;
+            int lfIndex = span.IndexOf(LF);
+            if (lfIndex < 0)
+            {
+                nextLine = default;
+                return false;
+            }
+
+            int lineLength = lfIndex > 0 && span[lfIndex - 1] == CR ? lfIndex - 1 : lfIndex;
+            if (lineLength > options.MaxLineSizeBytes)
+            {
+                nextLine = default;
+                return false;
+            }
+
+            int sliceStart = 0;
+            if (!FirstLineEmitted)
+            {
+                FirstLineEmitted = true;
+                if (lineLength >= 3 && span[0] == 0xEF && span[1] == 0xBB && span[2] == 0xBF)
+                {
+                    sliceStart = 3;
+                }
+            }
+
+            ReadOnlyMemory<byte> utf8 = first[sliceStart..lineLength];
+            bufferedData = bufferedData.Slice(lfIndex + 1);
+            lineNumber++;
+            nextLine = new JsonlLine(utf8, lineNumber);
+            return true;
+        }
+
+        private ValueTask<bool> MoveNextSlow()
+        {
+            var scope = new MoveNextSlowScope(this);
             var builder = AsyncValueTaskMethodBuilder<bool>.Create();
             builder.Start(ref scope);
             return scope.Result;
         }
 
-        private ValueTask<bool> MoveNextSlowCore(
-            TakeBufferedResult preScan,
-            SequencePosition preScanOversizedNextStart)
+        private ValueTask<bool> MoveNextSlowCore()
         {
             bool handedOffToPending = false;
             try
@@ -288,79 +282,91 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
                 cancellationToken.ThrowIfCancellationRequested();
 
+                if (asyncState is { HasDeferredResult: true } deferredCold)
+                {
+                    deferredCold.HasDeferredResult = false;
+                    if (deferredCold.DeferredResult)
+                    {
+                        Current = deferredCold.DeferredLine;
+                        deferredCold.DeferredLine = default;
+                        return ValueTask.FromResult(true);
+                    }
+
+                    deferredCold.DeferredLine = default;
+                    Completed = true;
+                    return ValueTask.FromResult(false);
+                }
+
                 while (true)
                 {
-                    BufferedStep step;
-                    JsonlLine next;
-                    if (preScan != TakeBufferedResult.None)
+                    if (!hasBufferedRead)
                     {
-                        TakeBufferedResult initialTake = preScan;
-                        SequencePosition initialOversizedNextStart = preScanOversizedNextStart;
-                        preScan = TakeBufferedResult.None;
-                        preScanOversizedNextStart = default;
-                        step = CompleteBufferedStep(initialTake, initialOversizedNextStart, out next);
-                    }
-                    else
-                    {
-                        if (!hasBufferedRead)
+                        if (asyncState is { AbandonedPendingRead: { } abandoned } abCold)
                         {
-                            if (asyncState is { AbandonedPendingRead: { } abandoned } abCold)
+                            if (abandoned.TryDrainOrGetActiveDrainTask(out Task? activeDrainTask))
                             {
-                                if (abandoned.TryDrainOrGetActiveDrainTask(out Task? activeDrainTask))
-                                {
-                                    abCold.AbandonedPendingRead = null;
-                                }
-                                else if (activeDrainTask is not null)
-                                {
-                                    Volatile.Write(ref lifecycleState, STATE_PENDING);
-                                    handedOffToPending = true;
-                                    return WaitForAbandonedDrainAndMoveNextAsync(activeDrainTask);
-                                }
-                                else
-                                {
-                                    throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
-                                }
+                                abCold.AbandonedPendingRead = null;
                             }
-
-                            if (!PipeAbandonedReadRegistry.TryDrainOrGetActiveDrainTask(reader, out Task? sharedDrainTask))
+                            else if (activeDrainTask is not null)
                             {
-                                if (sharedDrainTask is not null)
-                                {
-                                    Volatile.Write(ref lifecycleState, STATE_PENDING);
-                                    handedOffToPending = true;
-                                    return WaitForAbandonedDrainAndMoveNextAsync(sharedDrainTask);
-                                }
-
-                                throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
-                            }
-
-                            ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
-                            if (!readTask.IsCompleted)
-                            {
-                                ColdAsyncState cold = asyncState ??= new ColdAsyncState();
-                                PipePendingRead<LineEnumerator> pending = cold.PendingRead is { CanReuse: true } reusable
-                                    ? reusable
-                                    : (cold.PendingRead = new PipePendingRead<LineEnumerator>(this));
                                 Volatile.Write(ref lifecycleState, STATE_PENDING);
                                 handedOffToPending = true;
-                                try
-                                {
-                                    return pending.Start(
-                                        readTask.ConfigureAwait(false).GetAwaiter(),
-                                        cancellationToken);
-                                }
-                                catch
-                                {
-                                    Volatile.Write(ref lifecycleState, STATE_IDLE);
-                                    throw;
-                                }
+                                return WaitForAbandonedDrainAndMoveNextAsync(activeDrainTask);
                             }
-
-                            ProcessReadResult(readTask.Result);
+                            else
+                            {
+                                throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
+                            }
                         }
 
-                        step = TryAdvanceBuffered(out next);
+                        if (!PipeAbandonedReadRegistry.TryDrainOrGetActiveDrainTask(reader, out Task? sharedDrainTask))
+                        {
+                            if (sharedDrainTask is not null)
+                            {
+                                Volatile.Write(ref lifecycleState, STATE_PENDING);
+                                handedOffToPending = true;
+                                return WaitForAbandonedDrainAndMoveNextAsync(sharedDrainTask);
+                            }
+
+                            throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
+                        }
+
+                        if (asyncState is { HasUnadvancedRead: true } unadvanced)
+                        {
+                            SequencePosition consumed = unadvanced.UnadvancedConsumed;
+                            SequencePosition examined = unadvanced.UnadvancedExamined;
+                            reader.AdvanceTo(consumed, examined);
+                            unadvanced.HasUnadvancedRead = false;
+                            unadvanced.UnadvancedConsumed = default;
+                            unadvanced.UnadvancedExamined = default;
+                        }
+
+                        ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
+                        if (!readTask.IsCompleted)
+                        {
+                            ColdAsyncState cold = asyncState ??= new ColdAsyncState();
+                            PipePendingRead<LineEnumerator> pending = cold.PendingRead is { CanReuse: true } reusable
+                                ? reusable
+                                : (cold.PendingRead = new PipePendingRead<LineEnumerator>(this));
+                            Volatile.Write(ref lifecycleState, STATE_PENDING);
+                            handedOffToPending = true;
+                            try
+                            {
+                                return pending.Start(
+                                    readTask.ConfigureAwait(false).GetAwaiter(),
+                                    cancellationToken);
+                            }
+                            catch
+                            {
+                                Volatile.Write(ref lifecycleState, STATE_IDLE);
+                                throw;
+                            }
+                        }
+
+                        ProcessReadResult(readTask.Result);
                     }
+
+                    BufferedStep step = TryAdvanceBuffered(out JsonlLine next);
 
                     if (step == BufferedStep.Produced)
                     {
@@ -411,14 +417,11 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             return await MoveNextSlow().ConfigureAwait(false);
         }
 
-        private struct MoveNextSlowScope(
-            LineEnumerator owner,
-            TakeBufferedResult preScan,
-            SequencePosition preScanOversizedNextStart) : IAsyncStateMachine
+        private struct MoveNextSlowScope(LineEnumerator owner) : IAsyncStateMachine
         {
             public ValueTask<bool> Result;
 
-            public void MoveNext() => Result = owner.MoveNextSlowCore(preScan, preScanOversizedNextStart);
+            public void MoveNext() => Result = owner.MoveNextSlowCore();
             public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
@@ -437,13 +440,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             if (result.IsCanceled)
             {
-                AdvanceZeroSuppressingErrors(result.Buffer.Start);
+                ReleaseOrRetainUnadvancedRead(result.Buffer.Start);
                 throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
             }
 
             if (cancellationToken.IsCancellationRequested)
             {
-                AdvanceZeroSuppressingErrors(result.Buffer.Start);
+                ReleaseOrRetainUnadvancedRead(result.Buffer.Start);
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
@@ -588,7 +591,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (takeResult == TakeBufferedResult.OversizedTerminated)
             {
                 Completed = true;
-                ReleaseBufferedReadSuppressingErrors(oversizedNextStart, bufferedData.End);
+                ReleaseBufferedReadSuppressingErrors(oversizedNextStart, oversizedNextStart);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
                     string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
@@ -620,7 +623,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (bufferedData.Length > options.MaxLineSizeBytes && !pendingCrLf)
             {
                 Completed = true;
-                ReleaseBufferedReadSuppressingErrors(bufferedData.Start, bufferedData.End);
+                ReleaseBufferedReadSuppressingErrors(bufferedData.Start, bufferedData.Start);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
                     string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
@@ -632,7 +635,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             return BufferedStep.NeedMoreData;
         }
 
-        private void AdvanceZeroSuppressingErrors(SequencePosition position)
+        private void ReleaseOrRetainUnadvancedRead(SequencePosition position)
         {
             try
             {
@@ -640,7 +643,10 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
-                // Preserve the primary cancellation exception when cleanup AdvanceTo faults.
+                ColdAsyncState cold = asyncState ??= new ColdAsyncState();
+                cold.HasUnadvancedRead = true;
+                cold.UnadvancedConsumed = position;
+                cold.UnadvancedExamined = position;
             }
         }
 
@@ -652,7 +658,10 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
-                // Preserve the primary LineTooLong exception when cleanup AdvanceTo faults.
+                ColdAsyncState cold = asyncState ??= new ColdAsyncState();
+                cold.HasUnadvancedRead = true;
+                cold.UnadvancedConsumed = consumed;
+                cold.UnadvancedExamined = examined;
             }
         }
 
@@ -760,6 +769,22 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                         {
                             releaseFailure = ExceptionDispatchInfo.Capture(ex);
                         }
+                    }
+                }
+                else if (asyncState is { HasUnadvancedRead: true } unadvanced)
+                {
+                    SequencePosition consumed = unadvanced.UnadvancedConsumed;
+                    SequencePosition examined = unadvanced.UnadvancedExamined;
+                    unadvanced.HasUnadvancedRead = false;
+                    unadvanced.UnadvancedConsumed = default;
+                    unadvanced.UnadvancedExamined = default;
+                    try
+                    {
+                        reader.AdvanceTo(consumed, examined);
+                    }
+                    catch (Exception ex) when (ex is not StackOverflowException)
+                    {
+                        // Preserve the primary cancellation or limit failure when best-effort cleanup AdvanceTo repeats its fault.
                     }
                 }
 

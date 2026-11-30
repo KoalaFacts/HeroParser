@@ -330,7 +330,9 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     {
         public PipePendingRead<CsvPipeSequenceReader>? PendingRead;
         public PipePendingRead<CsvPipeSequenceReader>? AbandonedPendingRead;
+        public SequencePosition UnadvancedPosition;
         public byte[]? UntrustedRowBuffer;
+        public bool HasUnadvancedRead;
         public bool HasDeferredResult;
         public bool DeferredResult;
         public bool DeferredFromBatch;
@@ -625,6 +627,14 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                         throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
                     }
 
+                    if (auxState is { HasUnadvancedRead: true } unadvanced)
+                    {
+                        SequencePosition pos = unadvanced.UnadvancedPosition;
+                        reader.AdvanceTo(pos, pos);
+                        unadvanced.HasUnadvancedRead = false;
+                        unadvanced.UnadvancedPosition = default;
+                    }
+
                     ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
@@ -724,13 +734,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             // CancelPendingRead can cancel this read even when the caller's token is not canceled.
             // Leave buffered bytes both unconsumed and unexamined. Otherwise a caller
             // that catches cancellation cannot resume until the writer appends more data.
-            AdvanceZeroSuppressingErrors(result.Buffer.Start);
+            ReleaseOrRetainUnadvancedRead(result.Buffer.Start);
             throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
         }
 
         if (cancellationToken.IsCancellationRequested)
         {
-            AdvanceZeroSuppressingErrors(result.Buffer.Start);
+            ReleaseOrRetainUnadvancedRead(result.Buffer.Start);
             cancellationToken.ThrowIfCancellationRequested();
         }
 
@@ -740,7 +750,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             totalSeen = totalBytesTracked + result.Buffer.Length;
             if (totalSeen > maxInputSize)
             {
-                AdvanceZeroSuppressingErrors(result.Buffer.Start);
+                ReleaseOrRetainUnadvancedRead(result.Buffer.Start);
                 options.ValidateInputSize(totalSeen);
             }
         }
@@ -1516,6 +1526,20 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     releaseFailure = ExceptionDispatchInfo.Capture(ex);
                 }
             }
+            else if (auxState is { HasUnadvancedRead: true } unadvanced)
+            {
+                SequencePosition pos = unadvanced.UnadvancedPosition;
+                unadvanced.HasUnadvancedRead = false;
+                unadvanced.UnadvancedPosition = default;
+                try
+                {
+                    reader.AdvanceTo(pos, pos);
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    // Preserve the primary cancellation or limit failure when best-effort cleanup AdvanceTo repeats its fault.
+                }
+            }
 
             bufferedData = default;
             bufferedFirstMemory = default;
@@ -1779,7 +1803,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
-    private void AdvanceZeroSuppressingErrors(SequencePosition position)
+    private void ReleaseOrRetainUnadvancedRead(SequencePosition position)
     {
         try
         {
@@ -1787,7 +1811,9 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
-            // Preserve the primary limit or cancellation exception when cleanup AdvanceTo faults.
+            AuxState state = auxState ??= new AuxState();
+            state.HasUnadvancedRead = true;
+            state.UnadvancedPosition = position;
         }
     }
 

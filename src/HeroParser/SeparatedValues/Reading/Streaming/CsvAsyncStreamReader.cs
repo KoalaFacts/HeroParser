@@ -709,9 +709,65 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         return false;
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private static async ValueTask<int> BridgePendingFileStreamReadAsync(ValueTask<int> pendingRead)
-        => await pendingRead.ConfigureAwait(false);
+    private static ValueTask<int> BridgePendingFileStreamReadAsync(ValueTask<int> pendingRead)
+    {
+        var stateMachine = new PooledReadBridgeStateMachine
+        {
+            State = -1,
+            Builder = PoolingAsyncValueTaskMethodBuilder<int>.Create(),
+            Awaiter = pendingRead.ConfigureAwait(false).GetAwaiter()
+        };
+        stateMachine.Builder.Start(ref stateMachine);
+        return stateMachine.Builder.Task;
+    }
+
+    private struct PooledReadBridgeStateMachine : IAsyncStateMachine
+    {
+        public int State;
+        public PoolingAsyncValueTaskMethodBuilder<int> Builder;
+        public ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter Awaiter;
+
+        public void MoveNext()
+        {
+            int result;
+            try
+            {
+                ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter awaiter;
+                if (State != 0)
+                {
+                    awaiter = Awaiter;
+                    if (!awaiter.IsCompleted)
+                    {
+                        State = 0;
+                        Builder.AwaitUnsafeOnCompleted(ref awaiter, ref this);
+                        return;
+                    }
+
+                    Awaiter = default;
+                }
+                else
+                {
+                    awaiter = Awaiter;
+                    Awaiter = default;
+                    State = -1;
+                }
+
+                result = awaiter.GetResult();
+            }
+            catch (Exception exception) when (exception is not StackOverflowException)
+            {
+                State = -2;
+                Awaiter = default;
+                Builder.SetException(exception);
+                return;
+            }
+
+            State = -2;
+            Builder.SetResult(result);
+        }
+
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
 
     private void CompleteStreamRead(int read)
     {

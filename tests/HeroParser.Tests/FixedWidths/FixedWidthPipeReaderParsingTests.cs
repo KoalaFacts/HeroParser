@@ -2369,7 +2369,7 @@ public class FixedWidthPipeReaderParsingTests
             Assert.Equal(1, dualFailPipe.CompleteCalls);
         }
 
-        // Part C: Latin1 + UTF-8 BOM + CommentCharacter = '\uFFFD' skips invalid UTF-8 comment rows without per-row Decoder allocation.
+        // Part C: Raw ReadFromPipeReaderAsync matches literal UTF-8 comment bytes, while typed readers with UTF-8/UTF-8-BOM skip invalid UTF-8 '\uFFFD' comment rows without per-row Decoder allocation.
         {
             byte[] commentAndRows = [0xEF, 0xBB, 0xBF, 0x80, (byte)'x', (byte)'\n', (byte)'A', (byte)'B', (byte)'\n'];
             var bomLatinPipe = new Pipe();
@@ -2385,7 +2385,7 @@ public class FixedWidthPipeReaderParsingTests
                 fffdRows.Add(Encoding.Latin1.GetString(row.RawRecord));
             }
 
-            Assert.Equal(["AB"], fffdRows);
+            Assert.Equal(["\u0080x", "AB"], fffdRows);
 
             var bomLatinTypedPipe = new Pipe();
             await bomLatinTypedPipe.Writer.WriteAsync(commentAndRows, ct);

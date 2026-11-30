@@ -564,24 +564,24 @@ public class FixedWidthAndJsonlPipeAllocationTests
         byte[] fwLine = "ABCD1234\n"u8.ToArray();
         byte[] csvLine = "a,b,c\n"u8.ToArray();
 
-        long jsonlBytes = await MeasureRealPipePerRowAllocationAsync(
+        long jsonlBytes = await Task.Run(() => MeasureRealPipePerRowAllocationAsync(
             jsonlLine,
             warmupLines,
             measuredLines,
-            r => Jsonl.ReadLinesAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
-            ct);
-        long fwBytes = await MeasureRealPipePerRowAllocationAsync(
+            (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct), ct);
+        long fwBytes = await Task.Run(() => MeasureRealPipePerRowAllocationAsync(
             fwLine,
             warmupLines,
             measuredLines,
-            r => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
-            ct);
-        long csvBytes = await MeasureRealPipePerRowAllocationAsync(
+            (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct), ct);
+        long csvBytes = await Task.Run(() => MeasureRealPipePerRowAllocationAsync(
             csvLine,
             warmupLines,
             measuredLines,
-            r => Csv.ReadFromPipeReaderAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
-            ct);
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            ct), ct);
 
         Assert.InRange(jsonlBytes, 0, measuredLines * 16);
         Assert.InRange(fwBytes, 0, measuredLines * 16);
@@ -591,15 +591,19 @@ public class FixedWidthAndJsonlPipeAllocationTests
             byte[] lineBytes,
             int warmupCount,
             int measuredCount,
-            Func<PipeReader, IAsyncEnumerator<T>> createEnumerator,
+            Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
             CancellationToken token)
         {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(10));
+            CancellationToken boundedToken = timeoutCts.Token;
+
             var pipe = new Pipe(new PipeOptions(
                 readerScheduler: PipeScheduler.Inline,
                 writerScheduler: PipeScheduler.Inline,
                 useSynchronizationContext: false));
 
-            await using var enumerator = createEnumerator(pipe.Reader);
+            await using var enumerator = createEnumerator(pipe.Reader, boundedToken);
             try
             {
                 for (int i = 0; i < warmupCount; i++)
@@ -607,8 +611,8 @@ public class FixedWidthAndJsonlPipeAllocationTests
                     ValueTask<bool> pending = enumerator.MoveNextAsync();
                     Assert.False(pending.IsCompleted);
                     pipe.Writer.Write(lineBytes);
-                    await pipe.Writer.FlushAsync(token);
-                    Assert.True(await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                    await pipe.Writer.FlushAsync(boundedToken);
+                    Assert.True(await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5), boundedToken));
                 }
 
                 long before = GC.GetAllocatedBytesForCurrentThread();
@@ -618,19 +622,19 @@ public class FixedWidthAndJsonlPipeAllocationTests
                     if (!pending.IsCompleted)
                     {
                         pipe.Writer.Write(lineBytes);
-                        ValueTask<FlushResult> flushTask = pipe.Writer.FlushAsync(token);
+                        ValueTask<FlushResult> flushTask = pipe.Writer.FlushAsync(boundedToken);
                         FlushResult flushResult = flushTask.IsCompletedSuccessfully
                             ? flushTask.Result
-                            : await flushTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                            : await flushTask;
                         if (flushResult.IsCanceled)
                         {
-                            throw new OperationCanceledException(token);
+                            throw new OperationCanceledException(boundedToken);
                         }
                     }
 
                     bool hasRow = pending.IsCompletedSuccessfully
                         ? pending.Result
-                        : await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                        : await pending;
                     if (!hasRow)
                     {
                         throw new InvalidOperationException("Unexpected EOF during suspended read test.");

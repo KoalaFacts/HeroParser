@@ -1580,7 +1580,9 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    // Preserve the primary cancellation or limit failure when best-effort cleanup AdvanceTo repeats its fault.
+                    unadvanced.HasUnadvancedRead = true;
+                    unadvanced.UnadvancedConsumed = consumed;
+                    unadvanced.UnadvancedExamined = consumed;
                 }
             }
 
@@ -1807,6 +1809,24 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     private ValueTask RedrainOnRepeatDisposeCore()
     {
         DrainAbandonedPendingReadIfCompleted();
+        if (!PipeCompleted && auxState is { HasUnadvancedRead: true } repeatUnadvanced)
+        {
+            SequencePosition consumed = repeatUnadvanced.UnadvancedConsumed;
+            repeatUnadvanced.HasUnadvancedRead = false;
+            repeatUnadvanced.UnadvancedConsumed = default;
+            repeatUnadvanced.UnadvancedExamined = default;
+            try
+            {
+                reader.AdvanceTo(consumed, consumed);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                repeatUnadvanced.HasUnadvancedRead = true;
+                repeatUnadvanced.UnadvancedConsumed = consumed;
+                repeatUnadvanced.UnadvancedExamined = consumed;
+            }
+        }
+
         if (!PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask))
         {
             return WaitForActiveDrainAsync(this, activeDrainTask!);

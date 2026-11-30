@@ -767,6 +767,24 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (prevLifecycle == STATE_DISPOSED)
             {
                 DrainAbandonedPendingReadIfCompleted();
+                if (asyncState is { HasUnadvancedRead: true } repeatUnadvanced)
+                {
+                    SequencePosition consumed = repeatUnadvanced.UnadvancedConsumed;
+                    repeatUnadvanced.HasUnadvancedRead = false;
+                    repeatUnadvanced.UnadvancedConsumed = default;
+                    repeatUnadvanced.UnadvancedExamined = default;
+                    try
+                    {
+                        reader.AdvanceTo(consumed, consumed);
+                    }
+                    catch (Exception ex) when (ex is not StackOverflowException)
+                    {
+                        repeatUnadvanced.HasUnadvancedRead = true;
+                        repeatUnadvanced.UnadvancedConsumed = consumed;
+                        repeatUnadvanced.UnadvancedExamined = consumed;
+                    }
+                }
+
                 if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(reader, asyncState?.AbandonedPendingRead, out Task? inFlightDrainTask))
                 {
                     return WaitForActiveDrainOnDisposeAsync(this, inFlightDrainTask!, releaseFailure: null);
@@ -822,7 +840,9 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     }
                     catch (Exception ex) when (ex is not StackOverflowException)
                     {
-                        // Preserve the primary cancellation or limit failure when best-effort cleanup AdvanceTo repeats its fault.
+                        unadvanced.HasUnadvancedRead = true;
+                        unadvanced.UnadvancedConsumed = consumed;
+                        unadvanced.UnadvancedExamined = consumed;
                     }
                 }
 

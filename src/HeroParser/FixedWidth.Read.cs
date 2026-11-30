@@ -550,7 +550,7 @@ public static partial class FixedWidth
                         encoding,
                         culture,
                         onError,
-                        leaveOpen: false,
+                        leaveOpen: true,
                         cancellationToken).GetAsyncEnumerator(cancellationToken);
                 }
                 catch

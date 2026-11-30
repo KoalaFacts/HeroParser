@@ -1368,14 +1368,20 @@ public class FixedWidthAndJsonlPipeLifecycleTests
         Assert.Equal("row1", Encoding.ASCII.GetString(firstRow));
         Assert.Equal(0, deterministicTracker.AdvanceCount);
 
-        pausingEncoding.Arm();
+        pausingEncoding.Arm(ct);
         Task<bool> parkedMoveTask = Task.Run(() => fwReader.MoveNextAsync(ct).AsTask(), ct);
-        await pausingEncoding.WaitForEnteredFastPathAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+        try
+        {
+            await pausingEncoding.WaitForEnteredFastPathAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
 
-        await Assert.ThrowsAsync<NotSupportedException>(() => fwReader.DisposeAsync().AsTask());
-        Assert.Equal(0, deterministicTracker.AdvanceCount);
+            await Assert.ThrowsAsync<NotSupportedException>(() => fwReader.DisposeAsync().AsTask());
+            Assert.Equal(0, deterministicTracker.AdvanceCount);
+        }
+        finally
+        {
+            pausingEncoding.ReleaseFastPath();
+        }
 
-        pausingEncoding.ReleaseFastPath();
         Assert.True(await parkedMoveTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
         byte[] secondRow = new byte[fwReader.Current.Length];
         fwReader.Current.CopyTo(secondRow);
@@ -1568,27 +1574,29 @@ public class FixedWidthAndJsonlPipeLifecycleTests
     {
         private readonly Encoding inner = ASCII;
         private int armed;
+        private CancellationToken pauseToken;
         private TaskCompletionSource? enteredFastPath;
         private TaskCompletionSource? releaseFastPath;
 
-        public void Arm()
+        public void Arm(CancellationToken ct)
         {
+            pauseToken = ct;
             enteredFastPath = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             releaseFastPath = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             Volatile.Write(ref armed, 1);
         }
 
         public Task WaitForEnteredFastPathAsync(CancellationToken ct)
-            => enteredFastPath!.Task.WaitAsync(ct);
+            => enteredFastPath!.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
 
-        public void ReleaseFastPath() => releaseFastPath!.TrySetResult();
+        public void ReleaseFastPath() => releaseFastPath?.TrySetResult();
 
         private void PauseIfArmed()
         {
             if (Interlocked.Exchange(ref armed, 0) == 1)
             {
                 enteredFastPath!.TrySetResult();
-                releaseFastPath!.Task.GetAwaiter().GetResult();
+                releaseFastPath!.Task.WaitAsync(TimeSpan.FromSeconds(5), pauseToken).GetAwaiter().GetResult();
             }
         }
 

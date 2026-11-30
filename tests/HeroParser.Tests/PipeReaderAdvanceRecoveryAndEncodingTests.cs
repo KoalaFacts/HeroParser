@@ -209,6 +209,35 @@ public sealed partial class PipeReaderAdvanceRecoveryAndEncodingTests
                 await pipeB.Reader.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
             }
         }
+
+        // 5. Jsonl.ReadLinesAsync early DisposeAsync transient AdvanceTo fault -> repeat DisposeAsync releases active read.
+        foreach (bool forwardBeforeThrow in new[] { false, true })
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("{}\n[]\n"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var proxy = new FaultingAdvancePipeReader(pipe.Reader, throwsRemaining: 1, forwardBeforeThrow, useOce: false);
+            var enumerator = Jsonl.ReadLinesAsync(proxy, cancellationToken: ct).GetAsyncEnumerator(ct);
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("{}", enumerator.Current.ToString());
+
+            var firstDisposeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("transient-advance", firstDisposeEx.Message);
+
+            // Second DisposeAsync retries releasing the unadvanced read cleanly.
+            await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            List<string> reopened = [];
+            await foreach (JsonlLine line in Jsonl.ReadLinesAsync(pipe.Reader, cancellationToken: ct))
+            {
+                reopened.Add(line.ToString());
+            }
+
+            Assert.Equal(["[]"], reopened);
+            await pipe.Reader.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        }
     }
 
     [Fact(Timeout = 15_000)]
@@ -257,6 +286,41 @@ public sealed partial class PipeReaderAdvanceRecoveryAndEncodingTests
                     Assert.Equal(builderCodes, staticCodes);
                 }
             }
+        }
+
+        // Verify PipeStreamCleanupScope disposes the PipeReader's AsStream adapter exactly once on both normal completion and fault.
+        {
+            var normalProxy = new SingleDisposePipeStreamReader(Encoding.Unicode.GetBytes("AA\r\nBB\r\n"));
+            List<string?> codes = [];
+            await foreach (var record in FixedWidth.DeserializeRecordsAsync<Utf16LineRecord>(
+                normalProxy,
+                options,
+                Encoding.Unicode,
+                cancellationToken: ct))
+            {
+                codes.Add(record.Code);
+            }
+
+            Assert.Equal(["AA", "BB"], codes);
+            Assert.Equal(1, normalProxy.AdapterStream.DisposeCalls);
+            Assert.Equal(1, normalProxy.CompleteCalls);
+
+            var faultProxy = new SingleDisposePipeStreamReader(Encoding.Unicode.GetBytes("AA\r\nBB\r\n"));
+            var faultEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            {
+                await foreach (var _ in FixedWidth.DeserializeRecordsAsync<Utf16LineRecord>(
+                    faultProxy,
+                    options,
+                    Encoding.Unicode,
+                    cancellationToken: ct))
+                {
+                    throw new InvalidOperationException("consumer-abort");
+                }
+            }).WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.Equal("consumer-abort", faultEx.Message);
+            Assert.Equal(1, faultProxy.AdapterStream.DisposeCalls);
+            Assert.Equal(1, faultProxy.CompleteCalls);
         }
     }
 
@@ -325,5 +389,45 @@ public sealed partial class PipeReaderAdvanceRecoveryAndEncodingTests
         public override ValueTask CompleteAsync(Exception? exception = null) => inner.CompleteAsync(exception);
         public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default) => inner.ReadAsync(cancellationToken);
         public override bool TryRead(out ReadResult result) => inner.TryRead(out result);
+    }
+
+    private sealed class SingleDisposePipeStreamReader(byte[] payload) : PipeReader
+    {
+        public SingleDisposeStream AdapterStream { get; } = new(payload);
+        public int CompleteCalls { get; private set; }
+
+        public override Stream AsStream(bool leaveOpen = false) => AdapterStream;
+        public override void AdvanceTo(SequencePosition consumed) => throw new NotSupportedException();
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => throw new NotSupportedException();
+        public override void CancelPendingRead() => throw new NotSupportedException();
+
+        public override void Complete(Exception? exception = null) => CompleteCalls++;
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            CompleteCalls++;
+            return ValueTask.CompletedTask;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public override bool TryRead(out ReadResult result) => throw new NotSupportedException();
+    }
+
+    private sealed class SingleDisposeStream(byte[] payload) : MemoryStream(payload, writable: false)
+    {
+        public int DisposeCalls { get; private set; }
+
+        public override ValueTask DisposeAsync()
+        {
+            DisposeCalls++;
+            if (DisposeCalls > 1)
+            {
+                return ValueTask.FromException(new IOException("Duplicate adapter stream disposal."));
+            }
+
+            return base.DisposeAsync();
+        }
     }
 }

@@ -123,6 +123,10 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private const int HANDOFF_ABORT_DELAYED_DRAIN = 9;
     private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 10;
 
+    private const int GATE_OPEN = 0;
+    private const int GATE_ADVANCING = 1;
+    private const int GATE_DISPOSING = 2;
+
     private static readonly ContextCallback registerInContext = static state =>
     {
         var self = (PipePendingRead<TOwner>)state!;
@@ -147,6 +151,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private Exception? pendingException;
     private Exception? abortedException;
     private TaskCompletionSource? drainCompletedTcs;
+    private int pipeCompletionGate;
     private int inFlight;
     private int awaitingGetResult;
     private long publishingState;
@@ -182,6 +187,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         registeringThreadId = 0;
         abortedException = null;
         drainCompletedTcs = null;
+        Volatile.Write(ref pipeCompletionGate, GATE_OPEN);
         Volatile.Write(ref handoffState, HANDOFF_NONE);
         Volatile.Write(ref inFlight, 1);
         short token = core.Version;
@@ -370,10 +376,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             try
             {
                 ReadResult drained = awaiter.GetResult();
-                if (!pending.owner.HasCompletedPipeReader)
-                {
-                    pending.owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                }
+                pending.AdvanceDrainedBufferIfOpen(drained);
             }
             catch (Exception drainEx) when (drainEx is not StackOverflowException)
             {
@@ -387,6 +390,90 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         }
 
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+
+    private void AdvanceDrainedBufferIfOpen(ReadResult drained)
+    {
+        if (owner.HasCompletedPipeReader ||
+            Interlocked.CompareExchange(ref pipeCompletionGate, GATE_ADVANCING, GATE_OPEN) != GATE_OPEN)
+        {
+            return;
+        }
+
+        try
+        {
+            owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+        }
+        finally
+        {
+            _ = Interlocked.CompareExchange(ref pipeCompletionGate, GATE_OPEN, GATE_ADVANCING);
+        }
+    }
+
+    public bool TryPrepareForDispose(out Task? activeDrainTask)
+    {
+        _ = TryDrainCompleted();
+        while (true)
+        {
+            int gate = Volatile.Read(ref pipeCompletionGate);
+            if (gate == GATE_DISPOSING)
+            {
+                activeDrainTask = null;
+                return true;
+            }
+
+            if (gate == GATE_OPEN)
+            {
+                if (Interlocked.CompareExchange(ref pipeCompletionGate, GATE_DISPOSING, GATE_OPEN) == GATE_OPEN)
+                {
+                    activeDrainTask = null;
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (Volatile.Read(ref drainCompletedTcs) is not { } tcs)
+            {
+                var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                tcs = Interlocked.CompareExchange(ref drainCompletedTcs, created, null) ?? created;
+            }
+
+            if (Volatile.Read(ref pipeCompletionGate) != GATE_ADVANCING)
+            {
+                continue;
+            }
+
+            activeDrainTask = tcs.Task;
+            return false;
+        }
+    }
+
+    public bool TryWaitForInFlightAdvance(out Task? activeDrainTask)
+    {
+        _ = TryDrainCompleted();
+        while (true)
+        {
+            if (Volatile.Read(ref pipeCompletionGate) != GATE_ADVANCING)
+            {
+                activeDrainTask = null;
+                return true;
+            }
+
+            if (Volatile.Read(ref drainCompletedTcs) is not { } tcs)
+            {
+                var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                tcs = Interlocked.CompareExchange(ref drainCompletedTcs, created, null) ?? created;
+            }
+
+            if (Volatile.Read(ref pipeCompletionGate) != GATE_ADVANCING)
+            {
+                continue;
+            }
+
+            activeDrainTask = tcs.Task;
+            return false;
+        }
     }
 
     public bool TryDrainCompleted()
@@ -562,7 +649,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             }
         }
 
-        if (entryState is HANDOFF_ABORTED or HANDOFF_ABORT_DRAINING_NOTIFIED)
+        if (entryState is not (HANDOFF_REGISTERING or HANDOFF_NONE or HANDOFF_ABORT_REQUESTED))
         {
             return;
         }
@@ -580,10 +667,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             try
             {
                 ReadResult drained = awaiter.GetResult();
-                if (!owner.HasCompletedPipeReader)
-                {
-                    owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                }
+                AdvanceDrainedBufferIfOpen(drained);
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {

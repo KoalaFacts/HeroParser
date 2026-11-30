@@ -973,24 +973,28 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             outcome = default;
 
             int initialState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-            if (initialState == HANDOFF_ABORTED)
+            while (initialState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DELAYED_DRAIN)
             {
-                return;
-            }
-
-            if (initialState == HANDOFF_ABORT_DRAINING)
-            {
-                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING_NOTIFIED, HANDOFF_ABORT_DRAINING) != HANDOFF_ABORT_DRAINING)
+                if (initialState == HANDOFF_ABORT_DRAINING)
+                {
+                    initialState = Interlocked.CompareExchange(
+                        ref handoffState,
+                        HANDOFF_ABORT_DRAINING_NOTIFIED,
+                        HANDOFF_ABORT_DRAINING);
+                    if (initialState == HANDOFF_ABORT_DRAINING)
+                    {
+                        return;
+                    }
+                }
+                else
                 {
                     _ = TryDrainAbandonedRead();
+                    return;
                 }
-
-                return;
             }
 
-            if (initialState == HANDOFF_ABORT_DELAYED_DRAIN)
+            if (initialState is not (HANDOFF_REGISTERING or HANDOFF_NONE))
             {
-                _ = TryDrainAbandonedRead();
                 return;
             }
 

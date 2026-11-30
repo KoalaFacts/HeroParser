@@ -663,6 +663,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
             Current = default;
 
+            bool handedOff = false;
             try
             {
                 DrainAbandonedPendingReadIfCompleted();
@@ -672,6 +673,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 }
 
                 bufferedData = default;
+                if (asyncState is { AbandonedPendingRead: { } abandoned } &&
+                    !abandoned.TryWaitForInFlightAdvance(out Task? activeDrainTask))
+                {
+                    handedOff = true;
+                    return WaitForActiveDrainOnDisposeAsync(this, activeDrainTask!);
+                }
+
                 return default;
             }
             catch (OperationCanceledException oce)
@@ -694,7 +702,25 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
                 }
 
-                asyncState?.DisposeLinkedCancellation();
+                if (!handedOff)
+                {
+                    asyncState?.DisposeLinkedCancellation();
+                }
+            }
+        }
+
+        private static async ValueTask WaitForActiveDrainOnDisposeAsync(
+            LineEnumerator owner,
+            Task activeDrainTask)
+        {
+            try
+            {
+                await activeDrainTask.ConfigureAwait(false);
+            }
+            finally
+            {
+                owner.DrainAbandonedPendingReadIfCompleted();
+                owner.asyncState?.DisposeLinkedCancellation();
             }
         }
 

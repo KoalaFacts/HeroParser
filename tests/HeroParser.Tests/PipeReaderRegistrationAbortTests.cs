@@ -3356,4 +3356,362 @@ public class PipeReaderRegistrationAbortTests
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => throw new InvalidOperationException("reg-fault");
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthAsyncStreamReader_CapFallbackCompletesBeforeRegisteringThreadUnwinds_PreservesSubsequentRows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var stream = new CapFallbackRaceStream(ct);
+        await using var fw = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(
+            stream,
+            new FixedWidthReadOptions { HasHeaderRow = false },
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 8,
+            maxBufferSize: 8);
+
+        Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("ROW1", fw.Current.RawRecord.ToString());
+
+        // MoveNextAsync #2 runs Read 2 ("AAAABBB\r" = cap 8), hits HANDOFF_CAP_FALLBACK, and yields "AAAABBB" on the callback
+        // while the registering thread is still paused inside OnCompleted.
+        ValueTask<bool> capMoveTask = fw.MoveNextAsync(ct);
+        Assert.True(await capMoveTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("AAAABBB", fw.Current.RawRecord.ToString());
+
+        // Consumer immediately issues MoveNextAsync #3 + #4 while the old registering thread unwinds from OnCompleted.
+        // Without retired=true before HANDOFF_CAP_FALLBACK and skipping field clears, MoveNextAsync #4 would read default awaiter (0 => premature EOF).
+        ValueTask<bool> row2Task = fw.MoveNextAsync(ct);
+        Assert.True(await row2Task.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("ROW2", fw.Current.RawRecord.ToString());
+
+        ValueTask<bool> row3Task = fw.MoveNextAsync(ct);
+        await Task.Delay(30, ct);
+        stream.AllowOldRegistrationUnwind();
+        Assert.True(await row3Task.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("ROW3", fw.Current.RawRecord.ToString());
+
+        Assert.False(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_DuplicateCallbacksDuringAbortDrain_ConsumesAwaiterOnce()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. CsvAsyncStreamReader duplicate callback delivery across HANDOFF_ABORT_DRAINING -> HANDOFF_ABORT_DRAINING_NOTIFIED.
+        {
+            await using var stream = new DuplicateCallbackAbortStream("a,b\n"u8.ToArray(), "c,d\n"u8.ToArray(), ct);
+            await using var csv = new HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader(
+                stream,
+                new CsvReadOptions(),
+                leaveOpen: true,
+                initialBufferSize: 4096);
+            Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await stream.DeliverBothCallbacksAndVerifySingleConsumeAsync(ct);
+            Assert.Equal(1, stream.GetResultCalls);
+            Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("c", csv.Current[0].ToString());
+            Assert.False(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        // 2. FixedWidthAsyncStreamReader (RawByteReadSource during BOM detection + SteadyStateRefillSource after row 1).
+        foreach (bool exerciseRawByteSource in new[] { true, false })
+        {
+            byte[] first = exerciseRawByteSource ? [] : "ROW1\n"u8.ToArray();
+            byte[] second = "ROW2\n"u8.ToArray();
+            await using var stream = new DuplicateCallbackAbortStream(first, second, ct);
+            await using var fw = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(
+                stream,
+                new FixedWidthReadOptions { HasHeaderRow = false },
+                Encoding.UTF8,
+                leaveOpen: true,
+                initialBufferSize: 4096);
+
+            if (!exerciseRawByteSource)
+            {
+                Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await stream.DeliverBothCallbacksAndVerifySingleConsumeAsync(ct);
+            Assert.Equal(1, stream.GetResultCalls);
+            Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("ROW2", fw.Current.RawRecord.ToString());
+            Assert.False(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_DisposeWhileAbandonedDrainInAdvanceTo_WaitsBeforeCompletingPipe()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await AssertDisposeWaitsForAdvanceAsync(
+            "a,b\n"u8.ToArray(),
+            expectPipeComplete: true,
+            p =>
+            {
+                var reader = Csv.CreatePipeSequenceReader(p, new CsvReadOptions());
+                return (reader, token => reader.MoveNextAsync(token));
+            },
+            ct);
+
+        await AssertDisposeWaitsForAdvanceAsync(
+            "ROW1\n"u8.ToArray(),
+            expectPipeComplete: true,
+            p =>
+            {
+                var enumerator = FixedWidth.ReadFromPipeReaderAsync(p, new FixedWidthReadOptions { HasHeaderRow = false }, ct).GetAsyncEnumerator(ct);
+                ValueTask<bool> MoveNext(CancellationToken _) => enumerator.MoveNextAsync();
+                return (enumerator, MoveNext);
+            },
+            ct);
+
+        await AssertDisposeWaitsForAdvanceAsync(
+            "{\"k\":1}\n"u8.ToArray(),
+            expectPipeComplete: false,
+            p =>
+            {
+                var enumerator = Jsonl.ReadLinesAsync(p, cancellationToken: ct).GetAsyncEnumerator(ct);
+                ValueTask<bool> MoveNext(CancellationToken _) => enumerator.MoveNextAsync();
+                return (enumerator, MoveNext);
+            },
+            ct);
+
+        static async Task AssertDisposeWaitsForAdvanceAsync(
+            byte[] firstChunk,
+            bool expectPipeComplete,
+            Func<PipeReader, (IAsyncDisposable Reader, Func<CancellationToken, ValueTask<bool>> MoveNext)> create,
+            CancellationToken token)
+        {
+            using var pipe = new PausedDrainPipeReader(firstChunk, "unused\n"u8.ToArray(), token);
+            var (reader, moveNext) = create(pipe);
+
+            Assert.True(await moveNext(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await moveNext(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+
+            Task drainTask = pipe.CompleteAbandonedReadAndWaitAsync(pauseInAdvance: true);
+            pipe.WaitUntilDrainEnteredAdvance();
+
+            ValueTask disposeTask = reader.DisposeAsync();
+            Assert.False(disposeTask.IsCompleted);
+            Assert.Equal(0, pipe.CompleteCalls);
+
+            pipe.ReleaseDrainAdvance();
+            await drainTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await disposeTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+
+            Assert.Equal(expectPipeComplete ? 1 : 0, pipe.CompleteCalls);
+        }
+    }
+
+    private sealed class CapFallbackRaceStream(CancellationToken testToken) : Stream, IValueTaskSource<int>, IDisposable
+    {
+        private readonly ManualResetEventSlim allowOldRegistrationUnwind = new(false);
+        private int calls;
+        private Memory<byte> destination;
+        private ManualResetValueTaskSourceCore<int> core;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref calls);
+            return call switch
+            {
+                1 => ReturnSync("ROW1\n"u8, buffer),
+                2 => StartPending(buffer),
+                3 => ReturnSync("\nROW2\n"u8, buffer),
+                4 => StartPending(buffer),
+                _ => ValueTask.FromResult(0)
+            };
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public void AllowOldRegistrationUnwind() => allowOldRegistrationUnwind.Set();
+
+        private ValueTask<int> StartPending(Memory<byte> buffer)
+        {
+            destination = buffer;
+            core.Reset();
+            return new ValueTask<int>(this, core.Version);
+        }
+
+        private static ValueTask<int> ReturnSync(ReadOnlySpan<byte> data, Memory<byte> buffer)
+        {
+            data.CopyTo(buffer.Span);
+            return ValueTask.FromResult(data.Length);
+        }
+
+        public int GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            int call = Volatile.Read(ref calls);
+            if (call == 2)
+            {
+                "AAAABBB\r"u8.CopyTo(destination.Span);
+                core.SetResult(8);
+                _ = Task.Run(() => continuation(state), testToken);
+                Assert.True(allowOldRegistrationUnwind.Wait(TimeSpan.FromSeconds(5), testToken));
+                return;
+            }
+
+            "ROW3\n"u8.CopyTo(destination.Span);
+            core.SetResult(5);
+            _ = Task.Run(() => continuation(state), testToken);
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                allowOldRegistrationUnwind.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class DuplicateCallbackAbortStream(byte[] firstChunk, byte[] secondChunk, CancellationToken testToken)
+        : Stream, IValueTaskSource<int>
+    {
+        private readonly TaskCompletionSource firstDrainPaused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim releaseFirstDrain = new(false);
+        private int reads;
+        private int onCompletedCalls;
+        private int getResultCalls;
+        private Action<object?>? callback1;
+        private object? state1;
+        private Action<object?>? callback2;
+        private object? state2;
+        private Memory<byte> destination;
+        private ManualResetValueTaskSourceCore<int> core;
+
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1 && firstChunk.Length > 0)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            if ((firstChunk.Length == 0 && call == 1) || (firstChunk.Length > 0 && call == 2))
+            {
+                destination = buffer;
+                core.Reset();
+                return new ValueTask<int>(this, core.Version);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public async Task DeliverBothCallbacksAndVerifySingleConsumeAsync(CancellationToken token)
+        {
+            secondChunk.CopyTo(destination.Span);
+            core.SetResult(secondChunk.Length);
+
+            Task t1 = Task.Run(() => callback1!(state1), token);
+            await firstDrainPaused.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+            // Second callback runs while drain holds HANDOFF_ABORT_DRAINING, flipping it to HANDOFF_ABORT_DRAINING_NOTIFIED;
+            // a subsequent duplicate delivery while still HANDOFF_ABORT_DRAINING_NOTIFIED must also return without touching GetResult.
+            callback2!(state2);
+            callback2!(state2);
+
+            releaseFirstDrain.Set();
+            await t1.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+            // Invoke second callback again after HANDOFF_ABORTED to cover both NOTIFIED and ABORTED entries.
+            callback2!(state2);
+        }
+
+        public int GetResult(short token)
+        {
+            int count = Interlocked.Increment(ref getResultCalls);
+            if (count == 1)
+            {
+                firstDrainPaused.TrySetResult();
+                Assert.True(releaseFirstDrain.Wait(TimeSpan.FromSeconds(5), testToken));
+            }
+
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            int call = Interlocked.Increment(ref onCompletedCalls);
+            if (call == 1)
+            {
+                callback1 = continuation;
+                state1 = state;
+                throw new InvalidOperationException("reg-fault");
+            }
+
+            callback2 = continuation;
+            state2 = state;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                releaseFirstDrain.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
 }

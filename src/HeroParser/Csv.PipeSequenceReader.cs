@@ -1379,6 +1379,12 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             bufferedFirstMemory = default;
             RetainedTrustedTail = false;
 
+            if (auxState is { AbandonedPendingRead: { } abandoned } &&
+                !abandoned.TryPrepareForDispose(out Task? activeDrainTask))
+            {
+                return DisposeAfterActiveDrainAsync(this, abandoned, activeDrainTask!, releaseFailure);
+            }
+
             PipeCompleted = true;
             ValueTask completeTask = reader.CompleteAsync();
             if (completeTask.IsCompleted)
@@ -1418,6 +1424,33 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             columnEndsBuffer = null!;
             ArrayPool<int>.Shared.Return(rentedEnds, clearArray: false);
         }
+    }
+
+    private static async ValueTask DisposeAfterActiveDrainAsync(
+        CsvPipeSequenceReader owner,
+        PipePendingRead<CsvPipeSequenceReader> abandoned,
+        Task activeDrainTask,
+        ExceptionDispatchInfo? releaseFailure)
+    {
+        try
+        {
+            await activeDrainTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            _ = abandoned.TryPrepareForDispose(out _);
+            owner.PipeCompleted = true;
+            try
+            {
+                await owner.reader.CompleteAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                owner.DrainAbandonedPendingReadIfCompleted();
+            }
+        }
+
+        releaseFailure?.Throw();
     }
 
     private static async ValueTask DisposeSlowAsync(

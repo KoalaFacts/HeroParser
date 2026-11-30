@@ -2315,24 +2315,28 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             outcome = default;
 
             int initialState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-            if (initialState == HANDOFF_ABORTED)
+            while (initialState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DELAYED_DRAIN)
             {
-                return;
-            }
-
-            if (initialState == HANDOFF_ABORT_DRAINING)
-            {
-                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING_NOTIFIED, HANDOFF_ABORT_DRAINING) != HANDOFF_ABORT_DRAINING)
+                if (initialState == HANDOFF_ABORT_DRAINING)
+                {
+                    initialState = Interlocked.CompareExchange(
+                        ref handoffState,
+                        HANDOFF_ABORT_DRAINING_NOTIFIED,
+                        HANDOFF_ABORT_DRAINING);
+                    if (initialState == HANDOFF_ABORT_DRAINING)
+                    {
+                        return;
+                    }
+                }
+                else
                 {
                     _ = TryDrainAbandonedRead();
+                    return;
                 }
-
-                return;
             }
 
-            if (initialState == HANDOFF_ABORT_DELAYED_DRAIN)
+            if (initialState is not (HANDOFF_REGISTERING or HANDOFF_NONE))
             {
-                _ = TryDrainAbandonedRead();
                 return;
             }
 
@@ -2778,6 +2782,14 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         failedState = activeState;
                     }
 
+                    if (failedState == HANDOFF_CAP_FALLBACK)
+                    {
+                        releaseLease = false;
+                        result = false;
+                        exception = null;
+                        return false;
+                    }
+
                     Volatile.Write(ref handoffState, HANDOFF_NONE);
                     if (failedState == HANDOFF_CONTINUE)
                     {
@@ -2788,14 +2800,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     cancellationToken = default;
                     callbackExecutionContext = null;
                     callbackFlowSuppressed = false;
-                    if (failedState == HANDOFF_CAP_FALLBACK)
-                    {
-                        releaseLease = false;
-                        result = false;
-                        exception = null;
-                        return false;
-                    }
-
                     releaseLease = true;
                     if (failedState == HANDOFF_DONE_RESULT)
                     {
@@ -2839,22 +2843,18 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     }
                 }
 
-                Volatile.Write(ref handoffState, HANDOFF_NONE);
-                if (state == HANDOFF_CONTINUE)
-                {
-                    continue;
-                }
-
                 if (state == HANDOFF_CAP_FALLBACK)
                 {
-                    readAwaiter = default;
-                    cancellationToken = default;
-                    callbackExecutionContext = null;
-                    callbackFlowSuppressed = false;
                     releaseLease = false;
                     result = false;
                     exception = null;
                     return false;
+                }
+
+                Volatile.Write(ref handoffState, HANDOFF_NONE);
+                if (state == HANDOFF_CONTINUE)
+                {
+                    continue;
                 }
 
                 releaseLease = true;
@@ -2892,24 +2892,28 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             outcome = default;
 
             int initialState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-            if (initialState == HANDOFF_ABORTED)
+            while (initialState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DELAYED_DRAIN)
             {
-                return;
-            }
-
-            if (initialState == HANDOFF_ABORT_DRAINING)
-            {
-                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING_NOTIFIED, HANDOFF_ABORT_DRAINING) != HANDOFF_ABORT_DRAINING)
+                if (initialState == HANDOFF_ABORT_DRAINING)
+                {
+                    initialState = Interlocked.CompareExchange(
+                        ref handoffState,
+                        HANDOFF_ABORT_DRAINING_NOTIFIED,
+                        HANDOFF_ABORT_DRAINING);
+                    if (initialState == HANDOFF_ABORT_DRAINING)
+                    {
+                        return;
+                    }
+                }
+                else
                 {
                     _ = TryDrainAbandonedRead();
+                    return;
                 }
-
-                return;
             }
 
-            if (initialState == HANDOFF_ABORT_DELAYED_DRAIN)
+            if (initialState is not (HANDOFF_REGISTERING or HANDOFF_NONE))
             {
-                _ = TryDrainAbandonedRead();
                 return;
             }
 
@@ -2970,6 +2974,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         owner.lineScanned = 0;
                         CancellationToken capToken = cancellationToken;
                         cancellationToken = default;
+                        Volatile.Write(ref retired, true);
                         int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CAP_FALLBACK, HANDOFF_CALLBACK_ACTIVE);
                         if (previousState == HANDOFF_ABORT_REQUESTED)
                         {

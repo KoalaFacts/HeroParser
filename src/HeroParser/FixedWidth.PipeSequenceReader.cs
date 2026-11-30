@@ -33,6 +33,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private sealed class AuxState
     {
         public Encoding? Encoding;
+        public Decoder? CommentDecoder;
+        public int CommentMaxCharsPerChunk;
         public byte[]? CommentPrefix;
         public bool DecodeCommentFallback;
         public bool ValidateDiscardedRows;
@@ -1247,13 +1249,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return false;
         }
 
-        return DecodeStartsWithComment(rowData, state.Encoding, commentChar);
+        Decoder decoder = state.CommentDecoder ??= state.Encoding.GetDecoder();
+        int maxChars = state.CommentMaxCharsPerChunk;
+        if (maxChars <= 0)
+        {
+            maxChars = state.Encoding.GetMaxCharCount(16);
+            state.CommentMaxCharsPerChunk = maxChars;
+        }
+
+        decoder.Reset();
+        return DecodeStartsWithComment(rowData, decoder, maxChars, commentChar);
     }
 
-    private static bool DecodeStartsWithComment(ReadOnlySequence<byte> rowData, Encoding encoding, char commentChar)
+    private static bool DecodeStartsWithComment(ReadOnlySequence<byte> rowData, Decoder decoder, int maxChars, char commentChar)
     {
-        Decoder decoder = encoding.GetDecoder();
-        int maxChars = encoding.GetMaxCharCount(16);
         char[]? rentedChars = maxChars > 64 ? ArrayPool<char>.Shared.Rent(maxChars) : null;
         try
         {
@@ -1440,6 +1449,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             RetainedTrustedTail = false;
             bufferedData = default;
 
+            if (auxState is { AbandonedPendingRead: { } abandoned } &&
+                !abandoned.TryPrepareForDispose(out Task? activeDrainTask))
+            {
+                return DisposeAfterActiveDrainAsync(this, abandoned, activeDrainTask!, releaseFailure);
+            }
+
             PipeCompleted = true;
             ValueTask completeTask = reader.CompleteAsync();
             if (completeTask.IsCompleted)
@@ -1467,6 +1482,33 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             RetainedTrustedTail = false;
             bufferedData = default;
         }
+    }
+
+    private static async ValueTask DisposeAfterActiveDrainAsync(
+        FixedWidthPipeSequenceReader owner,
+        PipePendingRead<FixedWidthPipeSequenceReader> abandoned,
+        Task activeDrainTask,
+        ExceptionDispatchInfo? releaseFailure)
+    {
+        try
+        {
+            await activeDrainTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            _ = abandoned.TryPrepareForDispose(out _);
+            owner.PipeCompleted = true;
+            try
+            {
+                await owner.reader.CompleteAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                owner.DrainAbandonedPendingReadIfCompleted();
+            }
+        }
+
+        releaseFailure?.Throw();
     }
 
     private static async ValueTask DisposeSlowAsync(

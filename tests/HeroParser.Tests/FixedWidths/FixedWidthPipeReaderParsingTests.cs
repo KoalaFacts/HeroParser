@@ -2061,4 +2061,91 @@ public class FixedWidthPipeReaderParsingTests
         Assert.Single(rows);
         Assert.Equal("DA", rows[0]);
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_CustomDecoderFallbackCommentCheck_ReusesSingleDecoderAcrossRows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var encoding = new CountingCustomFallbackEncoding();
+        var options = new FixedWidthReadOptions
+        {
+            HasHeaderRow = false,
+            CommentCharacter = '§'
+        };
+
+        const int dataRowCount = 200;
+        var ms = new MemoryStream();
+        await using (ms)
+        {
+            // Comment row starting with 0x80 (fallback decodes to '§') followed by 200 ordinary rows.
+            byte[] commentRow = [0x80, (byte)'c', (byte)'m', (byte)'\n'];
+            ms.Write(commentRow);
+            byte[] dataRow = [(byte)'A', (byte)'B', (byte)'\n'];
+            for (int i = 0; i < dataRowCount; i++)
+            {
+                ms.Write(dataRow);
+            }
+
+            ms.Position = 0;
+            var pipe = PipeReader.Create(ms);
+            int count = 0;
+            await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                pipe,
+                options,
+                encoding,
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                Assert.Equal("AB", record.Name);
+                count++;
+            }
+
+            Assert.Equal(dataRowCount, count);
+            Assert.Equal(1, encoding.GetDecoderCalls);
+        }
+    }
+
+    private sealed class CountingCustomFallbackEncoding()
+        : Encoding(codePage: 0, EncoderFallback.ExceptionFallback, new CustomCommentFallback())
+    {
+        private int getDecoderCalls;
+
+        public int GetDecoderCalls => Volatile.Read(ref getDecoderCalls);
+        public override int GetByteCount(char[] chars, int index, int count) => throw new EncoderFallbackException();
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex) => throw new EncoderFallbackException();
+        public override int GetCharCount(byte[] bytes, int index, int count) => count;
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex) => DecodeBytes(bytes, byteIndex, byteCount, chars, charIndex);
+        public override int GetMaxByteCount(int charCount) => charCount;
+        public override int GetMaxCharCount(int byteCount) => byteCount;
+
+        public override Decoder GetDecoder()
+        {
+            Interlocked.Increment(ref getDecoderCalls);
+            return new CountingDecoder();
+        }
+
+        private static int DecodeBytes(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+        {
+            for (int i = 0; i < byteCount; i++)
+            {
+                byte b = bytes[byteIndex + i];
+                chars[charIndex + i] = b == 0x80 ? '§' : (char)b;
+            }
+
+            return byteCount;
+        }
+
+        private sealed class CountingDecoder : Decoder
+        {
+            public override int GetCharCount(byte[] bytes, int index, int count) => count;
+            public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+                => DecodeBytes(bytes, byteIndex, byteCount, chars, charIndex);
+        }
+
+        private sealed class CustomCommentFallback : DecoderFallback
+        {
+            public override int MaxCharCount => 1;
+            public override DecoderFallbackBuffer CreateFallbackBuffer() => throw new NotSupportedException();
+        }
+    }
 }

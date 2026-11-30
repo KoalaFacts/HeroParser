@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 using System.Globalization;
 
@@ -57,6 +58,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private int currentRowLength;
     private int currentLineNumber;
     private int currentSourceLineNumber;
+    private int lineScanned;
+    private SteadyStateRefillSource? steadyRefillSource;
+
+    private bool IsSteadyState =>
+        configuredPreambleSettled
+        && !detectEncoding
+        && initialRowsSkipped >= (options.HasHeaderRow ? (long)options.SkipRows + 1 : options.SkipRows);
 
     /// <summary>The current row; valid until the next <see cref="MoveNextAsync"/> call.</summary>
     public FixedWidthCharSpanRow Current
@@ -149,15 +157,85 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     /// </summary>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns><see langword="true"/> when another record was parsed; otherwise, <see langword="false"/>.</returns>
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    public async ValueTask<bool> MoveNextAsync(CancellationToken cancellationToken = default)
+    public ValueTask<bool> MoveNextAsync(CancellationToken cancellationToken = default)
     {
-        EnterActiveOperation();
+        try
+        {
+            EnterActiveOperation();
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            return ValueTask.FromException<bool>(ex);
+        }
+
+        bool handedOff = false;
         try
         {
             hasCurrent = false;
-            cancellationToken.ThrowIfCancellationRequested();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return FromCanceledException(new OperationCanceledException(cancellationToken));
+            }
 
+            if (!IsSteadyState)
+            {
+                handedOff = true;
+                return MoveNextInitialAsync(cancellationToken);
+            }
+
+            while (true)
+            {
+                if (TryMoveNextSteadyState(cancellationToken, out bool hasRow, out ValueTask<int> pendingRead, out bool useCapFallback))
+                {
+                    return ValueTask.FromResult(hasRow);
+                }
+
+                if (useCapFallback)
+                {
+                    lineScanned = 0;
+                    handedOff = true;
+                    return MoveNextCapFallbackAsync(cancellationToken);
+                }
+
+                if (pendingRead.IsCompleted)
+                {
+                    CompleteSteadyByteRead(pendingRead.GetAwaiter().GetResult(), cancellationToken);
+                    continue;
+                }
+
+                handedOff = true;
+                return (steadyRefillSource ??= new SteadyStateRefillSource(this)).Start(pendingRead, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException oce)
+        {
+            return FromCanceledException(oce);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            return ValueTask.FromException<bool>(ex);
+        }
+        finally
+        {
+            if (!handedOff)
+            {
+                ExitActiveOperation();
+            }
+        }
+    }
+
+    private static ValueTask<bool> FromCanceledException(OperationCanceledException oce)
+    {
+        var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+        builder.SetException(oce);
+        return builder.Task;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> MoveNextInitialAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
             // Use a widened sum and resume any partial skip after cancellation.
             if (recordCount == 0)
             {
@@ -183,6 +261,414 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         {
             ExitActiveOperation();
         }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private async ValueTask<bool> MoveNextCapFallbackAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await MoveNextLineBasedAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ExitActiveOperation();
+        }
+    }
+
+    private bool TryMoveNextSteadyState(
+        CancellationToken cancellationToken,
+        out bool hasRow,
+        out ValueTask<int> pendingRead,
+        out bool useCapFallback)
+    {
+        if (options.RecordLength is { } fixedLength)
+        {
+            return TryMoveNextFixedLengthSteady(fixedLength, cancellationToken, out hasRow, out pendingRead, out useCapFallback);
+        }
+
+        return TryMoveNextLineBasedSteady(cancellationToken, out hasRow, out pendingRead, out useCapFallback);
+    }
+
+    private bool TryMoveNextFixedLengthSteady(
+        int recordLength,
+        CancellationToken cancellationToken,
+        out bool hasRow,
+        out ValueTask<int> pendingRead,
+        out bool useCapFallback)
+    {
+        useCapFallback = false;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var available = length - offset;
+
+            if (available >= recordLength)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                recordCount++;
+                if (recordCount > options.MaxRecordCount)
+                {
+                    throw new FixedWidthException(
+                        FixedWidthErrorCode.TooManyRecords,
+                        $"Maximum record count of {options.MaxRecordCount} exceeded.");
+                }
+
+                int rowStartLine = trackLineNumbers ? sourceLineNumber : 0;
+                currentRowStart = offset;
+                currentRowLength = recordLength;
+                currentLineNumber = recordCount;
+                currentSourceLineNumber = rowStartLine;
+
+                if (trackLineNumbers)
+                {
+                    sourceLineNumber += new FixedWidthLineScanner().CountNewlines(buffer.AsSpan(offset, recordLength), ref previousRecordEndedWithCr);
+                }
+
+                offset += recordLength;
+                ThrowIfDisposed();
+                hasCurrent = true;
+                hasRow = true;
+                pendingRead = default;
+                return true;
+            }
+
+            if (endOfStream)
+            {
+                if (available > 0)
+                {
+                    if (recordCount >= options.MaxRecordCount)
+                    {
+                        throw new FixedWidthException(
+                            FixedWidthErrorCode.TooManyRecords,
+                            $"Maximum record count of {options.MaxRecordCount} exceeded.");
+                    }
+
+                    throw new FixedWidthException(
+                        FixedWidthErrorCode.InvalidRecordLength,
+                        $"Expected record length of {recordLength}, but only {available} characters remaining.",
+                        recordCount + 1);
+                }
+
+                hasRow = false;
+                pendingRead = default;
+                return true;
+            }
+
+            if (!TryFillBufferSteadySyncOrStartRead(cancellationToken, out pendingRead))
+            {
+                hasRow = false;
+                return false;
+            }
+        }
+    }
+
+    private bool TryMoveNextLineBasedSteady(
+        CancellationToken cancellationToken,
+        out bool hasRow,
+        out ValueTask<int> pendingRead,
+        out bool useCapFallback)
+    {
+        useCapFallback = false;
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int available = length - offset;
+            if (available == 0 && endOfStream)
+            {
+                lineScanned = 0;
+                hasRow = false;
+                pendingRead = default;
+                return true;
+            }
+
+            int lineEnd = -1;
+            if (lineScanned < available)
+            {
+                int relativeEnd = new FixedWidthLineScanner().FindLineEnd(buffer.AsSpan(offset + lineScanned, available - lineScanned));
+                if (relativeEnd >= 0)
+                {
+                    lineEnd = lineScanned + relativeEnd;
+                }
+            }
+
+            int stagedTerminatorChars = 0;
+            if (lineEnd == -1)
+            {
+                if (!endOfStream)
+                {
+                    if (available >= maxBufferSize)
+                    {
+                        useCapFallback = true;
+                        hasRow = false;
+                        pendingRead = default;
+                        return false;
+                    }
+
+                    lineScanned = available;
+                    if (!TryFillBufferSteadySyncOrStartRead(cancellationToken, out pendingRead))
+                    {
+                        hasRow = false;
+                        return false;
+                    }
+
+                    continue;
+                }
+            }
+            else if (!endOfStream && lineEnd == available - 1 && buffer[offset + lineEnd] == '\r')
+            {
+                if (TryPeekTrailingCrFromStaged(out int stagedCharsToConsume))
+                {
+                    stagedTerminatorChars = stagedCharsToConsume;
+                }
+                else if (available >= maxBufferSize)
+                {
+                    useCapFallback = true;
+                    hasRow = false;
+                    pendingRead = default;
+                    return false;
+                }
+                else
+                {
+                    lineScanned = lineEnd;
+                    if (!TryFillBufferSteadySyncOrStartRead(cancellationToken, out pendingRead))
+                    {
+                        hasRow = false;
+                        return false;
+                    }
+
+                    continue;
+                }
+            }
+
+            var span = buffer.AsSpan(offset, available);
+            ReadOnlySpan<char> line;
+            int consumed;
+
+            if (lineEnd == -1)
+            {
+                line = span;
+                consumed = span.Length;
+            }
+            else
+            {
+                line = span[..lineEnd];
+                consumed = lineEnd + 1;
+                if (lineEnd < span.Length - 1 && span[lineEnd] == '\r' && span[lineEnd + 1] == '\n')
+                {
+                    consumed++;
+                }
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            CommitStagedTerminator(stagedTerminatorChars);
+            int rowStartLine = trackLineNumbers ? sourceLineNumber : 0;
+            offset += consumed;
+            lineScanned = 0;
+
+            if (line.IsEmpty && options.SkipEmptyLines)
+            {
+                if (trackLineNumbers)
+                    sourceLineNumber++;
+                continue;
+            }
+
+            if (options.CommentCharacter is { } commentChar && line.Length > 0 && line[0] == commentChar)
+            {
+                if (trackLineNumbers)
+                    sourceLineNumber++;
+                continue;
+            }
+
+            recordCount++;
+            if (recordCount > options.MaxRecordCount)
+            {
+                throw new FixedWidthException(
+                    FixedWidthErrorCode.TooManyRecords,
+                    $"Maximum record count of {options.MaxRecordCount} exceeded.");
+            }
+
+            currentRowStart = offset - consumed;
+            currentRowLength = line.Length;
+            currentLineNumber = recordCount;
+            currentSourceLineNumber = rowStartLine;
+
+            if (trackLineNumbers)
+                sourceLineNumber++;
+
+            ThrowIfDisposed();
+            hasCurrent = true;
+            hasRow = true;
+            pendingRead = default;
+            return true;
+        }
+    }
+
+    private bool TryFillBufferSteadySyncOrStartRead(CancellationToken cancellationToken, out ValueTask<int> pendingRead)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (offset > 0)
+        {
+            var remaining = buffer.AsSpan(offset, length - offset);
+            remaining.CopyTo(buffer);
+            length = remaining.Length;
+            offset = 0;
+        }
+
+        while (true)
+        {
+            if (stagedOffset < stagedLength)
+            {
+                CopyStagedToBuffer(Math.Min(buffer.Length, maxBufferSize));
+                pendingRead = default;
+                return true;
+            }
+
+            if (byteOffset < byteLength)
+            {
+                int availableBytes = byteLength - byteOffset;
+                int charCapacity = Math.Min(buffer.Length, maxBufferSize);
+                int availableChars = charCapacity - length;
+
+                int maxCharsNeeded = activeEncoding.GetMaxCharCount(availableBytes);
+                if (maxCharsNeeded > availableChars)
+                {
+                    if (availableChars == 0 && buffer.Length < maxBufferSize)
+                    {
+                        GrowCharBuffer();
+                        continue;
+                    }
+
+                    EnsureStagedBuffer(maxCharsNeeded);
+
+                    bool isFinalSliceAtStage = streamEof;
+                    int decoded = decoder.GetChars(byteBuffer, byteOffset, availableBytes, stagedChars!, 0, flush: isFinalSliceAtStage);
+                    ThrowIfDisposed();
+                    byteOffset += availableBytes;
+                    if (isFinalSliceAtStage)
+                    {
+                        decoderFlushed = true;
+                    }
+
+                    if (decoded == 0)
+                    {
+                        ReleaseStagedBuffer();
+                        continue;
+                    }
+
+                    if (decoded <= availableChars)
+                    {
+                        stagedChars.AsSpan(0, decoded).CopyTo(buffer.AsSpan(length));
+                        length += decoded;
+                        ReleaseStagedBuffer();
+                        pendingRead = default;
+                        return true;
+                    }
+
+                    stagedOffset = 0;
+                    stagedLength = decoded;
+                    CopyStagedToBuffer(charCapacity);
+                    pendingRead = default;
+                    return true;
+                }
+
+                bool isFinalSlice = streamEof;
+                int charsUsed = decoder.GetChars(byteBuffer, byteOffset, availableBytes, buffer, length, flush: isFinalSlice);
+                ThrowIfDisposed();
+                byteOffset += availableBytes;
+                length += charsUsed;
+                if (isFinalSlice)
+                {
+                    decoderFlushed = true;
+                }
+
+                if (charsUsed > 0)
+                {
+                    pendingRead = default;
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (streamEof)
+            {
+                if (decoderFlushed)
+                {
+                    endOfStream = true;
+                    pendingRead = default;
+                    return true;
+                }
+
+                int maxFlushChars = Math.Max(activeEncoding.GetMaxCharCount(2), activeEncoding.GetMaxCharCount(0) * 2);
+                int charCapacity = Math.Min(buffer.Length, maxBufferSize);
+                if (charCapacity - length >= maxFlushChars)
+                {
+                    int flushedChars = decoder.GetChars(byteBuffer, 0, 0, buffer, length, flush: true);
+                    length += flushedChars;
+                    decoderFlushed = true;
+                    if (flushedChars == 0)
+                    {
+                        endOfStream = true;
+                    }
+                }
+                else
+                {
+                    EnsureStagedBuffer(maxFlushChars);
+                    int flushedChars = decoder.GetChars(byteBuffer, 0, 0, stagedChars!, 0, flush: true);
+                    decoderFlushed = true;
+                    if (flushedChars == 0)
+                    {
+                        endOfStream = true;
+                        pendingRead = default;
+                        return true;
+                    }
+
+                    stagedOffset = 0;
+                    stagedLength = flushedChars;
+                    CopyStagedToBuffer(charCapacity);
+                }
+
+                pendingRead = default;
+                return true;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            ThrowIfDisposed();
+            byteOffset = 0;
+            byteLength = 0;
+            ValueTask<int> readTask = countingStream.ReadInnerAsync(byteBuffer.AsMemory(0, readChunkSize), cancellationToken);
+            if (readTask.IsCompletedSuccessfully)
+            {
+                CompleteSteadyByteRead(readTask.Result, cancellationToken);
+                continue;
+            }
+
+            if (readTask.IsCompleted)
+            {
+                CompleteSteadyByteRead(readTask.GetAwaiter().GetResult(), cancellationToken);
+                continue;
+            }
+
+            pendingRead = readTask;
+            return false;
+        }
+    }
+
+    private void CompleteSteadyByteRead(int read, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        countingStream.TrackBytesRead(read);
+        if (read == 0)
+        {
+            streamEof = true;
+            cancellationToken.ThrowIfCancellationRequested();
+            return;
+        }
+
+        byteLength = read;
+        cancellationToken.ThrowIfCancellationRequested();
     }
 
     internal async ValueTask<string?> ReadHeaderRowTextAsync(CancellationToken cancellationToken)
@@ -1024,11 +1510,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         cancellationToken.ThrowIfCancellationRequested();
         ThrowIfDisposed();
 
-        ValueTask<int> readTask = countingStream.ReadAsync(byteBuffer.AsMemory(destinationOffset, count), cancellationToken);
+        ValueTask<int> readTask = countingStream.ReadInnerAsync(byteBuffer.AsMemory(destinationOffset, count), cancellationToken);
         int read = readTask.IsCompletedSuccessfully
             ? readTask.Result
             : await readTask.ConfigureAwait(false);
         ThrowIfDisposed();
+        countingStream.TrackBytesRead(read);
         return read;
     }
 
@@ -1139,6 +1626,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         return true;
     }
 
+    private bool AllowNullByteBomPrefix =>
+        !options.RecordLength.HasValue
+        || HeroParser.Internal.Utf8SpanParser.IsUtf8Encoding(activeEncoding)
+        || activeEncoding.CodePage is 1200 or 1201 or 12000 or 12001;
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ResolveStandardBomAsync(CancellationToken cancellationToken)
     {
@@ -1156,12 +1648,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return;
             }
 
-            bool allowNullByteBomPrefix = !options.RecordLength.HasValue || activeEncoding.CodePage == 12001;
-            bool allowUtf32LeDisambiguation = activeEncoding.CodePage != Encoding.Unicode.CodePage;
             if (!IsAmbiguousStandardBomPrefix(
                 byteBuffer.AsSpan(byteOffset, byteLength - byteOffset),
-                allowNullByteBomPrefix,
-                allowUtf32LeDisambiguation))
+                AllowNullByteBomPrefix))
             {
                 // Initial bytes cannot start any standard BOM; stop detection before payload reaches the decoder.
                 detectEncoding = false;
@@ -1198,16 +1687,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private static bool IsAmbiguousStandardBomPrefix(
         ReadOnlySpan<byte> available,
-        bool allowNullByteBomPrefix,
-        bool allowUtf32LeDisambiguation)
+        bool allowNullByteBomPrefix)
     {
         return available.Length switch
         {
             1 => available[0] is 0xEF or 0xFE or 0xFF || (allowNullByteBomPrefix && available[0] == 0x00),
             2 => (available[0] == 0xEF && available[1] == 0xBB)
-                || (allowUtf32LeDisambiguation && available[0] == 0xFF && available[1] == 0xFE)
+                || (available[0] == 0xFF && available[1] == 0xFE)
                 || (allowNullByteBomPrefix && available[0] == 0x00 && available[1] == 0x00),
-            3 => (allowUtf32LeDisambiguation && available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00)
+            3 => (available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00)
                 || (available[0] == 0x00 && available[1] == 0x00 && available[2] == 0xFE),
             _ => false
         };
@@ -1216,14 +1704,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private void DetectStandardBom(bool isEof)
     {
         int count = byteLength - byteOffset;
-        bool allowNullByteBomPrefix = !options.RecordLength.HasValue || activeEncoding.CodePage == 12001;
-        bool allowUtf32LeDisambiguation = activeEncoding.CodePage != Encoding.Unicode.CodePage;
+        bool allowNullByteBomPrefix = AllowNullByteBomPrefix;
         if (count < 2)
         {
             if (isEof || !IsAmbiguousStandardBomPrefix(
                 byteBuffer.AsSpan(byteOffset, count),
-                allowNullByteBomPrefix,
-                allowUtf32LeDisambiguation))
+                allowNullByteBomPrefix))
             {
                 detectEncoding = false;
             }
@@ -1243,13 +1729,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         if (available[0] == 0xFF && available[1] == 0xFE)
         {
-            if (!allowUtf32LeDisambiguation)
-            {
-                byteOffset += 2;
-                detectEncoding = false;
-                return;
-            }
-
             if (count >= 4 && available[2] == 0x00 && available[3] == 0x00)
             {
                 SwitchEncoding(Encoding.UTF32);
@@ -1285,12 +1764,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             return;
         }
 
-        if (count == 2 && !isEof && IsAmbiguousStandardBomPrefix(available, allowNullByteBomPrefix, allowUtf32LeDisambiguation))
+        if (count == 2 && !isEof && IsAmbiguousStandardBomPrefix(available, allowNullByteBomPrefix))
         {
             return;
         }
 
-        if (count == 3 && !isEof && IsAmbiguousStandardBomPrefix(available, allowNullByteBomPrefix, allowUtf32LeDisambiguation))
+        if (count == 3 && !isEof && IsAmbiguousStandardBomPrefix(available, allowNullByteBomPrefix))
         {
             return;
         }
@@ -1435,6 +1914,321 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
         {
             throw new ObjectDisposedException(nameof(FixedWidthAsyncStreamReader));
+        }
+    }
+
+    private sealed class SteadyStateRefillSource : IValueTaskSource<bool>
+    {
+        private const int HANDOFF_NONE = 0;
+        private const int HANDOFF_REGISTERING = 1;
+        private const int HANDOFF_CONTINUE = 2;
+        private const int HANDOFF_DONE_RESULT = 3;
+        private const int HANDOFF_DONE_EXCEPTION = 4;
+        private const int HANDOFF_CALLBACK_ACTIVE = 5;
+
+        private static readonly ContextCallback registerInContext = static state =>
+        {
+            var self = (SteadyStateRefillSource)state!;
+            self.readAwaiter.UnsafeOnCompleted(self.onReadCompleted);
+        };
+
+        private static readonly ContextCallback runCallbackInContext = static state =>
+            ((SteadyStateRefillSource)state!).OnReadCompletedCore();
+
+        private readonly FixedWidthAsyncStreamReader owner;
+        private readonly Action onReadCompleted;
+        private ManualResetValueTaskSourceCore<bool> core;
+        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter readAwaiter;
+        private CancellationToken cancellationToken;
+        private ExecutionContext? pendingExecutionContext;
+        private bool pendingFlowSuppressed;
+        private ExecutionContext? callbackExecutionContext;
+        private PipeSynchronizationContextContinuation? syncContextContinuation;
+        private int registeringThreadId;
+        private int handoffState;
+        private bool pendingResult;
+        private Exception? pendingException;
+
+        public SteadyStateRefillSource(FixedWidthAsyncStreamReader owner)
+        {
+            this.owner = owner;
+            onReadCompleted = OnReadCompleted;
+        }
+
+        public ValueTask<bool> Start(ValueTask<int> pendingRead, CancellationToken cancellationToken)
+        {
+            core.Reset();
+            core.RunContinuationsAsynchronously = false;
+            this.cancellationToken = cancellationToken;
+            readAwaiter = pendingRead.ConfigureAwait(false).GetAwaiter();
+            pendingExecutionContext = null;
+            pendingFlowSuppressed = false;
+            callbackExecutionContext = null;
+            registeringThreadId = 0;
+            Volatile.Write(ref handoffState, HANDOFF_NONE);
+            short token = core.Version;
+
+            if (TryRegisterAwaiterLoop(out bool result, out Exception? exception))
+            {
+                if (exception is not null)
+                {
+                    CompleteException(exception);
+                }
+                else
+                {
+                    CompleteResult(result);
+                }
+            }
+
+            return new ValueTask<bool>(this, token);
+        }
+
+        private bool TryRegisterAwaiterLoop(out bool result, out Exception? exception)
+        {
+            while (true)
+            {
+                ExecutionContext? context = pendingExecutionContext;
+                bool suppressFlow = pendingFlowSuppressed;
+                pendingExecutionContext = null;
+                pendingFlowSuppressed = false;
+                callbackExecutionContext = context ?? (suppressFlow || ExecutionContext.IsFlowSuppressed() ? null : ExecutionContext.Capture());
+                Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
+                Volatile.Write(ref registeringThreadId, Environment.CurrentManagedThreadId);
+                try
+                {
+                    if (context is not null)
+                    {
+                        ExecutionContext.Run(context, registerInContext, this);
+                    }
+                    else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
+                    {
+                        using (ExecutionContext.SuppressFlow())
+                        {
+                            readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                        }
+                    }
+                    else
+                    {
+                        readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                    }
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    Volatile.Write(ref registeringThreadId, 0);
+                    Volatile.Write(ref handoffState, HANDOFF_NONE);
+                    readAwaiter = default;
+                    cancellationToken = default;
+                    callbackExecutionContext = null;
+                    result = false;
+                    exception = ex;
+                    return true;
+                }
+
+                Volatile.Write(ref registeringThreadId, 0);
+                int state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_REGISTERING);
+                if (state == HANDOFF_REGISTERING)
+                {
+                    result = false;
+                    exception = null;
+                    return false;
+                }
+
+                if (state == HANDOFF_CALLBACK_ACTIVE)
+                {
+                    state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_CALLBACK_ACTIVE);
+                    if (state == HANDOFF_CALLBACK_ACTIVE)
+                    {
+                        result = false;
+                        exception = null;
+                        return false;
+                    }
+                }
+
+                Volatile.Write(ref handoffState, HANDOFF_NONE);
+                if (state == HANDOFF_CONTINUE)
+                {
+                    continue;
+                }
+
+                if (state == HANDOFF_DONE_RESULT)
+                {
+                    result = pendingResult;
+                    exception = null;
+                    return true;
+                }
+
+                if (state == HANDOFF_DONE_EXCEPTION)
+                {
+                    exception = pendingException;
+                    pendingException = null;
+                    result = false;
+                    return true;
+                }
+
+                result = false;
+                exception = null;
+                return false;
+            }
+        }
+
+        private void OnReadCompleted()
+        {
+            var scope = new CallbackScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+        }
+
+        private void OnReadCompletedCore()
+        {
+            _ = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
+
+            bool hasResult = false;
+            bool completionResult = false;
+            bool continueLoop = false;
+            Exception? failure = null;
+            try
+            {
+                int read = readAwaiter.GetResult();
+                readAwaiter = default;
+
+                while (true)
+                {
+                    owner.CompleteSteadyByteRead(read, cancellationToken);
+
+                    if (owner.TryMoveNextSteadyState(cancellationToken, out bool hasRow, out ValueTask<int> nextRead, out bool useCapFallback))
+                    {
+                        cancellationToken = default;
+                        pendingResult = hasRow;
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_CALLBACK_ACTIVE);
+                        if (previousState == HANDOFF_CALLBACK_ACTIVE)
+                        {
+                            return;
+                        }
+
+                        hasResult = true;
+                        completionResult = hasRow;
+                        break;
+                    }
+
+                    if (useCapFallback)
+                    {
+                        owner.lineScanned = 0;
+                        CancellationToken capToken = cancellationToken;
+                        cancellationToken = default;
+                        _ = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_CALLBACK_ACTIVE);
+                        _ = CompleteAfterCapFallbackAsync(capToken);
+                        return;
+                    }
+
+                    if (!nextRead.IsCompleted)
+                    {
+                        readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
+                        pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+                        pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_CALLBACK_ACTIVE);
+                        if (previousState == HANDOFF_CALLBACK_ACTIVE)
+                        {
+                            return;
+                        }
+
+                        pendingExecutionContext = null;
+                        pendingFlowSuppressed = false;
+                        continueLoop = true;
+                        break;
+                    }
+
+                    read = nextRead.GetAwaiter().GetResult();
+                }
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                readAwaiter = default;
+                cancellationToken = default;
+                pendingException = ex;
+                int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_CALLBACK_ACTIVE);
+                if (previousState == HANDOFF_CALLBACK_ACTIVE)
+                {
+                    return;
+                }
+
+                pendingException = null;
+                failure = ex;
+            }
+
+            if (continueLoop && TryRegisterAwaiterLoop(out bool loopResult, out Exception? loopFailure))
+            {
+                if (loopFailure is not null)
+                {
+                    CompleteException(loopFailure);
+                }
+                else
+                {
+                    CompleteResult(loopResult);
+                }
+            }
+            else if (failure is not null)
+            {
+                CompleteException(failure);
+            }
+            else if (hasResult)
+            {
+                CompleteResult(completionResult);
+            }
+        }
+
+        private async Task CompleteAfterCapFallbackAsync(CancellationToken capToken)
+        {
+            try
+            {
+                bool result = await owner.MoveNextCapFallbackAsync(capToken).ConfigureAwait(false);
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetResult(result);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetException(ex);
+            }
+        }
+
+        private void CompleteResult(bool result)
+        {
+            owner.ExitActiveOperation();
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetResult(result);
+        }
+
+        private void CompleteException(Exception exception)
+        {
+            owner.ExitActiveOperation();
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetException(exception);
+        }
+
+        public bool GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => PipeSynchronizationContextContinuation.OnCompleted(ref core, ref syncContextContinuation, continuation, state, token, flags);
+
+        private struct CallbackScope(SteadyStateRefillSource owner) : IAsyncStateMachine
+        {
+            public readonly void MoveNext()
+            {
+                ExecutionContext? context = owner.callbackExecutionContext;
+                owner.callbackExecutionContext = null;
+                bool isInlineOnRegisteringThread = Volatile.Read(ref owner.registeringThreadId) == Environment.CurrentManagedThreadId;
+                if (context is not null && !isInlineOnRegisteringThread)
+                {
+                    ExecutionContext.Run(context, runCallbackInContext, owner);
+                }
+                else
+                {
+                    owner.OnReadCompletedCore();
+                }
+            }
+
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
     }
 }

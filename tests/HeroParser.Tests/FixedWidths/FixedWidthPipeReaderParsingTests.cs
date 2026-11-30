@@ -1881,6 +1881,94 @@ public class FixedWidthPipeReaderParsingTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_StrictUtf8_DiscardedHeaderAndSkipRows_ThrowDecoderFallbackException()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        byte[] invalidHeaderLinePayload = [0xFF, (byte)'\n', (byte)'A', (byte)'\n'];
+        byte[] invalidHeaderFixedPayload = [0xFF, (byte)'A'];
+
+        // Discarded header in positional line-based mode
+        {
+            var builder = FixedWidth.Read<PipeHeaderRecord>()
+                .WithHeader()
+                .WithEncoding(strictUtf8)
+                .Map(x => x.Name, f => f.Start(0).Length(1));
+
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(invalidHeaderLinePayload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+            {
+                await foreach (var _ in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+                {
+                }
+            });
+        }
+
+        // SkipRows in positional line-based mode
+        {
+            var builder = FixedWidth.Read<PipeHeaderRecord>()
+                .SkipRows(1)
+                .WithEncoding(strictUtf8)
+                .Map(x => x.Name, f => f.Start(0).Length(1));
+
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(invalidHeaderLinePayload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+            {
+                await foreach (var _ in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+                {
+                }
+            });
+        }
+
+        // Discarded header in fixed-length mode
+        {
+            var builder = FixedWidth.Read<PipeHeaderRecord>()
+                .WithRecordLength(1)
+                .WithHeader()
+                .WithEncoding(strictUtf8)
+                .Map(x => x.Name, f => f.Start(0).Length(1));
+
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(invalidHeaderFixedPayload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+            {
+                await foreach (var _ in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+                {
+                }
+            });
+        }
+
+        // SkipRows in fixed-length mode
+        {
+            var builder = FixedWidth.Read<PipeHeaderRecord>()
+                .WithRecordLength(1)
+                .SkipRows(1)
+                .WithEncoding(strictUtf8)
+                .Map(x => x.Name, f => f.Start(0).Length(1));
+
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(invalidHeaderFixedPayload, ct);
+            await pipe.Writer.CompleteAsync();
+
+            await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+            {
+                await foreach (var _ in builder.FromPipeReaderAsync(pipe.Reader, ct).WithCancellation(ct))
+                {
+                }
+            });
+        }
+    }
+
     private sealed class ThrowingCommentDecoderEncoding : Encoding
     {
         public override int GetByteCount(char[] chars, int index, int count)

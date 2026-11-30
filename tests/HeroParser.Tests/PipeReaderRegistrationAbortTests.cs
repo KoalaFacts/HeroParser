@@ -1404,9 +1404,10 @@ public class PipeReaderRegistrationAbortTests
     {
         private readonly Pipe innerPipe = new();
         private readonly bool throwOnlyFirstRegistration = throwOnlyFirstRegistration;
+        private readonly TaskCompletionSource interceptedReadDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int registrationAttempts;
         private int interceptRead = 1;
-        private int pendingDelivered;
+        private int interceptedReadActive;
         private bool disposed;
 
         public async Task DeliverDelayedReadAsync(CancellationToken token)
@@ -1416,7 +1417,7 @@ public class PipeReaderRegistrationAbortTests
 
             if (throwOnlyFirstRegistration)
             {
-                SpinWait.SpinUntil(() => Volatile.Read(ref pendingDelivered) != 0, 5000);
+                await interceptedReadDrained.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
             }
         }
 
@@ -1438,6 +1439,7 @@ public class PipeReaderRegistrationAbortTests
         {
             if (Interlocked.Exchange(ref interceptRead, 0) == 1)
             {
+                Volatile.Write(ref interceptedReadActive, 1);
                 ValueTask<ReadResult> innerRead = innerPipe.Reader.ReadAsync(cancellationToken);
                 return new ValueTask<ReadResult>(new InterceptingSource(this, innerRead), token: 0);
             }
@@ -1445,8 +1447,24 @@ public class PipeReaderRegistrationAbortTests
             return innerPipe.Reader.ReadAsync(cancellationToken);
         }
 
-        public override void AdvanceTo(SequencePosition consumed) => innerPipe.Reader.AdvanceTo(consumed);
-        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => innerPipe.Reader.AdvanceTo(consumed, examined);
+        public override void AdvanceTo(SequencePosition consumed)
+        {
+            innerPipe.Reader.AdvanceTo(consumed);
+            if (Interlocked.Exchange(ref interceptedReadActive, 0) == 1)
+            {
+                interceptedReadDrained.TrySetResult();
+            }
+        }
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            innerPipe.Reader.AdvanceTo(consumed, examined);
+            if (Interlocked.Exchange(ref interceptedReadActive, 0) == 1)
+            {
+                interceptedReadDrained.TrySetResult();
+            }
+        }
+
         public override void CancelPendingRead() { }
         public override void Complete(Exception? exception = null) => innerPipe.Reader.Complete(exception);
         public override ValueTask CompleteAsync(Exception? exception = null) => innerPipe.Reader.CompleteAsync(exception);
@@ -1458,22 +1476,10 @@ public class PipeReaderRegistrationAbortTests
                 innerRead.ConfigureAwait(false).GetAwaiter();
 
             public ReadResult GetResult(short token)
-            {
-                ReadResult result = innerAwaiter.GetResult();
-                Volatile.Write(ref owner.pendingDelivered, 1);
-                return result;
-            }
+                => innerAwaiter.GetResult();
 
             public ValueTaskSourceStatus GetStatus(short token)
-            {
-                if (innerAwaiter.IsCompleted)
-                {
-                    Volatile.Write(ref owner.pendingDelivered, 1);
-                    return ValueTaskSourceStatus.Succeeded;
-                }
-
-                return ValueTaskSourceStatus.Pending;
-            }
+                => innerAwaiter.IsCompleted ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
 
             public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             {

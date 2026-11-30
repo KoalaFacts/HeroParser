@@ -14,20 +14,62 @@ internal static class PipeMemoryTrust
 {
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsTrusted(ReadOnlySequence<byte> buffer)
+        => IsTrusted(buffer, default, out _);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrusted(ReadOnlySequence<byte> buffer, ReadOnlySequence<byte> previouslyVerifiedWindow)
+        => IsTrusted(buffer, previouslyVerifiedWindow, out _);
+
+    internal static bool IsTrusted(
+        ReadOnlySequence<byte> buffer,
+        ReadOnlySequence<byte> previouslyVerifiedWindow,
+        out long segmentsVisited)
     {
         if (buffer.IsSingleSegment)
         {
+            segmentsVisited = buffer.IsEmpty ? 0 : 1;
             return IsTrustedSegment(buffer.First);
         }
 
+        if (buffer.Start.GetObject() is ReadOnlySequenceSegment<byte> startSeg &&
+            previouslyVerifiedWindow.Start.GetObject() is ReadOnlySequenceSegment<byte> prevStartSeg &&
+            ReferenceEquals(startSeg, prevStartSeg) &&
+            previouslyVerifiedWindow.End.GetObject() is ReadOnlySequenceSegment<byte> prevTailSeg &&
+            buffer.End.GetObject() is ReadOnlySequenceSegment<byte> endSeg)
+        {
+            long tailCount = 0;
+            ReadOnlySequenceSegment<byte>? current = prevTailSeg;
+            while (current is not null)
+            {
+                tailCount++;
+                if (!IsTrustedSegment(current.Memory))
+                {
+                    segmentsVisited = tailCount;
+                    return false;
+                }
+
+                if (ReferenceEquals(current, endSeg))
+                {
+                    segmentsVisited = tailCount;
+                    return true;
+                }
+
+                current = current.Next;
+            }
+        }
+
+        long visited = 0;
         foreach (ReadOnlyMemory<byte> segment in buffer)
         {
+            visited++;
             if (!IsTrustedSegment(segment))
             {
+                segmentsVisited = visited;
                 return false;
             }
         }
 
+        segmentsVisited = visited;
         return true;
     }
 
@@ -57,6 +99,7 @@ internal interface IPipePendingReadHost
     void OnPendingReadAborted(bool preserveRowResult, bool pendingResult);
     void ProcessPendingReadResult(ReadResult result, CancellationToken cancellationToken);
     bool TryAdvancePendingBuffered(CancellationToken cancellationToken, out bool hasRow);
+    void OnPendingReadCompleted();
 }
 
 /// <summary>
@@ -96,6 +139,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private ExecutionContext? pendingExecutionContext;
     private bool pendingFlowSuppressed;
     private ExecutionContext? callbackExecutionContext;
+    private PipeSynchronizationContextContinuation? syncContextContinuation;
     private int registeringThreadId;
     private int handoffState;
     private bool pendingResult;
@@ -684,6 +728,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private void CompleteResult(bool result)
     {
         Volatile.Write(ref inFlight, 0);
+        owner.OnPendingReadCompleted();
         core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
         core.SetResult(result);
     }
@@ -691,6 +736,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private void CompleteException(Exception exception)
     {
         Volatile.Write(ref inFlight, 0);
+        owner.OnPendingReadCompleted();
         core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
         core.SetException(exception);
     }
@@ -699,7 +745,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
 
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-        => PipeSynchronizationContextContinuation.OnCompleted(ref core, continuation, state, token, flags);
+        => PipeSynchronizationContextContinuation.OnCompleted(ref core, ref syncContextContinuation, continuation, state, token, flags);
 
     private struct CallbackScope(PipePendingRead<TOwner> owner) : IAsyncStateMachine
     {

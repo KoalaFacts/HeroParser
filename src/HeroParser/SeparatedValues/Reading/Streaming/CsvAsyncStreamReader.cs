@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
+using System.Threading.Tasks.Sources;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Rows;
 using HeroParser.SeparatedValues.Reading.Shared;
@@ -47,6 +48,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
     // Shared scan-ahead cursor (null when the options keep this reader on the per-row parser).
     // It drives the batch / refill / fallback protocol over the buffered window; see CsvRowBatchCursor.
     private readonly CsvRowBatchCursor? cursor;
+    private AsyncRefillDriver? refillDriver;
     private bool currentFromBatch;
     private CsvBatchRow currentBatchRow;
 
@@ -150,11 +152,47 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             }
         }
 
-        return MoveNextSlowAsync(cancellationToken);
+        return MoveNextSlow(cancellationToken);
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
-    private async ValueTask<bool> MoveNextSlowAsync(CancellationToken cancellationToken)
+    private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (true)
+            {
+                if (TryMoveNextOrStartRead(cancellationToken, out bool hasRow, out ValueTask<int> pendingRead))
+                {
+                    return ValueTask.FromResult(hasRow);
+                }
+
+                if (pendingRead.IsCompleted)
+                {
+                    CompleteStreamRead(pendingRead.GetAwaiter().GetResult());
+                    continue;
+                }
+
+                return (refillDriver ??= new AsyncRefillDriver(this)).Start(pendingRead, cancellationToken);
+            }
+        }
+        catch (OperationCanceledException oce)
+        {
+            return FromCanceledException(oce);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            return ValueTask.FromException<bool>(ex);
+        }
+    }
+
+    private static ValueTask<bool> FromCanceledException(OperationCanceledException oce)
+    {
+        var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+        builder.SetException(oce);
+        return builder.Task;
+    }
+
+    private bool TryMoveNextOrStartRead(CancellationToken cancellationToken, out bool hasRow, out ValueTask<int> pendingRead)
     {
         while (true)
         {
@@ -163,13 +201,23 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             if (cursor is not null && cursor.TryTake(out var pendingRow))
             {
                 if (EmitBatchRow(pendingRow))
+                {
+                    hasRow = true;
+                    pendingRead = default;
                     return true;
+                }
                 continue;
             }
 
             if (!endOfStream && offset >= length)
             {
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
+                {
+                    hasRow = false;
+                    return false;
+                }
+
+                continue;
             }
 
             if (!bomProcessed)
@@ -178,7 +226,12 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 {
                     if (!endOfStream)
                     {
-                        await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                        if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
+                        {
+                            hasRow = false;
+                            return false;
+                        }
+
                         continue;
                     }
                 }
@@ -196,11 +249,18 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                         continue;
 
                     case CsvBatchStep.RefillNeeded:
-                        await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                        if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
+                        {
+                            hasRow = false;
+                            return false;
+                        }
+
                         continue;
 
                     case CsvBatchStep.EndOfInput:
-                        return false;
+                        hasRow = false;
+                        pendingRead = default;
+                        return true;
 
                     case CsvBatchStep.ParsePerRow:
                     default:
@@ -231,7 +291,12 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 // An open quote, or a row with no permitted line ending in the buffered data yet, is a
                 // partial row: a limit it seems to break (field length, column count) must be judged on
                 // the complete row, so read more first.
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
+                {
+                    hasRow = false;
+                    return false;
+                }
+
                 continue;
             }
             catch (CsvException ex) when (ex.QuoteStartPosition.HasValue && span.Length > maxRowSize)
@@ -240,7 +305,11 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             }
 
             if (result.CharsConsumed == 0)
-                return false;
+            {
+                hasRow = false;
+                pendingRead = default;
+                return true;
+            }
 
             if (result.RowLength > maxRowSize)
             {
@@ -249,7 +318,12 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
             if (result.RowLength == span.Length && !endOfStream)
             {
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
+                {
+                    hasRow = false;
+                    return false;
+                }
+
                 continue;
             }
 
@@ -257,7 +331,12 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             // read, and closing now would turn that LF into a phantom blank line. Refill first.
             if (!endOfStream && result.CharsConsumed == span.Length && result.CharsConsumed > result.RowLength && span[^1] == (byte)'\r')
             {
-                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
+                {
+                    hasRow = false;
+                    return false;
+                }
+
                 continue;
             }
 
@@ -289,6 +368,8 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             currentSourceLineNumber = trackLineNumbers ? rowStartLine : rowCount;
             CurrentHadLineEnding = result.CharsConsumed > result.RowLength;
             hasCurrent = true;
+            hasRow = true;
+            pendingRead = default;
             return true;
         }
     }
@@ -394,8 +475,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         return true;
     }
 
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-    private async ValueTask FillBufferAsync(CancellationToken cancellationToken)
+    private bool TryFillBufferSyncOrStartRead(CancellationToken cancellationToken, out ValueTask<int> pendingRead)
     {
         if (offset > 0)
         {
@@ -422,9 +502,19 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         }
 
         ValueTask<int> readTask = stream.ReadAsync(buffer.AsMemory(length, capacity - length), cancellationToken);
-        int read = readTask.IsCompletedSuccessfully
-            ? readTask.Result
-            : await readTask.ConfigureAwait(false);
+        if (readTask.IsCompletedSuccessfully)
+        {
+            CompleteStreamRead(readTask.Result);
+            pendingRead = default;
+            return true;
+        }
+
+        pendingRead = readTask;
+        return false;
+    }
+
+    private void CompleteStreamRead(int read)
+    {
         if (read == 0)
         {
             endOfStream = true;
@@ -435,6 +525,295 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         BytesRead += read;
         if (options.MaxInputSize is not null)
             options.ValidateInputSize(BytesRead);
+    }
+
+    private sealed class AsyncRefillDriver : IValueTaskSource<bool>
+    {
+        private const int HANDOFF_NONE = 0;
+        private const int HANDOFF_REGISTERING = 1;
+        private const int HANDOFF_CONTINUE = 2;
+        private const int HANDOFF_DONE_RESULT = 3;
+        private const int HANDOFF_DONE_EXCEPTION = 4;
+        private const int HANDOFF_CALLBACK_ACTIVE = 5;
+
+        private static readonly ContextCallback registerInContext = static state =>
+        {
+            var self = (AsyncRefillDriver)state!;
+            self.readAwaiter.UnsafeOnCompleted(self.onReadCompleted);
+        };
+
+        private static readonly ContextCallback runCallbackInContext = static state =>
+            ((AsyncRefillDriver)state!).OnReadCompletedCore();
+
+        private readonly CsvAsyncStreamReader owner;
+        private readonly Action onReadCompleted;
+        private ManualResetValueTaskSourceCore<bool> core;
+        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter readAwaiter;
+        private CancellationToken cancellationToken;
+        private ExecutionContext? pendingExecutionContext;
+        private bool pendingFlowSuppressed;
+        private ExecutionContext? callbackExecutionContext;
+        private PipeSynchronizationContextContinuation? syncContextContinuation;
+        private int registeringThreadId;
+        private int handoffState;
+        private bool pendingResult;
+        private Exception? pendingException;
+
+        public AsyncRefillDriver(CsvAsyncStreamReader owner)
+        {
+            this.owner = owner;
+            onReadCompleted = OnReadCompleted;
+        }
+
+        public ValueTask<bool> Start(ValueTask<int> pendingRead, CancellationToken cancellationToken)
+        {
+            core.Reset();
+            core.RunContinuationsAsynchronously = false;
+            this.cancellationToken = cancellationToken;
+            readAwaiter = pendingRead.ConfigureAwait(false).GetAwaiter();
+            pendingExecutionContext = null;
+            pendingFlowSuppressed = false;
+            callbackExecutionContext = null;
+            registeringThreadId = 0;
+            Volatile.Write(ref handoffState, HANDOFF_NONE);
+            short token = core.Version;
+
+            if (TryRegisterAwaiterLoop(out bool result, out Exception? exception))
+            {
+                if (exception is not null)
+                {
+                    CompleteException(exception);
+                }
+                else
+                {
+                    CompleteResult(result);
+                }
+            }
+
+            return new ValueTask<bool>(this, token);
+        }
+
+        private bool TryRegisterAwaiterLoop(out bool result, out Exception? exception)
+        {
+            while (true)
+            {
+                ExecutionContext? context = pendingExecutionContext;
+                bool suppressFlow = pendingFlowSuppressed;
+                pendingExecutionContext = null;
+                pendingFlowSuppressed = false;
+                callbackExecutionContext = context ?? (suppressFlow || ExecutionContext.IsFlowSuppressed() ? null : ExecutionContext.Capture());
+                Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
+                Volatile.Write(ref registeringThreadId, Environment.CurrentManagedThreadId);
+                try
+                {
+                    if (context is not null)
+                    {
+                        ExecutionContext.Run(context, registerInContext, this);
+                    }
+                    else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
+                    {
+                        using (ExecutionContext.SuppressFlow())
+                        {
+                            readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                        }
+                    }
+                    else
+                    {
+                        readAwaiter.UnsafeOnCompleted(onReadCompleted);
+                    }
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    Volatile.Write(ref registeringThreadId, 0);
+                    Volatile.Write(ref handoffState, HANDOFF_NONE);
+                    readAwaiter = default;
+                    cancellationToken = default;
+                    callbackExecutionContext = null;
+                    result = false;
+                    exception = ex;
+                    return true;
+                }
+
+                Volatile.Write(ref registeringThreadId, 0);
+                int state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_REGISTERING);
+                if (state == HANDOFF_REGISTERING)
+                {
+                    result = false;
+                    exception = null;
+                    return false;
+                }
+
+                if (state == HANDOFF_CALLBACK_ACTIVE)
+                {
+                    state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_CALLBACK_ACTIVE);
+                    if (state == HANDOFF_CALLBACK_ACTIVE)
+                    {
+                        result = false;
+                        exception = null;
+                        return false;
+                    }
+                }
+
+                Volatile.Write(ref handoffState, HANDOFF_NONE);
+                if (state == HANDOFF_CONTINUE)
+                {
+                    continue;
+                }
+
+                if (state == HANDOFF_DONE_RESULT)
+                {
+                    result = pendingResult;
+                    exception = null;
+                    return true;
+                }
+
+                if (state == HANDOFF_DONE_EXCEPTION)
+                {
+                    exception = pendingException;
+                    pendingException = null;
+                    result = false;
+                    return true;
+                }
+
+                result = false;
+                exception = null;
+                return false;
+            }
+        }
+
+        private void OnReadCompleted()
+        {
+            var scope = new CallbackScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+        }
+
+        private void OnReadCompletedCore()
+        {
+            _ = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
+
+            bool hasResult = false;
+            bool completionResult = false;
+            bool continueLoop = false;
+            Exception? failure = null;
+            try
+            {
+                int read = readAwaiter.GetResult();
+                readAwaiter = default;
+
+                while (true)
+                {
+                    owner.ThrowIfDisposed();
+                    owner.CompleteStreamRead(read);
+
+                    if (owner.TryMoveNextOrStartRead(cancellationToken, out bool hasRow, out ValueTask<int> nextRead))
+                    {
+                        cancellationToken = default;
+                        pendingResult = hasRow;
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_CALLBACK_ACTIVE);
+                        if (previousState == HANDOFF_CALLBACK_ACTIVE)
+                        {
+                            return;
+                        }
+
+                        hasResult = true;
+                        completionResult = hasRow;
+                        break;
+                    }
+
+                    if (!nextRead.IsCompleted)
+                    {
+                        readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
+                        pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+                        pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_CALLBACK_ACTIVE);
+                        if (previousState == HANDOFF_CALLBACK_ACTIVE)
+                        {
+                            return;
+                        }
+
+                        pendingExecutionContext = null;
+                        pendingFlowSuppressed = false;
+                        continueLoop = true;
+                        break;
+                    }
+
+                    read = nextRead.GetAwaiter().GetResult();
+                }
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                readAwaiter = default;
+                cancellationToken = default;
+                pendingException = ex;
+                int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_CALLBACK_ACTIVE);
+                if (previousState == HANDOFF_CALLBACK_ACTIVE)
+                {
+                    return;
+                }
+
+                pendingException = null;
+                failure = ex;
+            }
+
+            if (continueLoop && TryRegisterAwaiterLoop(out bool loopResult, out Exception? loopFailure))
+            {
+                if (loopFailure is not null)
+                {
+                    CompleteException(loopFailure);
+                }
+                else
+                {
+                    CompleteResult(loopResult);
+                }
+            }
+            else if (failure is not null)
+            {
+                CompleteException(failure);
+            }
+            else if (hasResult)
+            {
+                CompleteResult(completionResult);
+            }
+        }
+
+        private void CompleteResult(bool result)
+        {
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetResult(result);
+        }
+
+        private void CompleteException(Exception exception)
+        {
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetException(exception);
+        }
+
+        public bool GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => PipeSynchronizationContextContinuation.OnCompleted(ref core, ref syncContextContinuation, continuation, state, token, flags);
+
+        private struct CallbackScope(AsyncRefillDriver owner) : IAsyncStateMachine
+        {
+            public readonly void MoveNext()
+            {
+                ExecutionContext? context = owner.callbackExecutionContext;
+                owner.callbackExecutionContext = null;
+                bool isInlineOnRegisteringThread = Volatile.Read(ref owner.registeringThreadId) == Environment.CurrentManagedThreadId;
+                if (context is not null && !isInlineOnRegisteringThread)
+                {
+                    ExecutionContext.Run(context, runCallbackInContext, owner);
+                }
+                else
+                {
+                    owner.OnReadCompletedCore();
+                }
+            }
+
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+        }
     }
 
     private void ThrowIfDisposed()

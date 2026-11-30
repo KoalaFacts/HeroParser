@@ -554,11 +554,11 @@ public class PipeReaderContextAndSchedulingTests
         var throwingAdvanceReader = new ThrowingAdvancePipeReader(throwReader);
         await using var jsonlEnum = Jsonl.ReadLinesAsync(throwingAdvanceReader, cancellationToken: methodCts.Token)
             .GetAsyncEnumerator(enumCts.Token);
-        var ctsField = jsonlEnum.GetType().GetField("linkedCancellationSource", BindingFlags.Instance | BindingFlags.NonPublic);
+        var asyncState = jsonlEnum.GetType().GetField("asyncState", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(jsonlEnum);
         var bufField = jsonlEnum.GetType().GetField("rentedLineBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
-        Assert.NotNull(ctsField);
         Assert.NotNull(bufField);
-        var linkedCts = ctsField.GetValue(jsonlEnum) as CancellationTokenSource;
+        var linkedCts = asyncState?.GetType().GetField("LinkedCancellationSource", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(asyncState) as CancellationTokenSource
+            ?? jsonlEnum.GetType().GetField("linkedCancellationSource", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(jsonlEnum) as CancellationTokenSource;
         Assert.NotNull(linkedCts);
 
         Assert.True(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));

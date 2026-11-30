@@ -479,9 +479,9 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
         static CancellationTokenSource GetLinkedCancellationSource(object enumerator)
         {
-            var field = enumerator.GetType().GetField("linkedCancellationSource", BindingFlags.Instance | BindingFlags.NonPublic);
-            Assert.NotNull(field);
-            var cts = field.GetValue(enumerator) as CancellationTokenSource;
+            var asyncState = enumerator.GetType().GetField("asyncState", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(enumerator);
+            var cts = asyncState?.GetType().GetField("LinkedCancellationSource", BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(asyncState) as CancellationTokenSource
+                ?? enumerator.GetType().GetField("linkedCancellationSource", BindingFlags.Instance | BindingFlags.NonPublic)?.GetValue(enumerator) as CancellationTokenSource;
             Assert.NotNull(cts);
             return cts;
         }
@@ -1171,6 +1171,121 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             CompleteCount++;
             onComplete();
         }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_DisposeDuringPausedSyncRead_RejectsOverlapWithoutReleasingBuffers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await AssertPausedSyncReadGuardAsync(
+            "a,b\n"u8.ToArray(),
+            r => Csv.ReadFromPipeReaderAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
+            async (e, token) => await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token),
+            e => Assert.Equal("a", e.Current[0].ToString()),
+            async e => await e.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct),
+            ct);
+
+        await AssertPausedSyncReadGuardAsync(
+            "a,b\n"u8.ToArray(),
+            r => Csv.CreatePipeSequenceReader(r),
+            async (r, token) => await r.MoveNextAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token),
+            r => Assert.Equal("a", r.Current[0].ToString()),
+            async r => await r.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct),
+            ct);
+
+        await AssertPausedSyncReadGuardAsync(
+            "ROW1\n"u8.ToArray(),
+            r => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
+            async (e, token) => await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token),
+            e => Assert.Equal("ROW1", e.Current.ToDecodedString()),
+            async e => await e.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct),
+            ct);
+
+        await AssertPausedSyncReadGuardAsync(
+            "ROW1\n"u8.ToArray(),
+            r => new FixedWidthPipeSequenceReader(r, FixedWidthReadOptions.Default),
+            async (r, token) => await r.MoveNextAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token),
+            r => Assert.Equal("ROW1", r.Current.ToOwnedRow().ToDecodedString()),
+            async r => await r.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct),
+            ct);
+
+        await AssertPausedSyncReadGuardAsync(
+            "{\"a\":1}\n"u8.ToArray(),
+            r => Jsonl.ReadLinesAsync(r, cancellationToken: ct).GetAsyncEnumerator(ct),
+            async (e, token) => await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token),
+            e => Assert.Equal("{\"a\":1}", e.Current.ToString()),
+            async e => await e.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct),
+            ct);
+
+        static async Task AssertPausedSyncReadGuardAsync<TSubject>(
+            byte[] payload,
+            Func<PipeReader, TSubject> createSubject,
+            Func<TSubject, CancellationToken, Task<bool>> moveNextAsync,
+            Action<TSubject> assertRow,
+            Func<TSubject, Task> disposeAsync,
+            CancellationToken token)
+        {
+            using var pipe = new PausedSyncReadPipeReader(payload);
+            TSubject subject = createSubject(pipe);
+            Task<bool> moveTask = Task.Run(() => moveNextAsync(subject, token), token);
+            try
+            {
+                await pipe.EnteredReadTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+
+                await Assert.ThrowsAsync<NotSupportedException>(() => disposeAsync(subject));
+            }
+            finally
+            {
+                pipe.ReleaseRead();
+            }
+
+            Assert.True(await moveTask.WaitAsync(TimeSpan.FromSeconds(5), token));
+            assertRow(subject);
+            await disposeAsync(subject);
+        }
+    }
+
+    private sealed class PausedSyncReadPipeReader(byte[] payload) : PipeReader, IDisposable
+    {
+        private readonly TaskCompletionSource enteredRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim releaseRead = new(false);
+        private int readCount;
+
+        public Task EnteredReadTask => enteredRead.Task;
+
+        public void ReleaseRead() => releaseRead.Set();
+
+        public void Dispose()
+        {
+            releaseRead.Set();
+            releaseRead.Dispose();
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (Interlocked.Increment(ref readCount) == 1)
+            {
+                enteredRead.TrySetResult();
+                releaseRead.Wait(TimeSpan.FromSeconds(5), cancellationToken);
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
     }
 
     private sealed class ThrowingOnDisposeStream(byte[] payload, bool throwOnDispose) : MemoryStream(payload, writable: false)

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Globalization;
 using System.IO.Pipelines;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
@@ -275,6 +276,164 @@ public sealed class PipeReaderMemoryRegressionTests
             () => RunJsonlSuspendingAsync(jsonlLarge),
             delta,
             scenario: "Jsonl.ReadLinesAsync (suspending reads)");
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task PipeReaders_CustomSynchronizationContext_SuspendingReads_ZeroPerRowGrowth()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int smallLines = 200;
+        const int largeLines = 2_000;
+        const int delta = largeLines - smallLines;
+
+        ReadOnlyMemory<byte>[] csvSmall = BuildLineChunks(BuildCsvPayload(smallLines));
+        ReadOnlyMemory<byte>[] csvLarge = BuildLineChunks(BuildCsvPayload(largeLines));
+        ReadOnlyMemory<byte>[] fwSmall = BuildLineChunks(BuildFixedWidthPayload(smallLines));
+        ReadOnlyMemory<byte>[] fwLarge = BuildLineChunks(BuildFixedWidthPayload(largeLines));
+        ReadOnlyMemory<byte>[] jsonlSmall = BuildLineChunks(BuildJsonlPayload(smallLines));
+        ReadOnlyMemory<byte>[] jsonlLarge = BuildLineChunks(BuildJsonlPayload(largeLines));
+
+        var csvOptions = new CsvReadOptions { MaxRowCount = largeLines + 10 };
+        var fwOptions = new FixedWidthReadOptions { MaxRecordCount = largeLines + 10 };
+        var jsonlOptions = new JsonlReadOptions { MaxRowCount = largeLines + 10 };
+
+        var customSyncCtx = new InlinePostSynchronizationContext();
+        SynchronizationContext? previous = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(customSyncCtx);
+        try
+        {
+            static Task<int> RunPausedWithSyncContextAsync<T>(
+                SuspendingPipeReader reader,
+                IAsyncEnumerator<T> enumerator,
+                Func<T, int> measureRow)
+            {
+                var driver = new SyncContextStepDriver();
+
+                int total = 0;
+                while (true)
+                {
+                    ValueTask<bool> vt = enumerator.MoveNextAsync();
+                    bool hasRow;
+                    if (vt.IsCompleted)
+                    {
+                        hasRow = vt.Result;
+                    }
+                    else
+                    {
+                        driver.StepCompleted = false;
+                        driver.PendingAwaiter = vt.GetAwaiter(); // Preserves UseSchedulingContext -> exercises PipeSynchronizationContextContinuation
+                        driver.PendingAwaiter.OnCompleted(driver.OnCompleted);
+                        for (int i = 0; i < 4 && !driver.StepCompleted; i++)
+                        {
+                            Assert.True(reader.TryCompletePendingRead());
+                        }
+
+                        Assert.True(driver.StepCompleted, "Suspended MoveNextAsync continuation did not fire.");
+                        hasRow = driver.StepHasRow;
+                    }
+
+                    if (!hasRow)
+                    {
+                        break;
+                    }
+
+                    total += measureRow(enumerator.Current);
+                }
+
+                return FinishAsync(enumerator, total);
+
+                static async Task<int> FinishAsync(IAsyncEnumerator<T> e, int count)
+                {
+                    await e.DisposeAsync().ConfigureAwait(false);
+                    return count;
+                }
+            }
+
+            async Task RunCsvAsync(ReadOnlyMemory<byte>[] chunks)
+            {
+                customSyncCtx.ResetCount();
+                var reader = new SuspendingPipeReader(chunks);
+                var enumerator = Csv.ReadFromPipeReaderAsync(reader, csvOptions, ct).GetAsyncEnumerator(ct);
+                int total = await RunPausedWithSyncContextAsync(reader, enumerator, static r => r.ColumnCount);
+                Assert.Equal(chunks.Length * 4, total);
+                Assert.True(customSyncCtx.PostCount >= chunks.Length);
+            }
+
+            await AllocationMeter.AssertZeroPerRowGrowthAsync(
+                () => RunCsvAsync(csvSmall),
+                () => RunCsvAsync(csvLarge),
+                delta,
+                scenario: "Csv.ReadFromPipeReaderAsync (custom SynchronizationContext)");
+
+            async Task RunFixedWidthAsync(ReadOnlyMemory<byte>[] chunks)
+            {
+                customSyncCtx.ResetCount();
+                var reader = new SuspendingPipeReader(chunks);
+                var enumerator = FixedWidth.ReadFromPipeReaderAsync(reader, fwOptions, ct).GetAsyncEnumerator(ct);
+                int total = await RunPausedWithSyncContextAsync(reader, enumerator, static r => r.Length);
+                Assert.Equal(chunks.Length * 10, total);
+                Assert.True(customSyncCtx.PostCount >= chunks.Length);
+            }
+
+            await AllocationMeter.AssertZeroPerRowGrowthAsync(
+                () => RunFixedWidthAsync(fwSmall),
+                () => RunFixedWidthAsync(fwLarge),
+                delta,
+                scenario: "FixedWidth.ReadFromPipeReaderAsync (custom SynchronizationContext)");
+
+            async Task RunJsonlAsync(ReadOnlyMemory<byte>[] chunks)
+            {
+                customSyncCtx.ResetCount();
+                var reader = new SuspendingPipeReader(chunks);
+                var enumerator = Jsonl.ReadLinesAsync(reader, jsonlOptions, ct).GetAsyncEnumerator(ct);
+                int total = await RunPausedWithSyncContextAsync(reader, enumerator, static l => l.Utf8.Length);
+                await reader.CompleteAsync();
+                Assert.True(total > 0);
+                Assert.True(customSyncCtx.PostCount >= chunks.Length);
+            }
+
+            await AllocationMeter.AssertZeroPerRowGrowthAsync(
+                () => RunJsonlAsync(jsonlSmall),
+                () => RunJsonlAsync(jsonlLarge),
+                delta,
+                scenario: "Jsonl.ReadLinesAsync (custom SynchronizationContext)");
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    private sealed class SyncContextStepDriver
+    {
+        public ValueTaskAwaiter<bool> PendingAwaiter;
+        public bool StepCompleted;
+        public bool StepHasRow;
+        public readonly Action OnCompleted;
+
+        public SyncContextStepDriver()
+        {
+            OnCompleted = Complete;
+        }
+
+        private void Complete()
+        {
+            StepHasRow = PendingAwaiter.GetResult();
+            StepCompleted = true;
+        }
+    }
+
+    private sealed class InlinePostSynchronizationContext : SynchronizationContext
+    {
+        public int PostCount { get; private set; }
+
+        public void ResetCount() => PostCount = 0;
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            PostCount++;
+            d(state);
+        }
     }
 
     private static ValueTask<bool> AdvanceNextAsync(ValueTask<bool> next, SuspendingPipeReader reader, CancellationToken ct)

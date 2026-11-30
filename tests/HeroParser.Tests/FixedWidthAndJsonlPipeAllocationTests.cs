@@ -246,7 +246,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
         var csvEnumerable = Csv.ReadFromPipeReaderAsync(csvPipe.Reader, cancellationToken: ct);
         await using var csvFirst = await Task.Run(() => csvEnumerable.GetAsyncEnumerator(ct), ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
         await using var csvSecond = csvEnumerable.GetAsyncEnumerator(ct);
-        Assert.Same(csvEnumerable, csvFirst);
+        Assert.NotSame(csvEnumerable, csvFirst);
         Assert.NotSame(csvFirst, csvSecond);
 
         var fwPipe = new Pipe();
@@ -254,7 +254,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
         var fwEnumerable = FixedWidth.ReadFromPipeReaderAsync(fwPipe.Reader, cancellationToken: ct);
         await using var fwFirst = await Task.Run(() => fwEnumerable.GetAsyncEnumerator(ct), ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
         await using var fwSecond = fwEnumerable.GetAsyncEnumerator(ct);
-        Assert.Same(fwEnumerable, fwFirst);
+        Assert.NotSame(fwEnumerable, fwFirst);
         Assert.NotSame(fwFirst, fwSecond);
 
         var jsonlPipe = new Pipe();
@@ -262,7 +262,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
         var jsonlEnumerable = Jsonl.ReadLinesAsync(jsonlPipe.Reader, cancellationToken: ct);
         await using var jsonlFirst = await Task.Run(() => jsonlEnumerable.GetAsyncEnumerator(ct), ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
         await using var jsonlSecond = jsonlEnumerable.GetAsyncEnumerator(ct);
-        Assert.Same(jsonlEnumerable, jsonlFirst);
+        Assert.NotSame(jsonlEnumerable, jsonlFirst);
         Assert.NotSame(jsonlFirst, jsonlSecond);
     }
 
@@ -706,5 +706,140 @@ public class FixedWidthAndJsonlPipeAllocationTests
             Assert.Equal("x", kept[expectedRows - 1][colCount - 1].ToString());
             return after - before;
         }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeMemoryTrust_IncrementalMultiSegmentRefills_WalkLinearlyAndIsolateUntrustedTail()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int segmentCount = 200;
+
+        var head = new ChainSegment("A"u8.ToArray(), 0);
+        ChainSegment tail = head;
+        long totalVisited = 0;
+        ReadOnlySequence<byte> previousWindow = default;
+
+        for (int i = 1; i < segmentCount; i++)
+        {
+            var next = new ChainSegment("B"u8.ToArray(), tail.RunningIndex + tail.Memory.Length);
+            tail.SetNext(next);
+            tail = next;
+
+            var sequence = new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length);
+            bool trusted = PipeMemoryTrust.IsTrusted(sequence, previousWindow, out long visited);
+            Assert.True(trusted);
+            totalVisited += visited;
+            previousWindow = sequence;
+        }
+
+        // 200 incremental appends visit ~2 segments per step (~398), whereas quadratic full walks visit ~20,100.
+        Assert.InRange(totalVisited, segmentCount - 1, 500);
+
+        using var untrustedManager = new CustomAsyncMutatingMemoryManager("C\n"u8.ToArray());
+        var untrustedTail = new ChainSegment(untrustedManager.Memory, tail.RunningIndex + tail.Memory.Length);
+        tail.SetNext(untrustedTail);
+
+        var untrustedSequence = new ReadOnlySequence<byte>(head, 0, untrustedTail, untrustedTail.Memory.Length);
+        Assert.False(PipeMemoryTrust.IsTrusted(untrustedSequence, previousWindow, out long untrustedVisited));
+        Assert.True(untrustedVisited <= 2);
+
+        // Verify full end-to-end AsyncLocal isolation across FixedWidth, CSV, and JSONL when an untrusted tail segment is appended.
+        var asyncLocal = new AsyncLocal<string?> { Value = "caller" };
+        untrustedManager.OnAccess = () => asyncLocal.Value = "mutated";
+
+        using var untrustedCsvManager = new CustomAsyncMutatingMemoryManager("b\n"u8.ToArray());
+        var csvHead = new ChainSegment("a,"u8.ToArray(), 0);
+        var csvTail = new ChainSegment(untrustedCsvManager.Memory, csvHead.Memory.Length);
+        csvHead.SetNext(csvTail);
+        var csvSeq = new ReadOnlySequence<byte>(csvHead, 0, csvTail, csvTail.Memory.Length);
+        untrustedCsvManager.OnAccess = () => asyncLocal.Value = "mutated";
+        await using (var pipeEnum = Csv.ReadFromPipeReaderAsync(new TwoSegmentRefillPipeReader(csvHead, csvSeq), cancellationToken: ct).GetAsyncEnumerator(ct))
+        {
+            Assert.True(await pipeEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("a", pipeEnum.Current[0].ToString());
+            Assert.Equal("b", pipeEnum.Current[1].ToString());
+            Assert.False(await pipeEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("caller", asyncLocal.Value);
+        }
+
+        await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(new TwoSegmentRefillPipeReader(head, untrustedSequence), cancellationToken: ct).GetAsyncEnumerator(ct))
+        {
+            Assert.True(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(segmentCount + 1, fwEnum.Current.Length);
+            Assert.False(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("caller", asyncLocal.Value);
+        }
+
+        await using var jsonlEnum = Jsonl.ReadLinesAsync(new TwoSegmentRefillPipeReader(head, untrustedSequence), cancellationToken: ct).GetAsyncEnumerator(ct);
+        Assert.True(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal(segmentCount + 1, jsonlEnum.Current.Utf8.Length);
+        Assert.False(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("caller", asyncLocal.Value);
+    }
+
+    private sealed class ChainSegment : ReadOnlySequenceSegment<byte>
+    {
+        public ChainSegment(ReadOnlyMemory<byte> memory, long runningIndex)
+        {
+            Memory = memory;
+            RunningIndex = runningIndex;
+        }
+
+        public void SetNext(ChainSegment next) => Next = next;
+    }
+
+    private sealed class CustomAsyncMutatingMemoryManager(byte[] data) : MemoryManager<byte>
+    {
+        public Action? OnAccess { get; set; }
+        public override Memory<byte> Memory
+        {
+            get
+            {
+                OnAccess?.Invoke();
+                return base.Memory;
+            }
+        }
+
+        public override Span<byte> GetSpan()
+        {
+            OnAccess?.Invoke();
+            return data;
+        }
+        public override MemoryHandle Pin(int elementIndex = 0) => default;
+        public override void Unpin() { }
+        protected override void Dispose(bool disposing) { }
+    }
+
+    private sealed class TwoSegmentRefillPipeReader(ChainSegment head, ReadOnlySequence<byte> completedSequence) : PipeReader
+    {
+        private int step;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            int current = step++;
+            if (current == 0)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, head, head.Memory.Length), isCanceled: false, isCompleted: false));
+            }
+
+            if (current == 1)
+            {
+                return ValueTask.FromResult(new ReadResult(completedSequence, isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
     }
 }

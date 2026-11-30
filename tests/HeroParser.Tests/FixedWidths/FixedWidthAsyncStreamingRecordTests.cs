@@ -407,10 +407,10 @@ public sealed class FixedWidthAsyncStreamingRecordTests
     }
 
     [Fact(Timeout = 15_000)]
-    public async Task CreateAsyncStreamReader_ExplicitUtf16LeAndUtf32BeWithoutPreamble_PreservesRecordsAcrossSplitReads()
+    public async Task CreateAsyncStreamReader_ExplicitUtf16LeAndUtf32Bom_PreservesRecordsAcrossSplitReads()
     {
         var ct = TestContext.Current.CancellationToken;
-        var utf16LeNoPreamble = new UnicodeEncoding(bigEndian: false, byteOrderMark: false);
+        // Encoding.Unicode has the FF FE preamble, so its configured preamble consumes FF FE and preserves leading \0A.
         await using (var utf16Stream = new MultiChunkReadStream(
             [0xFF, 0xFE],
             [0x00, 0x00],
@@ -420,7 +420,7 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         await using (var reader = FixedWidth.CreateAsyncStreamReader(
             utf16Stream,
             new FixedWidthReadOptions { RecordLength = 2 },
-            utf16LeNoPreamble,
+            Encoding.Unicode,
             leaveOpen: true))
         {
             var rows = new List<string>();
@@ -430,6 +430,27 @@ public sealed class FixedWidthAsyncStreamingRecordTests
             }
 
             Assert.Equal(["\0A", "BC"], rows);
+        }
+
+        // BOM-less UTF-16LE has no configured preamble, so BOM auto-detection checks 4-byte UTF-32LE before 2-byte UTF-16LE.
+        var utf16LeNoPreamble = new UnicodeEncoding(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
+        byte[] utf32LePayload = [.. Encoding.UTF32.GetPreamble(), .. Encoding.UTF32.GetBytes("ABCD")];
+        foreach (int chunkSize in new[] { 1, 2, 3, utf32LePayload.Length })
+        {
+            await using var utf32LeStream = new ChunkedReadStream(utf32LePayload, chunkSize);
+            await using var reader = FixedWidth.CreateAsyncStreamReader(
+                utf32LeStream,
+                new FixedWidthReadOptions { RecordLength = 2 },
+                utf16LeNoPreamble,
+                leaveOpen: true);
+
+            var rows = new List<string>();
+            while (await reader.MoveNextAsync(ct))
+            {
+                rows.Add(reader.Current.RawRecord.ToString());
+            }
+
+            Assert.Equal(["AB", "CD"], rows);
         }
 
         var utf32Be = new UTF32Encoding(bigEndian: true, byteOrderMark: false);
@@ -450,6 +471,26 @@ public sealed class FixedWidthAsyncStreamingRecordTests
             }
 
             Assert.Equal(["AB", "CD"], rows);
+        }
+
+        // Default Encoding.UTF8 with RecordLength = 1 must also assemble 1-byte-chunked UTF-32BE BOM identically to single-read.
+        byte[] utf32BeSingleCharRecords = [0x00, 0x00, 0xFE, 0xFF, .. utf32Be.GetBytes("AB")];
+        foreach (int chunkSize in new[] { 1, 2, 3, utf32BeSingleCharRecords.Length })
+        {
+            await using var utf32Stream = new ChunkedReadStream(utf32BeSingleCharRecords, chunkSize);
+            await using var reader = FixedWidth.CreateAsyncStreamReader(
+                utf32Stream,
+                new FixedWidthReadOptions { RecordLength = 1 },
+                Encoding.UTF8,
+                leaveOpen: true);
+
+            var rows = new List<string>();
+            while (await reader.MoveNextAsync(ct))
+            {
+                rows.Add(reader.Current.RawRecord.ToString());
+            }
+
+            Assert.Equal(["A", "B"], rows);
         }
     }
 

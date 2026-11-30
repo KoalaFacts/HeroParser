@@ -43,6 +43,13 @@ internal sealed class CountingReadStream(Stream inner, FixedWidthReadOptions opt
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal ValueTask<int> ReadInnerAsync(Memory<byte> buffer, CancellationToken cancellationToken)
+        => inner.ReadAsync(buffer, cancellationToken);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void TrackBytesRead(int read) => Track(read);
+
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
     {

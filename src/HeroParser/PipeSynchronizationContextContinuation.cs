@@ -2,12 +2,15 @@ using System.Threading.Tasks.Sources;
 
 namespace HeroParser;
 
-internal sealed class PipeSynchronizationContextContinuation(
-    SynchronizationContext syncContext,
-    Action<object?> continuation,
-    object? state,
-    bool flowExecutionContext)
+internal sealed class PipeSynchronizationContextContinuation
 {
+    private const int SLOT_FREE = 0;
+    private const int SLOT_ARMED = 1;
+    private const int SLOT_CLAIMING = 2;
+    private const int SLOT_POISONED_ARMED = 3;
+    private const int SLOT_POISONED_DONE = 4;
+    private const int SLOT_ARMING = 5;
+
     private static readonly SendOrPostCallback postCallback = static state =>
     {
         var item = (PipeSynchronizationContextContinuation)state!;
@@ -26,14 +29,52 @@ internal sealed class PipeSynchronizationContextContinuation(
         item.Dispatch();
     };
 
-    private readonly SynchronizationContext syncContext = syncContext;
-    private readonly Action<object?> continuation = continuation;
-    private readonly object? state = state;
-    private readonly bool flowExecutionContext = flowExecutionContext;
-    private int invoked;
+    private SynchronizationContext? syncContext;
+    private Action<object?>? continuation;
+    private object? state;
+    private bool flowExecutionContext;
+    private int slotState;
+    private long epoch;
+
+    private PipeSynchronizationContextContinuation(
+        SynchronizationContext syncContext,
+        Action<object?> continuation,
+        object? state,
+        bool flowExecutionContext)
+    {
+        this.syncContext = syncContext;
+        this.continuation = continuation;
+        this.state = state;
+        this.flowExecutionContext = flowExecutionContext;
+        slotState = SLOT_ARMED;
+        epoch = 1;
+    }
+
+    private bool IsPoisoned => Volatile.Read(ref slotState) is SLOT_POISONED_ARMED or SLOT_POISONED_DONE;
+
+    private bool TryArm(
+        SynchronizationContext syncCtx,
+        Action<object?> cont,
+        object? contState,
+        bool flow)
+    {
+        if (Interlocked.CompareExchange(ref slotState, SLOT_ARMING, SLOT_FREE) != SLOT_FREE)
+        {
+            return false;
+        }
+
+        syncContext = syncCtx;
+        continuation = cont;
+        state = contState;
+        flowExecutionContext = flow;
+        Volatile.Write(ref epoch, Volatile.Read(ref epoch) + 1);
+        Volatile.Write(ref slotState, SLOT_ARMED);
+        return true;
+    }
 
     internal static void OnCompleted(
         ref ManualResetValueTaskSourceCore<bool> core,
+        ref PipeSynchronizationContextContinuation? reusableSlot,
         Action<object?> continuation,
         object? state,
         short token,
@@ -48,27 +89,47 @@ internal sealed class PipeSynchronizationContextContinuation(
         }
 
         bool flowExecutionContext = (flags & ValueTaskSourceOnCompletedFlags.FlowExecutionContext) != 0;
+        PipeSynchronizationContextContinuation? item = reusableSlot;
+        if (item is null || !item.TryArm(syncCtx, continuation, state, flowExecutionContext))
+        {
+            var created = new PipeSynchronizationContextContinuation(syncCtx, continuation, state, flowExecutionContext);
+            if (item is null || item.IsPoisoned)
+            {
+                reusableSlot = created;
+            }
+
+            item = created;
+        }
+
         core.OnCompleted(
             invokeWrapped,
-            new PipeSynchronizationContextContinuation(syncCtx, continuation, state, flowExecutionContext),
+            item,
             token,
             flags & ~ValueTaskSourceOnCompletedFlags.UseSchedulingContext);
     }
 
     private void Dispatch()
     {
+        long myEpoch = Volatile.Read(ref epoch);
+        SynchronizationContext ctx = syncContext!;
+        bool flow = flowExecutionContext;
         try
         {
-            syncContext.Post(postCallback, this);
+            ctx.Post(postCallback, this);
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
-            if (Volatile.Read(ref invoked) != 0)
+            if (Volatile.Read(ref epoch) != myEpoch)
             {
                 return;
             }
 
-            if (flowExecutionContext)
+            if (Interlocked.CompareExchange(ref slotState, SLOT_POISONED_ARMED, SLOT_ARMED) != SLOT_ARMED)
+            {
+                return;
+            }
+
+            if (flow)
             {
                 ThreadPool.QueueUserWorkItem(fallbackCallback, this, preferLocal: false);
             }
@@ -81,9 +142,28 @@ internal sealed class PipeSynchronizationContextContinuation(
 
     private void InvokeOnce()
     {
-        if (Interlocked.Exchange(ref invoked, 1) == 0)
+        int prev = Interlocked.CompareExchange(ref slotState, SLOT_CLAIMING, SLOT_ARMED);
+        if (prev == SLOT_ARMED)
         {
-            continuation(state);
+            Action<object?> cont = continuation!;
+            object? contState = state;
+            syncContext = null;
+            continuation = null;
+            state = null;
+            Volatile.Write(ref slotState, SLOT_FREE);
+            cont(contState);
+            return;
+        }
+
+        if (prev == SLOT_POISONED_ARMED &&
+            Interlocked.CompareExchange(ref slotState, SLOT_POISONED_DONE, SLOT_POISONED_ARMED) == SLOT_POISONED_ARMED)
+        {
+            Action<object?> cont = continuation!;
+            object? contState = state;
+            syncContext = null;
+            continuation = null;
+            state = null;
+            cont(contState);
         }
     }
 }

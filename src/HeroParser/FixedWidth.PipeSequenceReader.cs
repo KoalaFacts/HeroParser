@@ -213,7 +213,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
 
         bool decodeFallback = false;
-        byte[]? commentPrefix = !options.RecordLength.HasValue && options.CommentCharacter is { } commentChar && commentChar > 0x7F && !isUtf8
+        byte[]? commentPrefix = !options.RecordLength.HasValue
+            && options.CommentCharacter is { } commentChar
+            && ((commentChar > 0x7F && !isUtf8)
+                || (encoding is not null && (CanDecoderFallbackProduceComment(encoding, commentChar) || commentChar == '\uFFFD')))
             ? ResolveCommentPrefix(encoding!, commentChar, out decodeFallback)
             : null;
         bool validateDiscardedRows = encoding is not null
@@ -242,13 +245,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private static byte[] ResolveCommentPrefix(Encoding encoding, char commentChar, out bool decodeFallback)
     {
-        decodeFallback = false;
+        decodeFallback = CanDecoderFallbackProduceComment(encoding, commentChar);
         if (char.IsSurrogate(commentChar))
         {
             return [];
         }
-
-        decodeFallback = CanDecoderFallbackProduceComment(encoding, commentChar);
 
         int maxByteCount;
         try
@@ -1231,7 +1232,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private bool StartsWithComment(ReadOnlySequence<byte> rowData, char commentChar)
     {
-        if (auxState is not { CommentPrefix: { } prefix } state || Utf8BomDetected)
+        bool switchedToUtf8Bom = Utf8BomDetected && !ConfiguredHasUtf8Preamble;
+        if (switchedToUtf8Bom)
+        {
+            if (new FixedWidthLineScanner().StartsWithComment(rowData, commentChar))
+            {
+                return true;
+            }
+
+            return commentChar == '\uFFFD'
+                && !rowData.IsEmpty
+                && DecodeStartsWithComment(rowData, Encoding.UTF8.GetDecoder(), Encoding.UTF8.GetMaxCharCount(16), commentChar);
+        }
+
+        if (auxState is not { CommentPrefix: { } prefix } state)
         {
             return new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
         }
@@ -1678,7 +1692,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return false;
         }
 
-        if (auxState is { DecodeCommentFallback: true } && !Utf8BomDetected)
+        bool switchedToUtf8Bom = Utf8BomDetected && !ConfiguredHasUtf8Preamble;
+        if (auxState is { DecodeCommentFallback: true } && !switchedToUtf8Bom)
         {
             return false;
         }

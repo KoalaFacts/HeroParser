@@ -2215,7 +2215,7 @@ public class FixedWidthPipeReaderParsingTests
 
         // 3. Non-ASCII-newline fallback when PipeReader.AsStream throws still completes the PipeReader.
         {
-            var failingPipe = new ThrowingAsStreamPipeReader();
+            var failingPipe = new ThrowingAsStreamPipeReader(failAsStream: true, failComplete: false);
             await using var enumerator = FixedWidth.Read<GeneratedPipeNameRecord>()
                 .WithEncoding(Encoding.Unicode)
                 .FromPipeReaderAsync(failingPipe, ct)
@@ -2228,31 +2228,190 @@ public class FixedWidthPipeReaderParsingTests
         }
     }
 
-    private sealed class ThrowingAsStreamPipeReader : PipeReader
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthTypedPipeReaders_DecoderReplacementCommentAndDualFailureCleanup_MatchExpectedContracts()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Part A: DecoderReplacementFallback producing '#'/ '§' skips decoded comment lines across static & fluent pipe readers.
+        byte[] payload = [0x80, (byte)'x', (byte)'\n', (byte)'O', (byte)'K', (byte)'\n'];
+        byte[] bomPayload = [0xEF, 0xBB, 0xBF, .. payload];
+
+        var asciiHashFallback = Encoding.GetEncoding(20127, EncoderFallback.ExceptionFallback, new DecoderReplacementFallback("#"));
+        var utf8NoBomSectionFallback = (Encoding)new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).Clone();
+        utf8NoBomSectionFallback.DecoderFallback = new DecoderReplacementFallback("§");
+        var utf8BomSectionFallback = (Encoding)new UTF8Encoding(encoderShouldEmitUTF8Identifier: true).Clone();
+        utf8BomSectionFallback.DecoderFallback = new DecoderReplacementFallback("§");
+
+        (Encoding Encoding, char Comment, byte[] Input)[] commentCases =
+        [
+            (asciiHashFallback, '#', payload),
+            (utf8NoBomSectionFallback, '§', payload),
+            (utf8BomSectionFallback, '§', bomPayload)
+        ];
+
+        foreach (var (encoding, commentChar, input) in commentCases)
+        {
+            var expected = new List<string?>();
+            using (var ms = new MemoryStream(input, writable: false))
+            {
+                await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                    ms,
+                    new FixedWidthReadOptions { CommentCharacter = commentChar },
+                    encoding,
+                    cancellationToken: ct).WithCancellation(ct))
+                {
+                    expected.Add(record.Name);
+                }
+            }
+
+            Assert.Equal(["OK"], expected);
+
+            var pipe1 = new Pipe();
+            await pipe1.Writer.WriteAsync(input, ct);
+            await pipe1.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var actualStatic = new List<string?>();
+            await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                pipe1.Reader,
+                new FixedWidthReadOptions { CommentCharacter = commentChar },
+                encoding,
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                actualStatic.Add(record.Name);
+            }
+
+            Assert.Equal(expected, actualStatic);
+
+            var pipe2 = new Pipe();
+            await pipe2.Writer.WriteAsync(input, ct);
+            await pipe2.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var actualFluent = new List<string?>();
+            await foreach (var record in FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(encoding)
+                .WithCommentCharacter(commentChar)
+                .FromPipeReaderAsync(pipe2.Reader, ct)
+                .WithCancellation(ct))
+            {
+                actualFluent.Add(record.Name);
+            }
+
+            Assert.Equal(expected, actualFluent);
+        }
+
+        // Part B1: Adapter setup failure preserves primary exception when CompleteAsync also fails.
+        {
+            var dualFailPipe = new ThrowingAsStreamPipeReader(failAsStream: true, failComplete: true);
+            await using var enumerator = FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(Encoding.Unicode)
+                .FromPipeReaderAsync(dualFailPipe, ct)
+                .GetAsyncEnumerator(ct);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("as-stream-failed", ex.Message);
+            Assert.Equal(1, dualFailPipe.CompleteCalls);
+        }
+
+        // Part B2: Parsing failure through stream adapter preserves DecoderFallbackException when CompleteAsync also fails.
+        {
+            var strictUtf16 = new UnicodeEncoding(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: true);
+            byte[] invalidUtf16 = [0x00, 0xD8, (byte)'\n', 0x00];
+            var innerPipe = new Pipe();
+            await innerPipe.Writer.WriteAsync(invalidUtf16, ct);
+            await innerPipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var dualFailPipe = new ThrowingAsStreamPipeReader(failAsStream: false, failComplete: true, inner: innerPipe.Reader);
+            await using var enumerator = FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(strictUtf16)
+                .FromPipeReaderAsync(dualFailPipe, ct)
+                .GetAsyncEnumerator(ct);
+
+            _ = await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(1, dualFailPipe.CompleteCalls);
+        }
+
+        // Part B3: When parsing succeeds and only CompleteAsync fails, completion error still surfaces.
+        {
+            var strictUtf16 = new UnicodeEncoding(bigEndian: false, byteOrderMark: false, throwOnInvalidBytes: false);
+            byte[] validUtf16 = strictUtf16.GetBytes("Al\n");
+            var innerPipe = new Pipe();
+            await innerPipe.Writer.WriteAsync(validUtf16, ct);
+            await innerPipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var cleanupFailPipe = new ThrowingAsStreamPipeReader(failAsStream: false, failComplete: true, inner: innerPipe.Reader);
+            await using var enumerator = FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(strictUtf16)
+                .FromPipeReaderAsync(cleanupFailPipe, ct)
+                .GetAsyncEnumerator(ct);
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("Al", enumerator.Current.Name);
+
+            var completeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("complete-failed", completeEx.Message);
+            Assert.Equal(1, cleanupFailPipe.CompleteCalls);
+        }
+
+        // Part B4: Static FixedWidth.DeserializeRecordsAsync preserves preamble setup error when CompleteAsync also fails.
+        {
+            var dualFailPipe = new ThrowingAsStreamPipeReader(failAsStream: false, failComplete: true);
+            await using var enumerator = FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                dualFailPipe,
+                encoding: new ThrowingPreambleEncoding(),
+                cancellationToken: ct).GetAsyncEnumerator(ct);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("preamble-unavailable", ex.Message);
+            Assert.Equal(1, dualFailPipe.CompleteCalls);
+        }
+    }
+
+    private sealed class ThrowingAsStreamPipeReader(bool failAsStream, bool failComplete, PipeReader? inner = null) : PipeReader
     {
         private int completeCalls;
 
         public int CompleteCalls => Volatile.Read(ref completeCalls);
 
         public override Stream AsStream(bool leaveOpen = false)
-            => throw new InvalidOperationException("as-stream-failed");
+            => failAsStream
+                ? throw new InvalidOperationException("as-stream-failed")
+                : (inner ?? throw new NotSupportedException()).AsStream(leaveOpen);
 
-        public override void AdvanceTo(SequencePosition consumed) { }
-        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
-        public override void CancelPendingRead() { }
-        public override void Complete(Exception? exception = null) => Interlocked.Increment(ref completeCalls);
+        public override void AdvanceTo(SequencePosition consumed) => inner?.AdvanceTo(consumed);
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => inner?.AdvanceTo(consumed, examined);
+        public override void CancelPendingRead() => inner?.CancelPendingRead();
+
+        public override void Complete(Exception? exception = null)
+        {
+            Interlocked.Increment(ref completeCalls);
+            if (failComplete)
+            {
+                throw new InvalidOperationException("complete-failed");
+            }
+        }
 
         public override ValueTask CompleteAsync(Exception? exception = null)
         {
             Interlocked.Increment(ref completeCalls);
-            return ValueTask.CompletedTask;
+            return failComplete
+                ? ValueTask.FromException(new InvalidOperationException("complete-failed"))
+                : ValueTask.CompletedTask;
         }
 
         public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
+            => inner is not null ? inner.ReadAsync(cancellationToken) : throw new NotSupportedException();
 
         public override bool TryRead(out ReadResult result)
         {
+            if (inner is not null)
+            {
+                return inner.TryRead(out result);
+            }
+
             result = default;
             return false;
         }

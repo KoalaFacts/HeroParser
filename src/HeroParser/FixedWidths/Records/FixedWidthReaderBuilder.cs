@@ -767,32 +767,80 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         ArgumentNullException.ThrowIfNull(reader);
 
         bool readerOwnershipTransferred = false;
+        bool setupFaulted = false;
         try
         {
-            var options = GetOptions();
+            FixedWidthReadOptions options;
+            try
+            {
+                options = GetOptions();
+            }
+            catch
+            {
+                setupFaulted = true;
+                throw;
+            }
+
             if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
             {
-                Stream pipeStream = reader.AsStream(leaveOpen: true);
-                readerOwnershipTransferred = true;
+                Stream pipeStream;
                 try
                 {
-                    await using (pipeStream.ConfigureAwait(false))
+                    pipeStream = reader.AsStream(leaveOpen: true);
+                }
+                catch
+                {
+                    setupFaulted = true;
+                    throw;
+                }
+
+                await using var pipeStreamDisposal = pipeStream.ConfigureAwait(false);
+                readerOwnershipTransferred = true;
+                bool streamBodyFaulted = false;
+                try
+                {
+                    await using var streamEnumerator = FromStreamAsync(pipeStream, cancellationToken)
+                        .GetAsyncEnumerator(cancellationToken);
+                    while (true)
                     {
-                        await foreach (var record in FromStreamAsync(pipeStream, cancellationToken).ConfigureAwait(false))
+                        bool hasNext;
+                        try
                         {
-                            yield return record;
+                            hasNext = await streamEnumerator.MoveNextAsync().ConfigureAwait(false);
                         }
+                        catch
+                        {
+                            streamBodyFaulted = true;
+                            throw;
+                        }
+
+                        if (!hasNext)
+                        {
+                            break;
+                        }
+
+                        yield return streamEnumerator.Current;
                     }
                 }
                 finally
                 {
-                    await reader.CompleteAsync().ConfigureAwait(false);
+                    await CompletePipeOnExitAsync(reader, streamBodyFaulted).ConfigureAwait(false);
                 }
 
                 yield break;
             }
 
-            var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
+            FixedWidthPipeSequenceReader sequenceReader;
+            try
+            {
+                sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
+            }
+            catch
+            {
+                setupFaulted = true;
+                throw;
+            }
+
             readerOwnershipTransferred = true;
             await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
 
@@ -847,8 +895,26 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         {
             if (!readerOwnershipTransferred)
             {
-                await reader.CompleteAsync().ConfigureAwait(false);
+                await CompletePipeOnExitAsync(reader, setupFaulted).ConfigureAwait(false);
             }
+        }
+    }
+
+    private static async ValueTask CompletePipeOnExitAsync(PipeReader reader, bool suppressCleanupFailure)
+    {
+        if (!suppressCleanupFailure)
+        {
+            await reader.CompleteAsync().ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await reader.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            // Preserve the primary failure when cleanup also faults.
         }
     }
 

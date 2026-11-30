@@ -496,9 +496,20 @@ public static partial class FixedWidth
         culture ??= CultureInfo.InvariantCulture;
 
         bool readerOwnershipTransferred = false;
+        bool setupFaulted = false;
         try
         {
-            var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
+            FixedWidthPipeSequenceReader sequenceReader;
+            try
+            {
+                sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
+            }
+            catch
+            {
+                setupFaulted = true;
+                throw;
+            }
+
             readerOwnershipTransferred = true;
             await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
             await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
@@ -516,8 +527,26 @@ public static partial class FixedWidth
         {
             if (!readerOwnershipTransferred)
             {
-                await reader.CompleteAsync().ConfigureAwait(false);
+                await CompletePipeOnExitAsync(reader, setupFaulted).ConfigureAwait(false);
             }
+        }
+    }
+
+    private static async ValueTask CompletePipeOnExitAsync(System.IO.Pipelines.PipeReader reader, bool suppressCleanupFailure)
+    {
+        if (!suppressCleanupFailure)
+        {
+            await reader.CompleteAsync().ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await reader.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            // Preserve the primary failure when cleanup also faults.
         }
     }
 

@@ -147,6 +147,7 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
         private byte[]? scratchBuffer;
         private bool completed;
         private bool pipeCompleted;
+        private bool setupFaulted;
         private int dataRowCount;
 
         public Enumerator(
@@ -191,23 +192,38 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
                 return false;
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
+            if (pipeReader is null)
+            {
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    binder ??= CsvRecordBinderFactory.GetByteBinder<T>(recordOptions);
+                    pipeReader = new CsvPipeSequenceReader(reader, parserOptions, recordOptions.SkipRows);
+                }
+                catch
+                {
+                    setupFaulted = true;
+                    throw;
+                }
+            }
+            else
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
 
-            binder ??= CsvRecordBinderFactory.GetByteBinder<T>(recordOptions);
-            pipeReader ??= new CsvPipeSequenceReader(reader, parserOptions, recordOptions.SkipRows);
-
+            ICsvSourceBinder<byte, T> activeBinder = binder!;
             while (await pipeReader.MoveNextAsync(cancellationToken).ConfigureAwait(false))
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var row = pipeReader.Current;
 
-                if (binder.NeedsHeaderResolution)
+                if (activeBinder.NeedsHeaderResolution)
                 {
-                    Csv.BindPipeSequenceHeader(row, binder, ref scratchBuffer);
+                    Csv.BindPipeSequenceHeader(row, activeBinder, ref scratchBuffer);
                     continue;
                 }
 
-                if (!Csv.TryBindPipeSequenceRow(row, binder, ref scratchBuffer, out var result))
+                if (!Csv.TryBindPipeSequenceRow(row, activeBinder, ref scratchBuffer, out var result))
                 {
                     continue;
                 }
@@ -244,7 +260,21 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
                 else if (!pipeCompleted)
                 {
                     pipeCompleted = true;
-                    await reader.CompleteAsync().ConfigureAwait(false);
+                    if (setupFaulted)
+                    {
+                        try
+                        {
+                            await reader.CompleteAsync().ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not StackOverflowException)
+                        {
+                            // Preserve the primary setup failure when cleanup also faults.
+                        }
+                    }
+                    else
+                    {
+                        await reader.CompleteAsync().ConfigureAwait(false);
+                    }
                 }
             }
             finally

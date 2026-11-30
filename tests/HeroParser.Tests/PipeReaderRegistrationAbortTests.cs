@@ -3374,22 +3374,30 @@ public class PipeReaderRegistrationAbortTests
         Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal("ROW1", fw.Current.RawRecord.ToString());
 
-        // MoveNextAsync #2 runs Read 2 ("AAAABBB\r" = cap 8), hits HANDOFF_CAP_FALLBACK, and yields "AAAABBB" on the callback
-        // while the registering thread is still paused inside OnCompleted.
+        // Call 2 returns 4 bytes ("AAAA"), then call 3 returns 4 bytes ("BBB\r") hitting maxBufferSize=8 and triggering HANDOFF_CAP_FALLBACK,
+        // completing "AAAABBB" while thread 3's registering OnCompleted is still blocked before unwinding.
         ValueTask<bool> capMoveTask = fw.MoveNextAsync(ct);
         Assert.True(await capMoveTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal("AAAABBB", fw.Current.RawRecord.ToString());
+        Assert.True(stream.OldRegistrationPaused.Wait(TimeSpan.FromSeconds(5), ct));
+        Assert.False(stream.OldRegistrationUnwound.IsSet);
 
-        // Consumer immediately issues MoveNextAsync #3 + #4 while the old registering thread unwinds from OnCompleted.
+        // Consumer immediately issues MoveNextAsync #3 + #4 while the old registering thread is still paused inside OnCompleted.
         // Without retired=true before HANDOFF_CAP_FALLBACK and skipping field clears, MoveNextAsync #4 would read default awaiter (0 => premature EOF).
         ValueTask<bool> row2Task = fw.MoveNextAsync(ct);
         Assert.True(await row2Task.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal("ROW2", fw.Current.RawRecord.ToString());
 
-        ValueTask<bool> row3Task = fw.MoveNextAsync(ct);
-        await Task.Delay(30, ct);
+        Task<bool> row3Task = fw.MoveNextAsync(ct).AsTask();
+        Assert.True(stream.Row3Registered.Wait(TimeSpan.FromSeconds(5), ct));
+        Assert.False(stream.OldRegistrationUnwound.IsSet);
+
         stream.AllowOldRegistrationUnwind();
-        Assert.True(await row3Task.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.True(stream.OldRegistrationUnwound.Wait(TimeSpan.FromSeconds(5), ct));
+        Assert.Null(stream.UnwindFailure);
+
+        stream.CompleteRow3();
+        Assert.True(await row3Task.WaitAsync(TimeSpan.FromSeconds(5), ct));
         Assert.Equal("ROW3", fw.Current.RawRecord.ToString());
 
         Assert.False(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
@@ -3520,8 +3528,19 @@ public class PipeReaderRegistrationAbortTests
     {
         private readonly ManualResetEventSlim allowOldRegistrationUnwind = new(false);
         private int calls;
-        private Memory<byte> destination;
-        private ManualResetValueTaskSourceCore<int> core;
+        private Memory<byte> call2Destination;
+        private Memory<byte> call3Destination;
+        private Memory<byte> row3Destination;
+        private ManualResetValueTaskSourceCore<int> call2Core;
+        private ManualResetValueTaskSourceCore<int> call3Core;
+        private ManualResetValueTaskSourceCore<int> row3Core;
+        private Action<object?>? row3Continuation;
+        private object? row3State;
+
+        public ManualResetEventSlim OldRegistrationPaused { get; } = new(false);
+        public ManualResetEventSlim OldRegistrationUnwound { get; } = new(false);
+        public ManualResetEventSlim Row3Registered { get; } = new(false);
+        public Exception? UnwindFailure { get; private set; }
 
         public override bool CanRead => true;
         public override bool CanSeek => false;
@@ -3545,9 +3564,10 @@ public class PipeReaderRegistrationAbortTests
             return call switch
             {
                 1 => ReturnSync("ROW1\n"u8, buffer),
-                2 => StartPending(buffer),
-                3 => ReturnSync("\nROW2\n"u8, buffer),
-                4 => StartPending(buffer),
+                2 => StartPending(buffer, ref call2Destination, ref call2Core),
+                3 => StartPending(buffer, ref call3Destination, ref call3Core),
+                4 => ReturnSync("\nROW2\n"u8, buffer),
+                5 => StartPending(buffer, ref row3Destination, ref row3Core),
                 _ => ValueTask.FromResult(0)
             };
         }
@@ -3557,9 +3577,19 @@ public class PipeReaderRegistrationAbortTests
 
         public void AllowOldRegistrationUnwind() => allowOldRegistrationUnwind.Set();
 
-        private ValueTask<int> StartPending(Memory<byte> buffer)
+        public void CompleteRow3()
         {
-            destination = buffer;
+            "ROW3\n"u8.CopyTo(row3Destination.Span);
+            row3Core.SetResult(5);
+            row3Continuation!(row3State);
+        }
+
+        private ValueTask<int> StartPending(
+            Memory<byte> buffer,
+            ref Memory<byte> targetDestination,
+            ref ManualResetValueTaskSourceCore<int> core)
+        {
+            targetDestination = buffer;
             core.Reset();
             return new ValueTask<int>(this, core.Version);
         }
@@ -3570,31 +3600,75 @@ public class PipeReaderRegistrationAbortTests
             return ValueTask.FromResult(data.Length);
         }
 
-        public int GetResult(short token) => core.GetResult(token);
-        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+        public int GetResult(short token)
+            => Volatile.Read(ref calls) switch
+            {
+                2 => call2Core.GetResult(token),
+                3 or 4 => call3Core.GetResult(token),
+                _ => row3Core.GetResult(token)
+            };
+
+        public ValueTaskSourceStatus GetStatus(short token)
+            => Volatile.Read(ref calls) switch
+            {
+                2 => call2Core.GetStatus(token),
+                3 or 4 => call3Core.GetStatus(token),
+                _ => row3Core.GetStatus(token)
+            };
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
         {
             int call = Volatile.Read(ref calls);
             if (call == 2)
             {
-                "AAAABBB\r"u8.CopyTo(destination.Span);
-                core.SetResult(8);
-                _ = Task.Run(() => continuation(state), testToken);
-                Assert.True(allowOldRegistrationUnwind.Wait(TimeSpan.FromSeconds(5), testToken));
+                _ = Task.Run(() =>
+                {
+                    "AAAA"u8.CopyTo(call2Destination.Span);
+                    call2Core.SetResult(4);
+                    continuation(state);
+                }, testToken);
                 return;
             }
 
-            "ROW3\n"u8.CopyTo(destination.Span);
-            core.SetResult(5);
-            _ = Task.Run(() => continuation(state), testToken);
+            if (call == 3)
+            {
+                "BBB\r"u8.CopyTo(call3Destination.Span);
+                call3Core.SetResult(4);
+                _ = Task.Run(() => continuation(state), testToken);
+                OldRegistrationPaused.Set();
+                try
+                {
+                    if (!allowOldRegistrationUnwind.Wait(TimeSpan.FromSeconds(5), testToken))
+                    {
+                        UnwindFailure = new TimeoutException("Timed out waiting to unwind registration thread.");
+                    }
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    UnwindFailure = ex;
+                }
+                finally
+                {
+                    OldRegistrationUnwound.Set();
+                }
+
+                return;
+            }
+
+            row3Continuation = continuation;
+            row3State = state;
+            Row3Registered.Set();
         }
 
         protected override void Dispose(bool disposing)
         {
             if (disposing)
             {
+                allowOldRegistrationUnwind.Set();
                 allowOldRegistrationUnwind.Dispose();
+                OldRegistrationPaused.Dispose();
+                OldRegistrationUnwound.Dispose();
+                Row3Registered.Dispose();
             }
 
             base.Dispose(disposing);
@@ -4361,10 +4435,13 @@ public class PipeReaderRegistrationAbortTests
 
         public void Finish() => core.SetResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: true, isCompleted: false));
 
+        public int CompleteCalls => Volatile.Read(ref completeCalls);
+        private int completeCalls;
+
         public override void AdvanceTo(SequencePosition consumed) => Volatile.Write(ref outstanding, 0);
         public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => Volatile.Write(ref outstanding, 0);
         public override void CancelPendingRead() { }
-        public override void Complete(Exception? exception = null) { }
+        public override void Complete(Exception? exception = null) => Interlocked.Increment(ref completeCalls);
 
         public ReadResult GetResult(short token)
         {
@@ -4441,5 +4518,246 @@ public class PipeReaderRegistrationAbortTests
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => throw new InvalidOperationException("reg-fault");
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeAndStreamReaders_DoubleRegistrationThrow_DisposeCompletesPipeAndPollerIsolatesSyncContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Part A1: CsvPipeSequenceReader & FixedWidth.ReadFromPipeReaderAsync DisposeAsync completes pipe without deadlocking
+        // on Pending reads even while the fallback poller is probing.
+        {
+            var csvPipe = new DeferredDoubleThrowPipeReader([]);
+            var csv = Csv.CreatePipeSequenceReader(csvPipe);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await Task.Delay(30, ct);
+            await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(1, csvPipe.CompleteCalls);
+
+            csvPipe.Finish();
+            await WaitForConditionAsync(() => csvPipe.GetResultCalls == 1, ct);
+
+            var fwPipe = new DeferredDoubleThrowPipeReader([]);
+            var fw = FixedWidth.ReadFromPipeReaderAsync(fwPipe, new FixedWidthReadOptions { HasHeaderRow = false }, ct).GetAsyncEnumerator(ct);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await fw.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await Task.Delay(30, ct);
+            await fw.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(1, fwPipe.CompleteCalls);
+
+            fwPipe.Finish();
+            await WaitForConditionAsync(() => fwPipe.GetResultCalls == 1, ct);
+        }
+
+        // Part A2: DisposeAsync racing directly with HANDOFF_ABORT_PROBING backout wakes and completes pipe promptly.
+        {
+            using var pipe = new ProbeBackoutDoubleThrowPipeReader();
+            var csv = Csv.CreatePipeSequenceReader(pipe);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            pipe.ArmProbePause();
+            Assert.True(pipe.EnteredProbeRecheck.Wait(TimeSpan.FromSeconds(5), ct));
+
+            Task disposeTask = csv.DisposeAsync().AsTask();
+            await Task.Delay(30, ct);
+            Assert.False(disposeTask.IsCompleted);
+
+            pipe.ReleaseProbeRecheck();
+            await disposeTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(1, pipe.CompleteCalls);
+
+            pipe.Finish();
+            await WaitForConditionAsync(() => pipe.GetResultCalls == 1, ct);
+        }
+
+        // Part B: Unpumped and throwing SynchronizationContexts must never block or fault the fallback poller.
+        FieldInfo? csvBufferField = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwCharBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwByteBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("byteBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(csvBufferField);
+        Assert.NotNull(fwCharBufferField);
+        Assert.NotNull(fwByteBufferField);
+
+        foreach (bool throwOnPost in new[] { false, true })
+        {
+            var syncContext = new RecordingOrThrowingSyncContext(throwOnPost);
+            SynchronizationContext? previousContext = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(syncContext);
+            try
+            {
+                // 1. JSONL open PipeReader under unpumped / throwing SyncContext
+                var jsonlPipe = new DeferredDoubleThrowPipeReader([]);
+                var jsonlEnum = Jsonl.ReadLinesAsync(jsonlPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+                await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                SynchronizationContext.SetSynchronizationContext(previousContext);
+                await jsonlEnum.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                jsonlPipe.Finish();
+                await WaitForConditionAsync(() => jsonlPipe.GetResultCalls == 1 && !jsonlPipe.HasOutstandingRead, ct);
+                Assert.Equal(0, syncContext.PostCount);
+
+                // 2. CSV AsyncStreamReader under unpumped / throwing SyncContext
+                SynchronizationContext.SetSynchronizationContext(syncContext);
+                using var csvStream = new DeferredDoubleThrowStream([]);
+                var csvReader = HeroParser.Csv.CreateAsyncStreamReader(csvStream, new CsvReadOptions(), leaveOpen: true);
+                await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await csvReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                SynchronizationContext.SetSynchronizationContext(previousContext);
+                await csvReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                csvStream.Finish();
+                await WaitForConditionAsync(() => csvStream.GetResultCalls == 1 && csvBufferField.GetValue(csvReader) is null, ct);
+                Assert.Equal(0, syncContext.PostCount);
+
+                // 3. FixedWidth AsyncStreamReader (both RawByteReadSource and SteadyStateRefillSource) under unpumped / throwing SyncContext
+                byte[][] fwChunks = [[], "ROW1\n"u8.ToArray()];
+                foreach (byte[] firstChunk in fwChunks)
+                {
+                    SynchronizationContext.SetSynchronizationContext(syncContext);
+                    using var fwStream = new DeferredDoubleThrowStream(firstChunk);
+                    var fwReader = FixedWidth.CreateAsyncStreamReader(fwStream, new FixedWidthReadOptions { HasHeaderRow = false }, Encoding.UTF8, leaveOpen: true);
+                    if (firstChunk.Length > 0)
+                    {
+                        Assert.True(await fwReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                    }
+
+                    await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                        await fwReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                    SynchronizationContext.SetSynchronizationContext(previousContext);
+                    await fwReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                    fwStream.Finish();
+                    await WaitForConditionAsync(
+                        () => fwStream.GetResultCalls == 1 &&
+                              fwCharBufferField.GetValue(fwReader) is null &&
+                              fwByteBufferField.GetValue(fwReader) is null,
+                        ct);
+                    Assert.Equal(0, syncContext.PostCount);
+                }
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(previousContext);
+            }
+        }
+
+        static async Task WaitForConditionAsync(Func<bool> condition, CancellationToken token)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            while (!condition())
+            {
+                timeoutCts.Token.ThrowIfCancellationRequested();
+                await Task.Delay(5, timeoutCts.Token);
+            }
+        }
+    }
+
+    private sealed class ProbeBackoutDoubleThrowPipeReader : PipeReader, IValueTaskSource<ReadResult>, IDisposable
+    {
+        private readonly ManualResetEventSlim allowProbeRecheck = new(false);
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+        private int reads;
+        private int outstanding;
+        private int completeCalls;
+        private int getResultCalls;
+        private int probeState;
+
+        public ManualResetEventSlim EnteredProbeRecheck { get; } = new(false);
+        public int CompleteCalls => Volatile.Read(ref completeCalls);
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+        public bool HasOutstandingRead => Volatile.Read(ref outstanding) != 0;
+
+        public void ArmProbePause() => Volatile.Write(ref probeState, 1);
+        public void ReleaseProbeRecheck() => allowProbeRecheck.Set();
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref outstanding, 1) != 0)
+            {
+                throw new InvalidOperationException("Prior read has not been advanced.");
+            }
+
+            if (Interlocked.Increment(ref reads) == 1)
+            {
+                core.Reset();
+                return new ValueTask<ReadResult>(this, core.Version);
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public void Finish() => core.SetResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: true, isCompleted: false));
+
+        public override void AdvanceTo(SequencePosition consumed) => Volatile.Write(ref outstanding, 0);
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => Volatile.Write(ref outstanding, 0);
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) => Interlocked.Increment(ref completeCalls);
+
+        public ReadResult GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token)
+        {
+            int state = Volatile.Read(ref probeState);
+            if (state == 1 && Interlocked.CompareExchange(ref probeState, 2, 1) == 1)
+            {
+                return ValueTaskSourceStatus.Succeeded;
+            }
+
+            if (state == 2 && Interlocked.CompareExchange(ref probeState, 3, 2) == 2)
+            {
+                EnteredProbeRecheck.Set();
+                _ = allowProbeRecheck.Wait(TimeSpan.FromSeconds(5));
+                return ValueTaskSourceStatus.Pending;
+            }
+
+            return core.GetStatus(token);
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("reg-fault");
+
+        public void Dispose()
+        {
+            allowProbeRecheck.Set();
+            EnteredProbeRecheck.Dispose();
+            allowProbeRecheck.Dispose();
+        }
+    }
+
+    private sealed class RecordingOrThrowingSyncContext(bool throwOnPost) : SynchronizationContext
+    {
+        private int postCount;
+
+        public int PostCount => Volatile.Read(ref postCount);
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            Interlocked.Increment(ref postCount);
+            if (throwOnPost)
+            {
+                throw new InvalidOperationException("SyncContext.Post is unavailable.");
+            }
+        }
     }
 }

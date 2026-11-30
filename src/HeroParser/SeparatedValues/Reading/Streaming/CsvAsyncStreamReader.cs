@@ -810,7 +810,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             while (true)
             {
                 int state = Volatile.Read(ref handoffState);
-                if (state != HANDOFF_ABORT_DELAYED_DRAIN)
+                if (state != HANDOFF_ABORT_DELAYED_DRAIN || !readAwaiter.IsCompleted)
                 {
                     return false;
                 }
@@ -1334,16 +1334,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             }
 
             var weakSelf = new WeakReference<AsyncRefillDriver>(this);
-            if (ExecutionContext.IsFlowSuppressed())
-            {
-                _ = PollUnsubscribedReadAsync(weakSelf);
-                return;
-            }
-
-            using (ExecutionContext.SuppressFlow())
-            {
-                _ = PollUnsubscribedReadAsync(weakSelf);
-            }
+            ThreadPool.UnsafeQueueUserWorkItem(static state => _ = PollUnsubscribedReadAsync(state), weakSelf, preferLocal: false);
         }
 
         private static bool PollFallbackStep(WeakReference<AsyncRefillDriver> weakSelf)
@@ -1364,16 +1355,16 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
         private static async Task PollUnsubscribedReadAsync(WeakReference<AsyncRefillDriver> weakSelf)
         {
-            for (int attempt = 0; !PollFallbackStep(weakSelf); attempt++)
+            try
             {
-                if (attempt < 16)
-                {
-                    await Task.Yield();
-                }
-                else
+                for (int attempt = 0; !PollFallbackStep(weakSelf); attempt++)
                 {
                     await Task.Delay(attempt < 64 ? 1 : 10).ConfigureAwait(false);
                 }
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                // Never fault an unawaited background poll task.
             }
         }
 

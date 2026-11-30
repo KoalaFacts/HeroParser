@@ -1585,7 +1585,15 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     {
         try
         {
-            await activeDrainTask.ConfigureAwait(false);
+            Task? pendingDrain = activeDrainTask;
+            while (pendingDrain is not null)
+            {
+                await pendingDrain.ConfigureAwait(false);
+                if (abandoned.TryPrepareForDispose(out pendingDrain))
+                {
+                    break;
+                }
+            }
         }
         finally
         {
@@ -1662,14 +1670,26 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         if (auxState is { AbandonedPendingRead: { } abandoned } &&
             !abandoned.TryPrepareForDispose(out Task? activeDrainTask))
         {
-            return WaitForActiveDrainAsync(activeDrainTask!);
+            return WaitForActiveDrainAsync(abandoned, activeDrainTask!);
         }
 
         return default;
     }
 
-    private static async ValueTask WaitForActiveDrainAsync(Task activeDrainTask)
-        => await activeDrainTask.ConfigureAwait(false);
+    private static async ValueTask WaitForActiveDrainAsync(
+        PipePendingRead<CsvPipeSequenceReader> abandoned,
+        Task activeDrainTask)
+    {
+        Task? pendingDrain = activeDrainTask;
+        while (pendingDrain is not null)
+        {
+            await pendingDrain.ConfigureAwait(false);
+            if (abandoned.TryPrepareForDispose(out pendingDrain))
+            {
+                break;
+            }
+        }
+    }
 
     private struct DisposeScope(CsvPipeSequenceReader owner) : IAsyncStateMachine
     {

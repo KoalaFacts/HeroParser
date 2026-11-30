@@ -667,7 +667,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 if (asyncState is { AbandonedPendingRead: { } stillAbandoned } &&
                     !stillAbandoned.TryWaitForInFlightAdvance(out Task? inFlightDrainTask))
                 {
-                    return WaitForActiveDrainOnDisposeAsync(this, inFlightDrainTask!);
+                    return WaitForActiveDrainOnDisposeAsync(this, stillAbandoned, inFlightDrainTask!);
                 }
 
                 return default;
@@ -703,7 +703,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     !abandoned.TryWaitForInFlightAdvance(out Task? activeDrainTask))
                 {
                     handedOff = true;
-                    return WaitForActiveDrainOnDisposeAsync(this, activeDrainTask!);
+                    return WaitForActiveDrainOnDisposeAsync(this, abandoned, activeDrainTask!);
                 }
 
                 return default;
@@ -737,11 +737,20 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
         private static async ValueTask WaitForActiveDrainOnDisposeAsync(
             LineEnumerator owner,
+            PipePendingRead<LineEnumerator> abandoned,
             Task activeDrainTask)
         {
             try
             {
-                await activeDrainTask.ConfigureAwait(false);
+                Task? pendingDrain = activeDrainTask;
+                while (pendingDrain is not null)
+                {
+                    await pendingDrain.ConfigureAwait(false);
+                    if (abandoned.TryWaitForInFlightAdvance(out pendingDrain))
+                    {
+                        break;
+                    }
+                }
             }
             finally
             {

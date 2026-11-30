@@ -123,6 +123,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private const int HANDOFF_ABORT_DRAINING = 8;
     private const int HANDOFF_ABORT_DELAYED_DRAIN = 9;
     private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 10;
+    private const int HANDOFF_ABORT_PROBING = 11;
 
     private const int GATE_OPEN = 0;
     private const int GATE_ADVANCING = 1;
@@ -416,7 +417,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
 
     private bool HasActiveDrainInFlight()
         => Volatile.Read(ref pipeCompletionGate) == GATE_ADVANCING ||
-           Volatile.Read(ref handoffState) is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED;
+           Volatile.Read(ref handoffState) is HANDOFF_ABORT_PROBING or HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED;
 
     public bool TryPrepareForDispose(out Task? activeDrainTask)
     {
@@ -424,7 +425,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         while (true)
         {
             int gate = Volatile.Read(ref pipeCompletionGate);
-            bool drainingInFlight = Volatile.Read(ref handoffState) is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED;
+            bool drainingInFlight = Volatile.Read(ref handoffState) is HANDOFF_ABORT_PROBING or HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED;
             if (gate == GATE_DISPOSING && !drainingInFlight)
             {
                 activeDrainTask = null;
@@ -492,28 +493,30 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 return true;
             }
 
-            if (state != HANDOFF_ABORT_DELAYED_DRAIN)
+            if (state != HANDOFF_ABORT_DELAYED_DRAIN || !readAwaiter.IsCompleted)
             {
                 return false;
             }
 
-            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_DELAYED_DRAIN) != HANDOFF_ABORT_DELAYED_DRAIN)
+            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_PROBING, HANDOFF_ABORT_DELAYED_DRAIN) != HANDOFF_ABORT_DELAYED_DRAIN)
             {
                 continue;
             }
 
             while (!readAwaiter.IsCompleted)
             {
-                int previous = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_DRAINING);
-                if (previous == HANDOFF_ABORT_DRAINING)
+                int previous = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_PROBING);
+                if (previous == HANDOFF_ABORT_PROBING)
                 {
+                    Interlocked.Exchange(ref drainCompletedTcs, null)?.TrySetResult();
                     return false;
                 }
 
-                // A callback arrived while we held HANDOFF_ABORT_DRAINING; reclaim ownership and re-check completion.
-                Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
+                // A callback arrived while we held HANDOFF_ABORT_PROBING; reclaim ownership and re-check completion.
+                Volatile.Write(ref handoffState, HANDOFF_ABORT_PROBING);
             }
 
+            Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
             DrainAndMarkAborted();
             return true;
         }
@@ -536,7 +539,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 return true;
             }
 
-            if (state is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED)
+            if (state is HANDOFF_ABORT_PROBING or HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED)
             {
                 if (Volatile.Read(ref drainCompletedTcs) is not { } tcs)
                 {
@@ -630,6 +633,8 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             Volatile.Write(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN);
         }
 
+        Interlocked.Exchange(ref drainCompletedTcs, null)?.TrySetResult();
+
         if (TryDrainCompleted())
         {
             owner.DetachPendingRead(keepForDeferredDrain: false);
@@ -675,16 +680,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         }
 
         var weakSelf = new WeakReference<PipePendingRead<TOwner>>(this);
-        if (ExecutionContext.IsFlowSuppressed())
-        {
-            _ = PollUnsubscribedReadAsync(weakSelf);
-            return;
-        }
-
-        using (ExecutionContext.SuppressFlow())
-        {
-            _ = PollUnsubscribedReadAsync(weakSelf);
-        }
+        ThreadPool.UnsafeQueueUserWorkItem(static state => _ = PollUnsubscribedReadAsync(state), weakSelf, preferLocal: false);
     }
 
     private static bool PollFallbackStep(WeakReference<PipePendingRead<TOwner>> weakSelf)
@@ -705,34 +701,36 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
 
     private static async Task PollUnsubscribedReadAsync(WeakReference<PipePendingRead<TOwner>> weakSelf)
     {
-        for (int attempt = 0; !PollFallbackStep(weakSelf); attempt++)
+        try
         {
-            if (attempt < 16)
-            {
-                await Task.Yield();
-            }
-            else
+            for (int attempt = 0; !PollFallbackStep(weakSelf); attempt++)
             {
                 await Task.Delay(attempt < 64 ? 1 : 10).ConfigureAwait(false);
             }
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            // Never fault an unawaited background poll task.
         }
     }
 
     private void OnReadCompletedCore()
     {
         int entryState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-        while (entryState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DELAYED_DRAIN)
+        while (entryState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_PROBING or HANDOFF_ABORT_DELAYED_DRAIN)
         {
-            if (entryState == HANDOFF_ABORT_DRAINING)
+            if (entryState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_PROBING)
             {
-                entryState = Interlocked.CompareExchange(
+                int prev = Interlocked.CompareExchange(
                     ref handoffState,
                     HANDOFF_ABORT_DRAINING_NOTIFIED,
-                    HANDOFF_ABORT_DRAINING);
-                if (entryState == HANDOFF_ABORT_DRAINING)
+                    entryState);
+                if (prev == entryState)
                 {
                     return;
                 }
+
+                entryState = prev;
             }
             else
             {

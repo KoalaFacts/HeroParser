@@ -70,6 +70,12 @@ internal sealed class CsvPipeRowAsyncEnumerable(
         {
             public CancellationTokenSource? LinkedCancellationSource;
             public PendingMoveNext? PendingMoveNext;
+
+            public void DisposeLinkedCancellation()
+            {
+                LinkedCancellationSource?.Dispose();
+                LinkedCancellationSource = null;
+            }
         }
 
         private const int STATE_IDLE = 0;
@@ -333,6 +339,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
             private ConfiguredValueTaskAwaitable<bool>.ConfiguredValueTaskAwaiter moveNextAwaiter;
             private PipeSynchronizationContextContinuation? syncContextContinuation;
             private int inFlight;
+            private int awaitingGetResult;
 
             public PendingMoveNext(Enumerator owner)
             {
@@ -342,6 +349,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
 
             public ValueTask<bool> Start(ValueTask<bool> pending)
             {
+                Volatile.Write(ref awaitingGetResult, 0);
                 core.Reset();
                 core.RunContinuationsAsynchronously = false;
                 moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
@@ -442,21 +450,35 @@ internal sealed class CsvPipeRowAsyncEnumerable(
 
             private void CompleteResult(bool result)
             {
-                Volatile.Write(ref inFlight, 0);
-                Volatile.Write(ref owner.lifecycleState, STATE_IDLE);
+                Volatile.Write(ref awaitingGetResult, 1);
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                 core.SetResult(result);
             }
 
             private void CompleteException(Exception exception)
             {
-                Volatile.Write(ref inFlight, 0);
-                Volatile.Write(ref owner.lifecycleState, STATE_IDLE);
+                Volatile.Write(ref awaitingGetResult, 1);
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                 core.SetException(exception);
             }
 
-            public bool GetResult(short token) => core.GetResult(token);
+            public bool GetResult(short token)
+            {
+                bool releaseGate = token == core.Version &&
+                    Interlocked.CompareExchange(ref awaitingGetResult, 0, 1) == 1;
+                try
+                {
+                    return core.GetResult(token);
+                }
+                finally
+                {
+                    if (releaseGate)
+                    {
+                        Volatile.Write(ref inFlight, 0);
+                        Volatile.Write(ref owner.lifecycleState, STATE_IDLE);
+                    }
+                }
+            }
             public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
             public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
                 => PipeSynchronizationContextContinuation.OnCompleted(ref core, ref syncContextContinuation, continuation, state, token, flags);
@@ -498,13 +520,6 @@ internal sealed class CsvPipeRowAsyncEnumerable(
                 ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
             }
 
-            CancellationTokenSource? ctsToDispose = null;
-            if (asyncState is { } cold)
-            {
-                ctsToDispose = cold.LinkedCancellationSource;
-                cold.LinkedCancellationSource = null;
-            }
-
             bool handedOff = false;
 
             try
@@ -520,7 +535,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
                     }
 
                     handedOff = true;
-                    return DisposeSlowAsync(disposeTask, ctsToDispose);
+                    return DisposeSlowAsync(disposeTask, asyncState);
                 }
 
                 return default;
@@ -539,7 +554,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
             {
                 if (!handedOff)
                 {
-                    ctsToDispose?.Dispose();
+                    asyncState?.DisposeLinkedCancellation();
                 }
             }
         }
@@ -552,11 +567,15 @@ internal sealed class CsvPipeRowAsyncEnumerable(
             public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
-        private static async ValueTask DisposeSlowAsync(ValueTask disposeTask, CancellationTokenSource? ctsToDispose)
+        private static async ValueTask DisposeSlowAsync(ValueTask disposeTask, AsyncState? state)
         {
-            using (ctsToDispose)
+            try
             {
                 await disposeTask.ConfigureAwait(false);
+            }
+            finally
+            {
+                state?.DisposeLinkedCancellation();
             }
         }
     }

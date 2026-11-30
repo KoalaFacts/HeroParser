@@ -19,42 +19,111 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
     private const int LEASE_DEFERRED_BIT = 0x2000_0000;
     private const int LEASE_ACTIVE_MASK = 0x1FFF_FFFF;
 
-    private readonly ArrayPool<byte> bytePool;
+    private const byte FLAG_LEAVE_OPEN = 1 << 0;
+    private const byte FLAG_TRACK_LINE_NUMBERS = 1 << 1;
+    private const byte FLAG_END_OF_STREAM = 1 << 2;
+    private const byte FLAG_BOM_PROCESSED = 1 << 3;
+    private const byte FLAG_HAS_CURRENT = 1 << 4;
+    private const byte FLAG_DEFERRED_RESULT = 1 << 5;
+    private const byte FLAG_CURRENT_FROM_BATCH = 1 << 6;
+    private const byte FLAG_CURRENT_HAD_LINE_ENDING = 1 << 7;
+
     private readonly Stream stream;
     private readonly CsvReadOptions options;
-    private readonly bool leaveOpen;
-    private readonly bool trackLineNumbers;
     private readonly int maxRowSize;
-    private readonly int maxBufferSize;
     private int[] columnEndsBuffer;
-    private readonly int skipRows;
 
     private byte[] buffer;
     private int offset;
     private int length;
     private int rowCount;
-    private int skippedCount;
+    private int remainingSkipRows;
     private int sourceLineNumber;
-    private bool endOfStream;
     private int leaseState;
-    private bool bomProcessed;
-    private bool hasCurrent;
-    private bool deferredResult;
 
     private int currentRowStart;
     private int currentRowLength;
     private int currentColumnCount;
     private int currentRowNumber;
     private int currentSourceLineNumber;
-    // Inference uses this to distinguish a complete CR boundary from a truncated final row.
-    internal bool CurrentHadLineEnding { get; private set; }
+    private byte stateFlags;
 
     // Shared scan-ahead cursor (null when the options keep this reader on the per-row parser).
     // It drives the batch / refill / fallback protocol over the buffered window; see CsvRowBatchCursor.
     private readonly CsvRowBatchCursor? cursor;
     private AsyncRefillDriver? refillDriver;
-    private bool currentFromBatch;
     private CsvBatchRow currentBatchRow;
+
+    private int MaxBufferSize
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => CalculateMaxBufferSize(maxRowSize);
+    }
+
+    private bool LeaveOpen => (stateFlags & FLAG_LEAVE_OPEN) != 0;
+    private bool TrackLineNumbers => (stateFlags & FLAG_TRACK_LINE_NUMBERS) != 0;
+
+    private bool EndOfStream
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (stateFlags & FLAG_END_OF_STREAM) != 0;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        set => SetStateFlag(FLAG_END_OF_STREAM, value);
+    }
+
+    private bool BomProcessed
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (stateFlags & FLAG_BOM_PROCESSED) != 0;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        set => SetStateFlag(FLAG_BOM_PROCESSED, value);
+    }
+
+    private bool HasCurrent
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (stateFlags & FLAG_HAS_CURRENT) != 0;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        set => SetStateFlag(FLAG_HAS_CURRENT, value);
+    }
+
+    private bool DeferredResult
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (stateFlags & FLAG_DEFERRED_RESULT) != 0;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        set => SetStateFlag(FLAG_DEFERRED_RESULT, value);
+    }
+
+    private bool CurrentFromBatch
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (stateFlags & FLAG_CURRENT_FROM_BATCH) != 0;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        set => SetStateFlag(FLAG_CURRENT_FROM_BATCH, value);
+    }
+
+    // Inference uses this to distinguish a complete CR boundary from a truncated final row.
+    internal bool CurrentHadLineEnding
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (stateFlags & FLAG_CURRENT_HAD_LINE_ENDING) != 0;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private set => SetStateFlag(FLAG_CURRENT_HAD_LINE_ENDING, value);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void SetStateFlag(byte flag, bool value)
+    {
+        if (value)
+        {
+            stateFlags |= flag;
+        }
+        else
+        {
+            stateFlags &= (byte)~flag;
+        }
+    }
 
     /// <summary>The current row; valid until the next <see cref="MoveNextAsync"/> call.</summary>
     public CsvRow<byte> Current
@@ -62,12 +131,12 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         get
         {
             ThrowIfDisposed();
-            if (!hasCurrent)
+            if (!HasCurrent)
             {
                 throw new InvalidOperationException("No current row is available. Call MoveNextAsync() first.");
             }
 
-            if (currentFromBatch)
+            if (CurrentFromBatch)
             {
                 return cursor!.CreateRow(buffer, currentBatchRow, currentRowNumber, currentSourceLineNumber);
             }
@@ -92,13 +161,13 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
     {
         this.stream = stream;
         this.options = options;
-        this.leaveOpen = leaveOpen;
-        trackLineNumbers = options.TrackSourceLineNumbers;
+        if (leaveOpen)
+            stateFlags |= FLAG_LEAVE_OPEN;
+        if (options.TrackSourceLineNumbers)
+            stateFlags |= FLAG_TRACK_LINE_NUMBERS;
         maxRowSize = options.MaxRowSize ?? ABSOLUTE_MAX_BUFFER_SIZE;
-        maxBufferSize = CalculateMaxBufferSize(maxRowSize);
-        this.skipRows = skipRows;
+        remainingSkipRows = skipRows;
 
-        bytePool = ArrayPool<byte>.Shared;
         buffer = RentBuffer(Math.Max(initialBufferSize, 4096));
         cursor = CsvRowBatchCursor.TryCreate(options);
         columnEndsBuffer = cursor is not null
@@ -108,11 +177,8 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         offset = 0;
         length = 0;
         rowCount = 0;
-        skippedCount = 0;
         sourceLineNumber = 1;
-        endOfStream = false;
         leaseState = 0;
-        bomProcessed = false;
         BytesRead = 0;
 
         currentRowStart = 0;
@@ -130,67 +196,85 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ValueTask<bool> MoveNextAsync(CancellationToken cancellationToken = default)
     {
-        if (Volatile.Read(ref leaseState) != 0)
-            return MoveNextSlow(cancellationToken);
+        if (Interlocked.CompareExchange(ref leaseState, 1, 0) != 0)
+            return MoveNextSlow(cancellationToken, leaseAcquired: false);
 
-        // Current borrows pooled buffers; it expires on every advance attempt,
-        // including a pre-canceled read that leaves buffered rows available to retry.
-        hasCurrent = false;
-
-        if (cancellationToken.IsCancellationRequested)
-            return ValueTask.FromCanceled<bool>(cancellationToken);
-
-        if (cursor is not null)
+        bool handedOff = false;
+        try
         {
-            try
+            // Current borrows pooled buffers; it expires on every advance attempt,
+            // including a pre-canceled read that leaves buffered rows available to retry.
+            HasCurrent = false;
+
+            if (cancellationToken.IsCancellationRequested)
+                return ValueTask.FromCanceled<bool>(cancellationToken);
+
+            if (cursor is not null)
             {
-                while (cursor.TryTake(out var pendingRow))
+                try
                 {
-                    if (EmitBatchRow(pendingRow))
-                        return ValueTask.FromResult(true);
+                    while (cursor.TryTake(out var pendingRow))
+                    {
+                        if (EmitBatchRow(pendingRow))
+                            return ValueTask.FromResult(true);
+                    }
+                }
+                catch (CsvException ex)
+                {
+                    return ValueTask.FromException<bool>(ex);
                 }
             }
-            catch (CsvException ex)
-            {
-                return ValueTask.FromException<bool>(ex);
-            }
-        }
 
-        return MoveNextSlow(cancellationToken);
+            handedOff = true;
+            return MoveNextSlow(cancellationToken, leaseAcquired: true);
+        }
+        finally
+        {
+            if (!handedOff)
+                ExitActiveOperation();
+        }
     }
 
-    private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken)
+    private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken, bool leaseAcquired)
     {
-        var scope = new MoveNextSlowScope(this, cancellationToken);
+        var scope = new MoveNextSlowScope(this, cancellationToken, leaseAcquired);
         var builder = AsyncValueTaskMethodBuilder<bool>.Create();
         builder.Start(ref scope);
         return scope.Result;
     }
 
-    private ValueTask<bool> MoveNextSlowCore(CancellationToken cancellationToken)
+    private ValueTask<bool> MoveNextSlowCore(CancellationToken cancellationToken, bool leaseAcquired)
     {
-        try
+        if (!leaseAcquired)
         {
-            EnterActiveOperation();
-        }
-        catch (Exception ex) when (ex is not StackOverflowException)
-        {
-            return ValueTask.FromException<bool>(ex);
+            try
+            {
+                EnterActiveOperation();
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                return ValueTask.FromException<bool>(ex);
+            }
         }
 
         bool handedOff = false;
         try
         {
-            hasCurrent = false;
+            if (leaseAcquired)
+            {
+                refillDriver?.TryDrainAbandonedRead();
+            }
+
+            HasCurrent = false;
             if (cancellationToken.IsCancellationRequested)
                 return ValueTask.FromCanceled<bool>(cancellationToken);
 
             if ((Volatile.Read(ref leaseState) & LEASE_DEFERRED_BIT) != 0)
             {
                 _ = Interlocked.And(ref leaseState, ~LEASE_DEFERRED_BIT);
-                if (deferredResult)
+                if (DeferredResult)
                 {
-                    hasCurrent = true;
+                    HasCurrent = true;
                     return ValueTask.FromResult(true);
                 }
 
@@ -219,7 +303,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                     continue;
                 }
 
-                AsyncRefillDriver driver = refillDriver is { IsRetired: false } reusable
+                AsyncRefillDriver driver = refillDriver is { IsRetired: false, IsAwaitingGetResult: false } reusable
                     ? reusable
                     : (refillDriver = new AsyncRefillDriver(this));
                 handedOff = true;
@@ -241,11 +325,11 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         }
     }
 
-    private struct MoveNextSlowScope(CsvAsyncStreamReader owner, CancellationToken cancellationToken) : IAsyncStateMachine
+    private struct MoveNextSlowScope(CsvAsyncStreamReader owner, CancellationToken cancellationToken, bool leaseAcquired) : IAsyncStateMachine
     {
         public ValueTask<bool> Result;
 
-        public void MoveNext() => Result = owner.MoveNextSlowCore(cancellationToken);
+        public void MoveNext() => Result = owner.MoveNextSlowCore(cancellationToken, leaseAcquired);
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
@@ -273,7 +357,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 continue;
             }
 
-            if (!endOfStream && offset >= length)
+            if (!EndOfStream && offset >= length)
             {
                 if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
                 {
@@ -284,11 +368,11 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 continue;
             }
 
-            if (!bomProcessed)
+            if (!BomProcessed)
             {
                 if (!TryProcessBom())
                 {
-                    if (!endOfStream)
+                    if (!EndOfStream)
                     {
                         if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
                         {
@@ -302,12 +386,12 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             }
 
             // A short read can contain only the BOM; it is not the end of the stream.
-            if (offset >= length && !endOfStream)
+            if (offset >= length && !EndOfStream)
                 continue;
 
             if (cursor is not null)
             {
-                switch (cursor.Advance<byte>(buffer, ref offset, length, endOfStream, ref sourceLineNumber))
+                switch (cursor.Advance<byte>(buffer, ref offset, length, EndOfStream, ref sourceLineNumber))
                 {
                     case CsvBatchStep.Continue:
                         continue;
@@ -334,20 +418,20 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
             var span = buffer.AsSpan(offset, length - offset);
 
-            currentFromBatch = false;
+            CurrentFromBatch = false;
 
             int rowStartOffset = offset;
-            int rowStartLine = trackLineNumbers ? sourceLineNumber : 0;
+            int rowStartLine = TrackLineNumbers ? sourceLineNumber : 0;
 
             CsvRowParseResult result;
             try
             {
                 var rowParser = new CsvRowParser(options);
-                result = trackLineNumbers
+                result = TrackLineNumbers
                     ? rowParser.ParseRow<byte, TrackLineNumbers>(span, columnEndsBuffer)
                     : rowParser.ParseRow<byte, NoTrackLineNumbers>(span, columnEndsBuffer);
             }
-            catch (CsvException ex) when (!endOfStream &&
+            catch (CsvException ex) when (!EndOfStream &&
                 (ex.QuoteStartPosition.HasValue || (options.AllowNewlinesInsideQuotes
                     ? !HasUnquotedLineEnding(span)
                     : span.IndexOfAny((byte)'\n', (byte)'\r') < 0)))
@@ -380,7 +464,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 throw CsvException.RowSizeLimitExceeded(maxRowSize, isUtf8: true);
             }
 
-            if (result.RowLength == span.Length && !endOfStream)
+            if (result.RowLength == span.Length && !EndOfStream)
             {
                 if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
                 {
@@ -393,7 +477,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
             // The row closed on a CR that is the buffer's last byte: its LF may arrive with the next
             // read, and closing now would turn that LF into a phantom blank line. Refill first.
-            if (!endOfStream && result.CharsConsumed == span.Length && result.CharsConsumed > result.RowLength && span[^1] == (byte)'\r')
+            if (!EndOfStream && result.CharsConsumed == span.Length && result.CharsConsumed > result.RowLength && span[^1] == (byte)'\r')
             {
                 if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
                 {
@@ -405,7 +489,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             }
 
             offset = rowStartOffset + result.CharsConsumed;
-            if (trackLineNumbers)
+            if (TrackLineNumbers)
                 sourceLineNumber += result.NewlineCount;
 
             if (result.RowLength == 0)
@@ -419,9 +503,9 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                     $"CSV exceeds maximum row limit of {options.MaxRowCount}");
             }
 
-            if (skippedCount < skipRows)
+            if (remainingSkipRows > 0)
             {
-                skippedCount++;
+                remainingSkipRows--;
                 continue;
             }
 
@@ -429,9 +513,9 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             currentRowLength = result.RowLength;
             currentColumnCount = result.ColumnCount;
             currentRowNumber = rowCount;
-            currentSourceLineNumber = trackLineNumbers ? rowStartLine : rowCount;
+            currentSourceLineNumber = TrackLineNumbers ? rowStartLine : rowCount;
             CurrentHadLineEnding = result.CharsConsumed > result.RowLength;
-            hasCurrent = true;
+            HasCurrent = true;
             hasRow = true;
             pendingRead = default;
             return true;
@@ -483,25 +567,25 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 $"CSV exceeds maximum row limit of {options.MaxRowCount}");
         }
 
-        if (skippedCount < skipRows)
+        if (remainingSkipRows > 0)
         {
-            skippedCount++;
+            remainingSkipRows--;
             return false;
         }
 
-        currentFromBatch = true;
+        CurrentFromBatch = true;
         currentBatchRow = row;
         currentRowNumber = rowCount;
-        currentSourceLineNumber = trackLineNumbers ? row.SourceLine : rowCount;
+        currentSourceLineNumber = TrackLineNumbers ? row.SourceLine : rowCount;
         int rowEnd = cursor!.WindowBase + row.RowEnd;
         CurrentHadLineEnding = rowEnd < length && buffer[rowEnd] is ((byte)'\r' or (byte)'\n');
-        hasCurrent = true;
+        HasCurrent = true;
         return true;
     }
 
     private bool TryProcessBom()
     {
-        if (bomProcessed)
+        if (BomProcessed)
             return true;
 
         int available = length - offset;
@@ -516,7 +600,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 throw new CsvException(CsvErrorCode.InvalidOptions, "UTF-16 BE encoding detected. HeroParser only supports UTF-8.");
         }
 
-        if (available < 3 && !endOfStream)
+        if (available < 3 && !EndOfStream)
         {
             if (available == 0)
                 return false;
@@ -535,7 +619,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             offset += 3;
         }
 
-        bomProcessed = true;
+        BomProcessed = true;
         return true;
     }
 
@@ -549,20 +633,21 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             offset = 0;
         }
 
-        int capacity = Math.Min(buffer.Length, maxBufferSize);
+        int maxBuffer = MaxBufferSize;
+        int capacity = Math.Min(buffer.Length, maxBuffer);
         if (length == capacity)
         {
-            if (capacity >= maxBufferSize)
+            if (capacity >= maxBuffer)
             {
                 throw CsvException.RowSizeLimitExceeded(maxRowSize, isUtf8: true);
             }
 
-            int newSize = Math.Min(capacity * 2, maxBufferSize);
+            int newSize = Math.Min(capacity * 2, maxBuffer);
             var newBuffer = RentBuffer(newSize);
             buffer.AsSpan(0, length).CopyTo(newBuffer);
             ReturnBuffer(buffer);
             buffer = newBuffer;
-            capacity = Math.Min(buffer.Length, maxBufferSize);
+            capacity = Math.Min(buffer.Length, maxBuffer);
         }
 
         ValueTask<int> readTask = stream.ReadAsync(buffer.AsMemory(length, capacity - length), cancellationToken);
@@ -588,7 +673,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
     {
         if (read == 0)
         {
-            endOfStream = true;
+            EndOfStream = true;
             return;
         }
 
@@ -642,6 +727,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter readAwaiter;
         private CancellationToken cancellationToken;
         private ExecutionContext? pendingExecutionContext;
+        private bool callerFlowSuppressed;
         private bool pendingFlowSuppressed;
         private ExecutionContext? callbackExecutionContext;
         private PipeSynchronizationContextContinuation? syncContextContinuation;
@@ -651,6 +737,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         private Exception? pendingException;
         private Exception? abortedException;
         private bool retired;
+        private int awaitingLeaseRelease;
 
         public AsyncRefillDriver(CsvAsyncStreamReader owner)
         {
@@ -659,13 +746,16 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         }
 
         public bool IsRetired => Volatile.Read(ref retired);
+        public bool IsAwaitingGetResult => Volatile.Read(ref awaitingLeaseRelease) != 0;
 
         public ValueTask<bool> Start(ValueTask<int> pendingRead, CancellationToken cancellationToken)
         {
+            Volatile.Write(ref awaitingLeaseRelease, 0);
             core.Reset();
             core.RunContinuationsAsynchronously = false;
             this.cancellationToken = cancellationToken;
             readAwaiter = pendingRead.ConfigureAwait(false).GetAwaiter();
+            callerFlowSuppressed = ExecutionContext.IsFlowSuppressed();
             pendingExecutionContext = null;
             pendingFlowSuppressed = false;
             callbackExecutionContext = null;
@@ -867,19 +957,6 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             var scope = new CallbackScope(this);
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.Start(ref scope);
-            CallbackOutcome outcome = scope.Outcome;
-            switch (outcome.Kind)
-            {
-                case CompletionKind.Result:
-                    CompleteResult(outcome.Result, outcome.ReleaseLease);
-                    break;
-                case CompletionKind.Exception:
-                    CompleteException(outcome.Error!, outcome.ReleaseLease);
-                    break;
-                case CompletionKind.None:
-                default:
-                    break;
-            }
         }
 
         private void OnReadCompletedCore(out CallbackOutcome outcome)
@@ -949,8 +1026,8 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
                         if (previousState == HANDOFF_ABORT_REQUESTED)
                         {
-                            owner.deferredResult = hasRow;
-                            owner.hasCurrent = false;
+                            owner.DeferredResult = hasRow;
+                            owner.HasCurrent = false;
                             _ = Interlocked.Or(ref owner.leaseState, LEASE_DEFERRED_BIT);
                             Volatile.Write(ref handoffState, HANDOFF_ABORTED);
                             outcome = new CallbackOutcome(CompletionKind.Exception, false, ConsumeAbortException(), ReleaseLease: true);
@@ -976,7 +1053,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                         }
 
                         readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
-                        pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+                        pendingFlowSuppressed = callerFlowSuppressed || ExecutionContext.IsFlowSuppressed();
                         pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
                         int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_CALLBACK_ACTIVE);
                         if (previousState == HANDOFF_CALLBACK_ACTIVE)
@@ -1108,50 +1185,78 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
         private void CompleteResult(bool result, bool releaseLease)
         {
-            if (releaseLease)
-            {
-                owner.ExitActiveOperation();
-            }
-
+            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
             core.SetResult(result);
         }
 
         private void CompleteException(Exception exception, bool releaseLease)
         {
-            if (releaseLease)
-            {
-                owner.ExitActiveOperation();
-            }
-
+            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
             core.SetException(exception);
         }
 
-        public bool GetResult(short token) => core.GetResult(token);
+        public bool GetResult(short token)
+        {
+            bool releaseLease = token == core.Version &&
+                Interlocked.CompareExchange(ref awaitingLeaseRelease, 0, 1) == 1;
+            try
+            {
+                return core.GetResult(token);
+            }
+            finally
+            {
+                if (releaseLease)
+                {
+                    owner.ExitActiveOperation();
+                }
+            }
+        }
+
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => PipeSynchronizationContextContinuation.OnCompleted(ref core, ref syncContextContinuation, continuation, state, token, flags);
 
-        private struct CallbackScope(AsyncRefillDriver owner) : IAsyncStateMachine
+        private readonly struct CallbackScope(AsyncRefillDriver owner) : IAsyncStateMachine
         {
-            public CallbackOutcome Outcome;
-
             public void MoveNext()
             {
                 ExecutionContext? context = owner.callbackExecutionContext;
                 owner.callbackExecutionContext = null;
                 bool isInlineOnRegisteringThread = Volatile.Read(ref owner.registeringThreadId) == Environment.CurrentManagedThreadId;
+                CallbackOutcome outcome;
                 if (context is not null && !isInlineOnRegisteringThread)
                 {
-                    ExecutionContext.Run(context, runCallbackInContext, owner);
-                    Outcome = threadCallbackOutcome;
+                    CallbackOutcome previousOutcome = threadCallbackOutcome;
                     threadCallbackOutcome = default;
+                    try
+                    {
+                        ExecutionContext.Run(context, runCallbackInContext, owner);
+                        outcome = threadCallbackOutcome;
+                    }
+                    finally
+                    {
+                        threadCallbackOutcome = previousOutcome;
+                    }
                 }
                 else
                 {
-                    owner.OnReadCompletedCore(out Outcome);
+                    owner.OnReadCompletedCore(out outcome);
+                }
+
+                switch (outcome.Kind)
+                {
+                    case CompletionKind.Result:
+                        owner.CompleteResult(outcome.Result, outcome.ReleaseLease);
+                        break;
+                    case CompletionKind.Exception:
+                        owner.CompleteException(outcome.Error!, outcome.ReleaseLease);
+                        break;
+                    case CompletionKind.None:
+                    default:
+                        break;
                 }
             }
 
@@ -1195,10 +1300,10 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
             if (Interlocked.CompareExchange(ref leaseState, (state & ~LEASE_DEFERRED_BIT) | LEASE_DISPOSED_BIT, state) == state)
             {
-                hasCurrent = false;
-                deferredResult = false;
                 if ((state & LEASE_ACTIVE_MASK) == 0)
                 {
+                    HasCurrent = false;
+                    DeferredResult = false;
                     ReturnOwnedBuffers();
                 }
 
@@ -1235,7 +1340,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         if (!TryBeginDispose())
             return ValueTask.CompletedTask;
 
-        if (!leaveOpen)
+        if (!LeaveOpen)
         {
             return stream.DisposeAsync();
         }
@@ -1246,14 +1351,15 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
     private byte[] RentBuffer(int minimumLength)
     {
         int bufferSize = minimumLength;
-        if (bufferSize > maxBufferSize)
-            bufferSize = maxBufferSize;
-        return bytePool.Rent(bufferSize);
+        int maxBuffer = MaxBufferSize;
+        if (bufferSize > maxBuffer)
+            bufferSize = maxBuffer;
+        return ArrayPool<byte>.Shared.Rent(bufferSize);
     }
 
-    private void ReturnBuffer(byte[] toReturn)
+    private static void ReturnBuffer(byte[] toReturn)
     {
-        bytePool.Return(toReturn, clearArray: false);
+        ArrayPool<byte>.Shared.Return(toReturn, clearArray: false);
     }
 
     private static int CalculateMaxBufferSize(int maxRowSize)

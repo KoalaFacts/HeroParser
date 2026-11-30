@@ -1264,4 +1264,157 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CreateAsyncStreamReader_SuspendedRefillAtBufferCapLookahead_PreservesCallerExecutionContextAndSuppressFlow()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] capLine = new byte[128];
+        Array.Fill(capLine, (byte)'a');
+        var ambient = new AsyncLocal<string?>();
+
+        // 1. Caller ExecutionContext flows into suspended cap lookahead read (call 3), not producer thread context.
+        using (var stream = new ContextObservingCapLookaheadStream(ambient, "x\n"u8.ToArray(), capLine, "\n"u8.ToArray()))
+        await using (var reader = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(
+            stream,
+            new FixedWidthReadOptions(),
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 128))
+        {
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            ambient.Value = "caller";
+            ValueTask<bool> pendingCapRow = reader.MoveNextAsync(ct);
+            Assert.False(pendingCapRow.IsCompleted);
+
+            await Task.Run(() =>
+            {
+                ambient.Value = "producer";
+                stream.CompleteCapRead();
+            }, ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.True(await pendingCapRow.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("caller", stream.LookaheadObservedAmbient);
+            Assert.False(stream.LookaheadObservedFlowSuppressed);
+            Assert.Equal(new('a', 128), reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        // 2. ExecutionContext.SuppressFlow() at MoveNextAsync call site is preserved across cap lookahead.
+        using var suppressedStream = new ContextObservingCapLookaheadStream(ambient, "x\n"u8.ToArray(), capLine, "\n"u8.ToArray());
+        await using var suppressedReader = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(
+            suppressedStream,
+            new FixedWidthReadOptions(),
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 128);
+        Assert.True(await suppressedReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+        ambient.Value = "caller-suppressed";
+        ValueTask<bool> pendingSuppressed = MoveWithSuppressedFlow(suppressedReader, ct);
+        Assert.False(pendingSuppressed.IsCompleted);
+
+        await Task.Run(() =>
+        {
+            ambient.Value = "producer";
+            suppressedStream.CompleteCapRead();
+        }, ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Assert.True(await pendingSuppressed.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.True(suppressedStream.LookaheadObservedFlowSuppressed);
+        Assert.NotEqual("caller-suppressed", suppressedStream.LookaheadObservedAmbient);
+        Assert.Equal(new('a', 128), suppressedReader.Current.RawRecord.ToString());
+
+        static ValueTask<bool> MoveWithSuppressedFlow(
+            HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader reader,
+            CancellationToken token)
+        {
+            using (ExecutionContext.SuppressFlow())
+            {
+                return reader.MoveNextAsync(token);
+            }
+        }
+    }
+
+    private sealed class ContextObservingCapLookaheadStream(
+        AsyncLocal<string?> ambient,
+        byte[] firstChunk,
+        byte[] capChunk,
+        byte[] lookaheadChunk) : Stream, System.Threading.Tasks.Sources.IValueTaskSource<int>
+    {
+        private int calls;
+        private System.Threading.Tasks.Sources.ManualResetValueTaskSourceCore<int> core;
+        private Memory<byte> destination;
+
+        public string? LookaheadObservedAmbient { get; private set; }
+        public bool LookaheadObservedFlowSuppressed { get; private set; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref calls);
+            if (call == 1)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            if (call == 2)
+            {
+                destination = buffer;
+                core.Reset();
+                return new ValueTask<int>(this, core.Version);
+            }
+
+            if (call == 3)
+            {
+                LookaheadObservedAmbient = ambient.Value;
+                LookaheadObservedFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+                lookaheadChunk.CopyTo(buffer);
+                return ValueTask.FromResult(lookaheadChunk.Length);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public void CompleteCapRead()
+        {
+            int toCopy = Math.Min(destination.Length, capChunk.Length);
+            capChunk.AsMemory(0, toCopy).CopyTo(destination);
+            core.SetResult(toCopy);
+        }
+
+        public int GetResult(short token) => core.GetResult(token);
+        public System.Threading.Tasks.Sources.ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(
+            Action<object?> continuation,
+            object? state,
+            short token,
+            System.Threading.Tasks.Sources.ValueTaskSourceOnCompletedFlags flags)
+            => core.OnCompleted(continuation, state, token, flags);
+    }
 }

@@ -323,6 +323,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     private const ushort FLAG_BUFFERED_IS_TRUSTED_MEMORY = 1 << 6;
     private const ushort FLAG_BUFFERED_IS_COMPLETED = 1 << 7;
     private const ushort FLAG_RETAINED_TRUSTED_TAIL = 1 << 8;
+    private const ushort FLAG_PIPE_COMPLETED = 1 << 9;
 
     private sealed class AuxState
     {
@@ -415,6 +416,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get => (readerFlags & FLAG_RETAINED_TRUSTED_TAIL) != 0;
         set => SetReaderFlag(FLAG_RETAINED_TRUSTED_TAIL, value);
+    }
+
+    private bool PipeCompleted
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (readerFlags & FLAG_PIPE_COMPLETED) != 0;
+        set => SetReaderFlag(FLAG_PIPE_COMPLETED, value);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1010,7 +1018,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     }
 
     PipeReader IPipePendingReadHost.PipeReader => reader;
-    bool IPipePendingReadHost.HasCompletedPipeReader => Volatile.Read(ref lifecycleState) == STATE_DISPOSED;
+    bool IPipePendingReadHost.HasCompletedPipeReader => PipeCompleted;
     void IPipePendingReadHost.OnPendingReadCompleted() => Volatile.Write(ref lifecycleState, STATE_IDLE);
 
     void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
@@ -1302,6 +1310,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     {
         try
         {
+            DrainAbandonedPendingReadIfCompleted();
             ExceptionDispatchInfo? releaseFailure = null;
             if (HasBufferedRead)
             {
@@ -1319,15 +1328,17 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             bufferedFirstMemory = default;
             RetainedTrustedTail = false;
 
+            PipeCompleted = true;
             ValueTask completeTask = reader.CompleteAsync();
             if (completeTask.IsCompleted)
             {
                 completeTask.GetAwaiter().GetResult();
+                DrainAbandonedPendingReadIfCompleted();
                 releaseFailure?.Throw();
                 return default;
             }
 
-            return DisposeSlowAsync(completeTask, releaseFailure);
+            return DisposeSlowAsync(this, completeTask, releaseFailure);
         }
         catch (OperationCanceledException oce)
         {
@@ -1344,19 +1355,34 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             RetainedTrustedTail = false;
             bufferedData = default;
             bufferedFirstMemory = default;
-            auxState?.AbandonedPendingRead = null;
-            cursor?.Dispose();
-            if (cursor is null && columnEndsBuffer is { } rentedEnds)
-            {
-                columnEndsBuffer = null!;
-                ArrayPool<int>.Shared.Return(rentedEnds, clearArray: false);
-            }
+            ReleaseOwnedBuffers();
         }
     }
 
-    private static async ValueTask DisposeSlowAsync(ValueTask completeTask, ExceptionDispatchInfo? releaseFailure)
+    private void ReleaseOwnedBuffers()
     {
-        await completeTask.ConfigureAwait(false);
+        cursor?.Dispose();
+        if (cursor is null && columnEndsBuffer is { } rentedEnds)
+        {
+            columnEndsBuffer = null!;
+            ArrayPool<int>.Shared.Return(rentedEnds, clearArray: false);
+        }
+    }
+
+    private static async ValueTask DisposeSlowAsync(
+        CsvPipeSequenceReader owner,
+        ValueTask completeTask,
+        ExceptionDispatchInfo? releaseFailure)
+    {
+        try
+        {
+            await completeTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            owner.DrainAbandonedPendingReadIfCompleted();
+        }
+
         releaseFailure?.Throw();
     }
 

@@ -28,6 +28,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private const ushort FLAG_BUFFERED_IS_COMPLETED = 1 << 10;
     private const ushort FLAG_PREVIOUS_RECORD_ENDED_WITH_CR = 1 << 11;
     private const ushort FLAG_RETAINED_TRUSTED_TAIL = 1 << 12;
+    private const ushort FLAG_PIPE_COMPLETED = 1 << 13;
 
     private sealed class AuxState
     {
@@ -152,6 +153,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get => (stateFlags & FLAG_RETAINED_TRUSTED_TAIL) != 0;
         set => SetStateFlag(FLAG_RETAINED_TRUSTED_TAIL, value);
+    }
+
+    private bool PipeCompleted
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (stateFlags & FLAG_PIPE_COMPLETED) != 0;
+        set => SetStateFlag(FLAG_PIPE_COMPLETED, value);
     }
 
     internal long NonUtf8BomSegmentsVisited => auxState?.BomSegmentsVisited ?? 0;
@@ -345,19 +353,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private static bool TryProcessNonUtf8Bom(
         ref ReadOnlySequence<byte> buffer,
         bool isCompleted,
-        byte[] bom,
-        ref int bomMatched,
-        ref SequencePosition bomStartPos,
-        ref SequencePosition bomResumePos,
-        ref bool preambleChecked,
-        out bool preambleMatched,
-        ref long segmentsVisited)
+        AuxState state,
+        out bool preambleMatched)
     {
-        if (preambleChecked)
+        if (state.BomChecked)
         {
             preambleMatched = false;
             return true;
         }
+
+        byte[] bom = state.Bom!;
+        int bomMatched = state.BomMatched;
+        SequencePosition bomStartPos = state.BomStartPosition;
+        SequencePosition bomResumePos = state.BomResumePosition;
+        long segmentsVisited = state.BomSegmentsVisited;
 
         SequenceReader<byte> probe;
         int startIndex;
@@ -402,34 +411,38 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 if (!isCompleted)
                 {
-                    bomMatched = i;
-                    bomStartPos = buffer.Start;
-                    bomResumePos = probe.Position;
+                    state.BomMatched = i;
+                    state.BomStartPosition = buffer.Start;
+                    state.BomResumePosition = probe.Position;
+                    state.BomSegmentsVisited = segmentsVisited;
                     preambleMatched = false;
                     return false;
                 }
 
-                bomStartPos = default;
-                bomResumePos = default;
-                preambleChecked = true;
+                state.BomStartPosition = default;
+                state.BomResumePosition = default;
+                state.BomChecked = true;
+                state.BomSegmentsVisited = segmentsVisited;
                 preambleMatched = false;
                 return true;
             }
 
             if (b != bom[i])
             {
-                bomStartPos = default;
-                bomResumePos = default;
-                preambleChecked = true;
+                state.BomStartPosition = default;
+                state.BomResumePosition = default;
+                state.BomChecked = true;
+                state.BomSegmentsVisited = segmentsVisited;
                 preambleMatched = false;
                 return true;
             }
         }
 
         buffer = buffer.Slice(probe.Position);
-        bomStartPos = default;
-        bomResumePos = default;
-        preambleChecked = true;
+        state.BomStartPosition = default;
+        state.BomResumePosition = default;
+        state.BomChecked = true;
+        state.BomSegmentsVisited = segmentsVisited;
         preambleMatched = true;
         return true;
     }
@@ -566,9 +579,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             }
 
             bool releaseBufferedFirst = false;
-            if (HasBufferedRead &&
-                BufferedIsTrustedMemory &&
-                (auxState is not { ValidateDiscardedRows: true } || (remainingSkipRows == 0 && (!PendingHeaderRow || CaptureHeaderRow))))
+            if (CanUseBufferedFastPath())
             {
                 try
                 {
@@ -732,20 +743,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
 
         var buffer = originalBuffer;
-        if (auxState is { Bom: { } configuredBom, BomChecked: false } state)
+        if (auxState is { Bom: not null, BomChecked: false } state)
         {
-            long segmentsVisited = state.BomSegmentsVisited;
             bool finishedCustomCheck = TryProcessNonUtf8Bom(
                 ref buffer,
                 result.IsCompleted,
-                configuredBom,
-                ref state.BomMatched,
-                ref state.BomStartPosition,
-                ref state.BomResumePosition,
-                ref state.BomChecked,
-                out bool customBomMatched,
-                ref segmentsVisited);
-            state.BomSegmentsVisited = segmentsVisited;
+                state,
+                out bool customBomMatched);
             if (!finishedCustomCheck)
             {
                 reader.AdvanceTo(buffer.Start, buffer.End);
@@ -784,7 +788,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     }
 
     PipeReader IPipePendingReadHost.PipeReader => reader;
-    bool IPipePendingReadHost.HasCompletedPipeReader => Volatile.Read(ref lifecycleState) == STATE_DISPOSED;
+    bool IPipePendingReadHost.HasCompletedPipeReader => PipeCompleted;
     void IPipePendingReadHost.OnPendingReadCompleted() => Volatile.Write(ref lifecycleState, STATE_IDLE);
 
     void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
@@ -1346,9 +1350,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     {
         try
         {
+            DrainAbandonedPendingReadIfCompleted();
             if (auxState is not null)
             {
-                auxState.AbandonedPendingRead = null;
                 auxState.BomStartPosition = default;
                 auxState.BomResumePosition = default;
             }
@@ -1368,15 +1372,17 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             RetainedTrustedTail = false;
             bufferedData = default;
 
+            PipeCompleted = true;
             ValueTask completeTask = reader.CompleteAsync();
             if (completeTask.IsCompleted)
             {
                 completeTask.GetAwaiter().GetResult();
+                DrainAbandonedPendingReadIfCompleted();
                 releaseFailure?.Throw();
                 return default;
             }
 
-            return DisposeSlowAsync(completeTask, releaseFailure);
+            return DisposeSlowAsync(this, completeTask, releaseFailure);
         }
         catch (OperationCanceledException oce)
         {
@@ -1395,9 +1401,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
     }
 
-    private static async ValueTask DisposeSlowAsync(ValueTask completeTask, ExceptionDispatchInfo? releaseFailure)
+    private static async ValueTask DisposeSlowAsync(
+        FixedWidthPipeSequenceReader owner,
+        ValueTask completeTask,
+        ExceptionDispatchInfo? releaseFailure)
     {
-        await completeTask.ConfigureAwait(false);
+        try
+        {
+            await completeTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            owner.DrainAbandonedPendingReadIfCompleted();
+        }
+
         releaseFailure?.Throw();
     }
 
@@ -1441,6 +1458,21 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             bufferedData = default;
             throw;
         }
+    }
+
+    private bool CanUseBufferedFastPath()
+    {
+        if (!HasBufferedRead || !BufferedIsTrustedMemory)
+        {
+            return false;
+        }
+
+        if (auxState is not { ValidateDiscardedRows: true })
+        {
+            return true;
+        }
+
+        return remainingSkipRows == 0 && (!PendingHeaderRow || CaptureHeaderRow);
     }
 
     private void ThrowIfDisposed()

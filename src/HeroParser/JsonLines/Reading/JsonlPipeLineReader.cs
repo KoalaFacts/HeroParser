@@ -43,6 +43,12 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         public JsonlLine DeferredLine;
         public bool HasDeferredResult;
         public bool DeferredResult;
+
+        public void DisposeLinkedCancellation()
+        {
+            LinkedCancellationSource?.Dispose();
+            LinkedCancellationSource = null;
+        }
     }
 
     private sealed class LineAsyncEnumerable(
@@ -424,10 +430,10 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             Current = default;
         }
 
-        void IPipePendingReadHost.ProcessPendingReadResult(ReadResult result, CancellationToken cancellationToken)
+        void IPipePendingReadHost.ProcessPendingReadResult(ReadResult result, CancellationToken token)
             => ProcessReadResult(result);
 
-        bool IPipePendingReadHost.TryAdvancePendingBuffered(CancellationToken cancellationToken, out bool hasRow)
+        bool IPipePendingReadHost.TryAdvancePendingBuffered(CancellationToken token, out bool hasRow)
         {
             if (!hasBufferedRead)
             {
@@ -610,14 +616,11 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             Completed = true;
             RetainedTrustedTail = false;
-            CancellationTokenSource? ctsToDispose = null;
             if (asyncState is { } cold)
             {
                 cold.HasDeferredResult = false;
                 cold.DeferredResult = false;
                 cold.DeferredLine = default;
-                ctsToDispose = cold.LinkedCancellationSource;
-                cold.LinkedCancellationSource = null;
             }
             Current = default;
 
@@ -652,7 +655,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
                 }
 
-                ctsToDispose?.Dispose();
+                asyncState?.DisposeLinkedCancellation();
             }
         }
 

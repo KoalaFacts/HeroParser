@@ -1844,4 +1844,232 @@ public class PipeReaderContextAndSchedulingTests
             public override void Reset() => index = 0;
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_ReentrantAsyncLocalNotificationDuringCallbackUnwind_PreservesOuterOutcome()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        await AssertReentrantUnwindAsync(isFixedWidth: false, ct);
+        await AssertReentrantUnwindAsync(isFixedWidth: true, ct);
+
+        static async Task AssertReentrantUnwindAsync(bool isFixedWidth, CancellationToken token)
+        {
+            using var stream1 = new ManualCallbackStream(
+                isFixedWidth ? "ROW1\n"u8.ToArray() : "a,b\n"u8.ToArray(),
+                isFixedWidth ? "ROW2\n"u8.ToArray() : "1,2\n"u8.ToArray());
+            using var stream2 = new ManualCallbackStream(
+                isFixedWidth ? "FIRST\n"u8.ToArray() : "x,y\n"u8.ToArray(),
+                isFixedWidth ? "SECOND\n"u8.ToArray() : "3,4\n"u8.ToArray());
+
+            HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader? csv1 = null;
+            HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader? csv2 = null;
+            HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader? fw1 = null;
+            HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader? fw2 = null;
+
+            if (isFixedWidth)
+            {
+                fw1 = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(stream1, new FixedWidthReadOptions(), Encoding.UTF8, leaveOpen: true, initialBufferSize: 128);
+                fw2 = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(stream2, new FixedWidthReadOptions(), Encoding.UTF8, leaveOpen: true, initialBufferSize: 128);
+                Assert.True(await fw1.MoveNextAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                Assert.True(await fw2.MoveNextAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            }
+            else
+            {
+                csv1 = new HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader(stream1, new CsvReadOptions(), leaveOpen: true, initialBufferSize: 4096);
+                csv2 = new HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader(stream2, new CsvReadOptions(), leaveOpen: true, initialBufferSize: 4096);
+                Assert.True(await csv1.MoveNextAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                Assert.True(await csv2.MoveNextAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            }
+
+            try
+            {
+                int reentered = 0;
+                var local = new AsyncLocal<int>(args =>
+                {
+                    if (args.ThreadContextChanged && args.CurrentValue == 222 && Interlocked.Exchange(ref reentered, 1) == 0)
+                    {
+                        // Synchronously completes reader2 on the same thread while reader1's CallbackScope finishes ExecutionContext.Run.
+                        stream2.CompleteSuspendedRead();
+                    }
+                })
+                {
+                    Value = 111
+                };
+                ValueTask<bool> pending1 = isFixedWidth ? fw1!.MoveNextAsync(token) : csv1!.MoveNextAsync(token);
+                ValueTask<bool> pending2 = isFixedWidth ? fw2!.MoveNextAsync(token) : csv2!.MoveNextAsync(token);
+                Assert.False(pending1.IsCompleted);
+                Assert.False(pending2.IsCompleted);
+
+                await Task.Run(() =>
+                {
+                    local.Value = 222;
+                    stream1.CompleteSuspendedRead();
+                }, token).WaitAsync(TimeSpan.FromSeconds(5), token);
+
+                Assert.Equal(1, Volatile.Read(ref reentered));
+                Assert.True(await pending1.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                Assert.True(await pending2.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            }
+            finally
+            {
+                if (csv1 is not null) await csv1.DisposeAsync();
+                if (csv2 is not null) await csv2.DisposeAsync();
+                if (fw1 is not null) await fw1.DisposeAsync();
+                if (fw2 is not null) await fw2.DisposeAsync();
+            }
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_ConsumerSyncContextPostMutatingAmbientContext_DoesNotPolluteProducer()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?>();
+
+        await AssertIsolatedPostAsync(isFixedWidth: false, ambient, ct);
+        await AssertIsolatedPostAsync(isFixedWidth: true, ambient, ct);
+
+        static async Task AssertIsolatedPostAsync(bool isFixedWidth, AsyncLocal<string?> ambient, CancellationToken token)
+        {
+            using var stream = new ManualCallbackStream(
+                isFixedWidth ? "ROW1\n"u8.ToArray() : "a,b\n"u8.ToArray(),
+                isFixedWidth ? "ROW2\n"u8.ToArray() : "1,2\n"u8.ToArray());
+
+            HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader? csv = null;
+            HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader? fw = null;
+            if (isFixedWidth)
+            {
+                fw = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(stream, new FixedWidthReadOptions(), Encoding.UTF8, leaveOpen: true, initialBufferSize: 128);
+                Assert.True(await fw.MoveNextAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            }
+            else
+            {
+                csv = new HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader(stream, new CsvReadOptions(), leaveOpen: true, initialBufferSize: 4096);
+                Assert.True(await csv.MoveNextAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            }
+
+            try
+            {
+                var mutatingConsumerSync = new MutatingPostSynchronizationContext(ambient);
+                var continuationDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+                SynchronizationContext? priorSync = SynchronizationContext.Current;
+                ValueTask<bool> pending;
+                SynchronizationContext.SetSynchronizationContext(mutatingConsumerSync);
+                try
+                {
+                    ambient.Value = "consumer";
+                    pending = isFixedWidth ? fw!.MoveNextAsync(token) : csv!.MoveNextAsync(token);
+                }
+                finally
+                {
+                    SynchronizationContext.SetSynchronizationContext(priorSync);
+                }
+
+                Assert.False(pending.IsCompleted);
+                var awaiter = pending.GetAwaiter(); // Keeps UseSchedulingContext so Post runs synchronously during SetResult.
+                awaiter.UnsafeOnCompleted(() => continuationDone.TrySetResult());
+
+                string? observedAmbientAfterComplete = null;
+                SynchronizationContext? observedSyncAfterComplete = null;
+                var producerSync = new SynchronizationContext();
+                await Task.Run(() =>
+                {
+                    SynchronizationContext? saved = SynchronizationContext.Current;
+                    SynchronizationContext.SetSynchronizationContext(producerSync);
+                    try
+                    {
+                        ambient.Value = "producer";
+                        stream.CompleteSuspendedRead();
+                        observedAmbientAfterComplete = ambient.Value;
+                        observedSyncAfterComplete = SynchronizationContext.Current;
+                    }
+                    finally
+                    {
+                        SynchronizationContext.SetSynchronizationContext(saved);
+                    }
+                }, token).WaitAsync(TimeSpan.FromSeconds(5), token);
+
+                Assert.Equal("producer", observedAmbientAfterComplete);
+                Assert.Same(producerSync, observedSyncAfterComplete);
+                await continuationDone.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+                Assert.True(awaiter.GetResult());
+            }
+            finally
+            {
+                if (csv is not null) await csv.DisposeAsync();
+                if (fw is not null) await fw.DisposeAsync();
+            }
+        }
+    }
+
+    private sealed class MutatingPostSynchronizationContext(AsyncLocal<string?> ambient) : SynchronizationContext
+    {
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            ambient.Value = "mutated-by-post";
+            SetSynchronizationContext(new SynchronizationContext());
+            d(state);
+        }
+    }
+
+    private sealed class ManualCallbackStream(byte[] firstChunk, byte[] secondChunk) : Stream, IValueTaskSource<int>
+    {
+        private int calls;
+        private ManualResetValueTaskSourceCore<int> core;
+        private Memory<byte> destination;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref calls);
+            if (call == 1)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            if (call == 2)
+            {
+                destination = buffer;
+                core.Reset();
+                return new ValueTask<int>(this, core.Version);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public void CompleteSuspendedRead()
+        {
+            secondChunk.CopyTo(destination);
+            core.SetResult(secondChunk.Length);
+        }
+
+        public int GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => core.OnCompleted(continuation, state, token, flags);
+    }
 }

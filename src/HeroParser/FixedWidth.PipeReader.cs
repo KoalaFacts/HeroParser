@@ -257,6 +257,12 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
         {
             public CancellationTokenSource? LinkedCancellationSource;
             public PendingMoveNext? PendingMoveNext;
+
+            public void DisposeLinkedCancellation()
+            {
+                LinkedCancellationSource?.Dispose();
+                LinkedCancellationSource = null;
+            }
         }
 
         private const int STATE_IDLE = 0;
@@ -477,7 +483,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             }
         }
 
-        private async ValueTask<bool> CompleteAndCancelAsync(ValueTask completeTask, CancellationToken cancellationToken)
+        private async ValueTask<bool> CompleteAndCancelAsync(ValueTask completeTask, CancellationToken token)
         {
             try
             {
@@ -492,7 +498,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 Volatile.Write(ref lifecycleState, STATE_IDLE);
             }
 
-            cancellationToken.ThrowIfCancellationRequested();
+            token.ThrowIfCancellationRequested();
             return false;
         }
 
@@ -553,6 +559,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             private ConfiguredValueTaskAwaitable<bool>.ConfiguredValueTaskAwaiter moveNextAwaiter;
             private PipeSynchronizationContextContinuation? syncContextContinuation;
             private int inFlight;
+            private int awaitingGetResult;
 
             public PendingMoveNext(Enumerator owner)
             {
@@ -562,6 +569,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
             public ValueTask<bool> Start(ValueTask<bool> pending)
             {
+                Volatile.Write(ref awaitingGetResult, 0);
                 core.Reset();
                 core.RunContinuationsAsynchronously = false;
                 moveNextAwaiter = pending.ConfigureAwait(false).GetAwaiter();
@@ -617,12 +625,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
                 if (failure is not null)
                 {
-                    bool shouldComplete = failedDuringRowCopy
-                        ? failure is FixedWidthException or IOException ||
-                          (failure is OperationCanceledException && owner.cancellationToken.IsCancellationRequested)
-                        : !((failure is OperationCanceledException && !owner.cancellationToken.IsCancellationRequested)
-                            || (owner.sequenceReader?.ConsumeLastMoveNextWasRetryable() ?? false));
-                    if (shouldComplete)
+                    if (owner.ShouldCompleteOnFailure(failure, failedDuringRowCopy))
                     {
                         ValueTask disposeTask = owner.CompleteReaderOnTerminal();
                         if (disposeTask.IsCompleted)
@@ -707,21 +710,35 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
             private void CompleteResult(bool result)
             {
-                Volatile.Write(ref inFlight, 0);
-                Volatile.Write(ref owner.lifecycleState, STATE_IDLE);
+                Volatile.Write(ref awaitingGetResult, 1);
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                 core.SetResult(result);
             }
 
             private void CompleteException(Exception exception)
             {
-                Volatile.Write(ref inFlight, 0);
-                Volatile.Write(ref owner.lifecycleState, STATE_IDLE);
+                Volatile.Write(ref awaitingGetResult, 1);
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                 core.SetException(exception);
             }
 
-            public bool GetResult(short token) => core.GetResult(token);
+            public bool GetResult(short token)
+            {
+                bool releaseGate = token == core.Version &&
+                    Interlocked.CompareExchange(ref awaitingGetResult, 0, 1) == 1;
+                try
+                {
+                    return core.GetResult(token);
+                }
+                finally
+                {
+                    if (releaseGate)
+                    {
+                        Volatile.Write(ref inFlight, 0);
+                        Volatile.Write(ref owner.lifecycleState, STATE_IDLE);
+                    }
+                }
+            }
             public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
             public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
                 => PipeSynchronizationContextContinuation.OnCompleted(ref core, ref syncContextContinuation, continuation, state, token, flags);
@@ -763,13 +780,6 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
             }
 
-            CancellationTokenSource? ctsToDispose = null;
-            if (asyncState is { } cold)
-            {
-                ctsToDispose = cold.LinkedCancellationSource;
-                cold.LinkedCancellationSource = null;
-            }
-
             bool handedOff = false;
 
             try
@@ -786,7 +796,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     }
 
                     handedOff = true;
-                    return DisposeSlowAsync(disposeTask, ctsToDispose);
+                    return DisposeSlowAsync(disposeTask, asyncState);
                 }
 
                 return default;
@@ -805,9 +815,25 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             {
                 if (!handedOff)
                 {
-                    ctsToDispose?.Dispose();
+                    asyncState?.DisposeLinkedCancellation();
                 }
             }
+        }
+
+        private bool ShouldCompleteOnFailure(Exception failure, bool failedDuringRowCopy)
+        {
+            if (failedDuringRowCopy)
+            {
+                return failure is FixedWidthException or IOException ||
+                       (failure is OperationCanceledException && cancellationToken.IsCancellationRequested);
+            }
+
+            if (failure is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
+
+            return !(sequenceReader?.ConsumeLastMoveNextWasRetryable() ?? false);
         }
 
         private struct CompleteTerminalScope(Enumerator owner, CancellationToken cancelToken) : IAsyncStateMachine
@@ -893,11 +919,15 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
-        private static async ValueTask DisposeSlowAsync(ValueTask disposeTask, CancellationTokenSource? ctsToDispose)
+        private static async ValueTask DisposeSlowAsync(ValueTask disposeTask, AsyncState? state)
         {
-            using (ctsToDispose)
+            try
             {
                 await disposeTask.ConfigureAwait(false);
+            }
+            finally
+            {
+                state?.DisposeLinkedCancellation();
             }
         }
     }

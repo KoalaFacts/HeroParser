@@ -147,6 +147,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private Exception? pendingException;
     private Exception? abortedException;
     private int inFlight;
+    private int awaitingGetResult;
 
     public PipePendingRead(TOwner owner)
     {
@@ -160,6 +161,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter awaiter,
         CancellationToken cancellationToken)
     {
+        Volatile.Write(ref awaitingGetResult, 0);
         core.Reset();
         core.RunContinuationsAsynchronously = false;
         this.cancellationToken = cancellationToken;
@@ -343,13 +345,10 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     {
         try
         {
+            ReadResult drained = readAwaiter.GetResult();
             if (!owner.HasCompletedPipeReader)
             {
-                ReadResult drained = readAwaiter.GetResult();
-                if (!owner.HasCompletedPipeReader)
-                {
-                    owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                }
+                owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
             }
         }
         catch (Exception drainEx) when (drainEx is not StackOverflowException)
@@ -728,21 +727,35 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
 
     private void CompleteResult(bool result)
     {
-        Volatile.Write(ref inFlight, 0);
-        owner.OnPendingReadCompleted();
+        Volatile.Write(ref awaitingGetResult, 1);
         core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
         core.SetResult(result);
     }
 
     private void CompleteException(Exception exception)
     {
-        Volatile.Write(ref inFlight, 0);
-        owner.OnPendingReadCompleted();
+        Volatile.Write(ref awaitingGetResult, 1);
         core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
         core.SetException(exception);
     }
 
-    public bool GetResult(short token) => core.GetResult(token);
+    public bool GetResult(short token)
+    {
+        bool releaseGate = token == core.Version &&
+            Interlocked.CompareExchange(ref awaitingGetResult, 0, 1) == 1;
+        try
+        {
+            return core.GetResult(token);
+        }
+        finally
+        {
+            if (releaseGate)
+            {
+                Volatile.Write(ref inFlight, 0);
+                owner.OnPendingReadCompleted();
+            }
+        }
+    }
     public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
 
     public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)

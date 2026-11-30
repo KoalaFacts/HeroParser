@@ -258,7 +258,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     continue;
                 }
 
-                SteadyStateRefillSource source = steadyRefillSource is { IsRetired: false } reusable
+                SteadyStateRefillSource source = steadyRefillSource is { IsRetired: false, IsAwaitingGetResult: false } reusable
                     ? reusable
                     : (steadyRefillSource = new SteadyStateRefillSource(this));
                 handedOff = true;
@@ -1470,11 +1470,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return stagedChars[stagedOffset + 1] == '\n' ? 2 : 1;
             }
 
-            if (endOfStream)
-            {
-                return 1;
-            }
-
             cancellationToken.ThrowIfCancellationRequested();
             ConsumeStagedChar();
             pendingCapCrConsumed = true;
@@ -1605,7 +1600,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             return completedRead;
         }
 
-        RawByteReadSource source = rawReadSource is { IsRetired: false } reusable
+        RawByteReadSource source = rawReadSource is { IsRetired: false, IsAwaitingGetResult: false } reusable
             ? reusable
             : (rawReadSource = new RawByteReadSource(this));
         int asyncRead = await source.Start(readTask, destinationOffset).ConfigureAwait(false);
@@ -1790,14 +1785,20 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         return available.Length switch
         {
             1 => available[0] is 0xEF or 0xFE or 0xFF or 0x00,
-            2 => (available[0] == 0xEF && available[1] == 0xBB)
-                || (available[0] == 0xFF && available[1] == 0xFE)
-                || (available[0] == 0x00 && available[1] == 0x00),
-            3 => (available[0] == 0xFF && available[1] == 0xFE && available[2] == 0x00)
-                || (available[0] == 0x00 && available[1] == 0x00 && available[2] == 0xFE),
+            2 => IsAmbiguousTwoByteBomPrefix(available[0], available[1]),
+            3 => IsAmbiguousThreeByteBomPrefix(available[0], available[1], available[2]),
             _ => false
         };
     }
+
+    private static bool IsAmbiguousTwoByteBomPrefix(byte b0, byte b1)
+        => (b0 == 0xEF && b1 == 0xBB)
+            || (b0 == 0xFF && b1 == 0xFE)
+            || (b0 == 0x00 && b1 == 0x00);
+
+    private static bool IsAmbiguousThreeByteBomPrefix(byte b0, byte b1, byte b2)
+        => (b0 == 0xFF && b1 == 0xFE && b2 == 0x00)
+            || (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE);
 
     private void DetectStandardBom(bool isEof)
     {
@@ -2070,6 +2071,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private Exception? pendingException;
         private Exception? abortedException;
         private bool retired;
+        private int awaitingLeaseRelease;
 
         public RawByteReadSource(FixedWidthAsyncStreamReader owner)
         {
@@ -2078,10 +2080,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
 
         public bool IsRetired => Volatile.Read(ref retired);
+        public bool IsAwaitingGetResult => Volatile.Read(ref awaitingLeaseRelease) != 0;
 
         public ValueTask<int> Start(ValueTask<int> pendingRead, int destinationOffset)
         {
             owner.IncrementActiveLease();
+            Volatile.Write(ref awaitingLeaseRelease, 0);
             core.Reset();
             core.RunContinuationsAsynchronously = false;
             this.destinationOffset = destinationOffset;
@@ -2253,20 +2257,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             var scope = new CallbackScope(this);
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.Start(ref scope);
-            CallbackOutcome outcome = scope.Outcome;
-            switch (outcome.Kind)
-            {
-                case CompletionKind.Result:
-                    CompleteResult(outcome.IntResult, outcome.ReleaseLease);
-                    break;
-                case CompletionKind.Exception:
-                    CompleteException(outcome.Error!, outcome.ReleaseLease);
-                    break;
-                case CompletionKind.None:
-                case CompletionKind.CapFallback:
-                default:
-                    break;
-            }
         }
 
         private void OnReadCompletedCore(out CallbackOutcome outcome)
@@ -2422,50 +2412,79 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void CompleteResult(int result, bool releaseLease)
         {
-            if (releaseLease)
-            {
-                owner.ExitActiveOperation();
-            }
-
+            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
             core.SetResult(result);
         }
 
         private void CompleteException(Exception exception, bool releaseLease)
         {
-            if (releaseLease)
-            {
-                owner.ExitActiveOperation();
-            }
-
+            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
             core.SetException(exception);
         }
 
-        public int GetResult(short token) => core.GetResult(token);
+        public int GetResult(short token)
+        {
+            bool releaseLease = token == core.Version &&
+                Interlocked.CompareExchange(ref awaitingLeaseRelease, 0, 1) == 1;
+            try
+            {
+                return core.GetResult(token);
+            }
+            finally
+            {
+                if (releaseLease)
+                {
+                    owner.ExitActiveOperation();
+                }
+            }
+        }
+
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => core.OnCompleted(continuation, state, token, flags);
 
-        private struct CallbackScope(RawByteReadSource owner) : IAsyncStateMachine
+        private readonly struct CallbackScope(RawByteReadSource owner) : IAsyncStateMachine
         {
-            public CallbackOutcome Outcome;
-
             public void MoveNext()
             {
                 ExecutionContext? context = owner.callbackExecutionContext;
                 owner.callbackExecutionContext = null;
                 bool isInlineOnRegisteringThread = Volatile.Read(ref owner.registeringThreadId) == Environment.CurrentManagedThreadId;
+                CallbackOutcome outcome;
                 if (context is not null && !isInlineOnRegisteringThread)
                 {
-                    ExecutionContext.Run(context, runCallbackInContext, owner);
-                    Outcome = threadCallbackOutcome;
+                    CallbackOutcome previousOutcome = threadCallbackOutcome;
                     threadCallbackOutcome = default;
+                    try
+                    {
+                        ExecutionContext.Run(context, runCallbackInContext, owner);
+                        outcome = threadCallbackOutcome;
+                    }
+                    finally
+                    {
+                        threadCallbackOutcome = previousOutcome;
+                    }
                 }
                 else
                 {
-                    owner.OnReadCompletedCore(out Outcome);
+                    owner.OnReadCompletedCore(out outcome);
+                }
+
+                switch (outcome.Kind)
+                {
+                    case CompletionKind.Result:
+                        owner.CompleteResult(outcome.IntResult, outcome.ReleaseLease);
+                        break;
+                    case CompletionKind.Exception:
+                        owner.CompleteException(outcome.Error!, outcome.ReleaseLease);
+                        break;
+                    case CompletionKind.None:
+                    case CompletionKind.CapFallback:
+                    default:
+                        break;
                 }
             }
 
@@ -2486,6 +2505,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private const int HANDOFF_ABORT_DELAYED_DRAIN = 8;
         private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 9;
         private const int HANDOFF_ABORTED = 10;
+        private const int HANDOFF_CAP_FALLBACK = 11;
 
         [ThreadStatic]
         private static CallbackOutcome threadCallbackOutcome;
@@ -2502,14 +2522,25 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             threadCallbackOutcome = outcome;
         };
 
+        private static readonly ContextCallback startCapFallbackInContext = static state =>
+        {
+            var self = (SteadyStateRefillSource)state!;
+            CancellationToken capToken = self.pendingCapToken;
+            self.pendingCapToken = default;
+            _ = self.CompleteAfterCapFallbackAsync(capToken);
+        };
+
         private readonly FixedWidthAsyncStreamReader owner;
         private readonly Action onReadCompleted;
         private ManualResetValueTaskSourceCore<bool> core;
         private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter readAwaiter;
         private CancellationToken cancellationToken;
         private ExecutionContext? pendingExecutionContext;
+        private bool callerFlowSuppressed;
         private bool pendingFlowSuppressed;
         private ExecutionContext? callbackExecutionContext;
+        private bool callbackFlowSuppressed;
+        private CancellationToken pendingCapToken;
         private PipeSynchronizationContextContinuation? syncContextContinuation;
         private int registeringThreadId;
         private int handoffState;
@@ -2517,6 +2548,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private Exception? pendingException;
         private Exception? abortedException;
         private bool retired;
+        private int awaitingLeaseRelease;
 
         public SteadyStateRefillSource(FixedWidthAsyncStreamReader owner)
         {
@@ -2525,16 +2557,21 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
 
         public bool IsRetired => Volatile.Read(ref retired);
+        public bool IsAwaitingGetResult => Volatile.Read(ref awaitingLeaseRelease) != 0;
 
         public ValueTask<bool> Start(ValueTask<int> pendingRead, CancellationToken cancellationToken)
         {
+            Volatile.Write(ref awaitingLeaseRelease, 0);
             core.Reset();
             core.RunContinuationsAsynchronously = false;
             this.cancellationToken = cancellationToken;
             readAwaiter = pendingRead.ConfigureAwait(false).GetAwaiter();
-            pendingExecutionContext = null;
-            pendingFlowSuppressed = false;
+            callerFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+            pendingExecutionContext = callerFlowSuppressed ? null : ExecutionContext.Capture();
+            pendingFlowSuppressed = callerFlowSuppressed;
             callbackExecutionContext = null;
+            callbackFlowSuppressed = false;
+            pendingCapToken = default;
             abortedException = null;
             registeringThreadId = 0;
             Volatile.Write(ref handoffState, HANDOFF_NONE);
@@ -2594,7 +2631,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 bool suppressFlow = pendingFlowSuppressed;
                 pendingExecutionContext = null;
                 pendingFlowSuppressed = false;
-                callbackExecutionContext = context ?? (suppressFlow || ExecutionContext.IsFlowSuppressed() ? null : ExecutionContext.Capture());
+                bool effectiveSuppressFlow = callerFlowSuppressed || suppressFlow || (context is null && ExecutionContext.IsFlowSuppressed());
+                callbackFlowSuppressed = effectiveSuppressFlow;
+                callbackExecutionContext = effectiveSuppressFlow ? null : (context ?? ExecutionContext.Capture());
                 Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
                 Volatile.Write(ref registeringThreadId, Environment.CurrentManagedThreadId);
                 try
@@ -2603,7 +2642,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     {
                         ExecutionContext.Run(context, registerInContext, this);
                     }
-                    else if (suppressFlow && !ExecutionContext.IsFlowSuppressed())
+                    else if (effectiveSuppressFlow && !ExecutionContext.IsFlowSuppressed())
                     {
                         using (ExecutionContext.SuppressFlow())
                         {
@@ -2624,6 +2663,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     {
                         cancellationToken = default;
                         callbackExecutionContext = null;
+                        callbackFlowSuppressed = false;
                         DrainOrDeferPendingAwaiter();
                         releaseLease = false;
                         result = false;
@@ -2656,6 +2696,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     readAwaiter = default;
                     cancellationToken = default;
                     callbackExecutionContext = null;
+                    callbackFlowSuppressed = false;
+                    if (failedState == HANDOFF_CAP_FALLBACK)
+                    {
+                        releaseLease = false;
+                        result = false;
+                        exception = null;
+                        return false;
+                    }
+
                     releaseLease = true;
                     if (failedState == HANDOFF_DONE_RESULT)
                     {
@@ -2705,6 +2754,18 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     continue;
                 }
 
+                if (state == HANDOFF_CAP_FALLBACK)
+                {
+                    readAwaiter = default;
+                    cancellationToken = default;
+                    callbackExecutionContext = null;
+                    callbackFlowSuppressed = false;
+                    releaseLease = false;
+                    result = false;
+                    exception = null;
+                    return false;
+                }
+
                 releaseLease = true;
                 if (state == HANDOFF_DONE_RESULT)
                 {
@@ -2733,22 +2794,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             var scope = new CallbackScope(this);
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.Start(ref scope);
-            CallbackOutcome outcome = scope.Outcome;
-            switch (outcome.Kind)
-            {
-                case CompletionKind.Result:
-                    CompleteResult(outcome.Result, outcome.ReleaseLease);
-                    break;
-                case CompletionKind.Exception:
-                    CompleteException(outcome.Error!, outcome.ReleaseLease);
-                    break;
-                case CompletionKind.CapFallback:
-                    _ = CompleteAfterCapFallbackAsync(outcome.CapToken);
-                    break;
-                case CompletionKind.None:
-                default:
-                    break;
-            }
         }
 
         private void OnReadCompletedCore(out CallbackOutcome outcome)
@@ -2834,7 +2879,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         owner.lineScanned = 0;
                         CancellationToken capToken = cancellationToken;
                         cancellationToken = default;
-                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_CALLBACK_ACTIVE);
+                        int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CAP_FALLBACK, HANDOFF_CALLBACK_ACTIVE);
                         if (previousState == HANDOFF_ABORT_REQUESTED)
                         {
                             Volatile.Write(ref handoffState, HANDOFF_ABORTED);
@@ -2853,6 +2898,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                             readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
                             cancellationToken = default;
                             callbackExecutionContext = null;
+                            callbackFlowSuppressed = false;
                             Exception abortFailure = ConsumeAbortException();
                             Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
                             DrainOrDeferPendingAwaiter();
@@ -2861,7 +2907,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         }
 
                         readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
-                        pendingFlowSuppressed = ExecutionContext.IsFlowSuppressed();
+                        pendingFlowSuppressed = callerFlowSuppressed || ExecutionContext.IsFlowSuppressed();
                         pendingExecutionContext = pendingFlowSuppressed ? null : ExecutionContext.Capture();
                         int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CONTINUE, HANDOFF_CALLBACK_ACTIVE);
                         if (previousState == HANDOFF_CALLBACK_ACTIVE)
@@ -2991,67 +3037,125 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
         }
 
+        private void StartCapFallback(CancellationToken capToken, ExecutionContext? context, bool suppressFlow)
+        {
+            if (suppressFlow)
+            {
+                if (!ExecutionContext.IsFlowSuppressed())
+                {
+                    using (ExecutionContext.SuppressFlow())
+                    {
+                        _ = CompleteAfterCapFallbackAsync(capToken);
+                    }
+                }
+                else
+                {
+                    _ = CompleteAfterCapFallbackAsync(capToken);
+                }
+            }
+            else if (context is not null)
+            {
+                pendingCapToken = capToken;
+                ExecutionContext.Run(context, startCapFallbackInContext, this);
+            }
+            else
+            {
+                _ = CompleteAfterCapFallbackAsync(capToken);
+            }
+        }
+
         private async Task CompleteAfterCapFallbackAsync(CancellationToken capToken)
         {
             try
             {
-                bool result = await owner.MoveNextCapFallbackAsync(capToken).ConfigureAwait(false);
-                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetResult(result);
+                bool result = await owner.MoveNextLineBasedAsync(capToken).ConfigureAwait(false);
+                CompleteResult(result, releaseLease: true);
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
-                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetException(ex);
+                CompleteException(ex, releaseLease: true);
             }
         }
 
         private void CompleteResult(bool result, bool releaseLease)
         {
-            if (releaseLease)
-            {
-                owner.ExitActiveOperation();
-            }
-
+            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
             core.SetResult(result);
         }
 
         private void CompleteException(Exception exception, bool releaseLease)
         {
-            if (releaseLease)
-            {
-                owner.ExitActiveOperation();
-            }
-
+            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
             core.SetException(exception);
         }
 
-        public bool GetResult(short token) => core.GetResult(token);
+        public bool GetResult(short token)
+        {
+            bool releaseLease = token == core.Version &&
+                Interlocked.CompareExchange(ref awaitingLeaseRelease, 0, 1) == 1;
+            try
+            {
+                return core.GetResult(token);
+            }
+            finally
+            {
+                if (releaseLease)
+                {
+                    owner.ExitActiveOperation();
+                }
+            }
+        }
+
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => PipeSynchronizationContextContinuation.OnCompleted(ref core, ref syncContextContinuation, continuation, state, token, flags);
 
-        private struct CallbackScope(SteadyStateRefillSource owner) : IAsyncStateMachine
+        private readonly struct CallbackScope(SteadyStateRefillSource owner) : IAsyncStateMachine
         {
-            public CallbackOutcome Outcome;
-
             public void MoveNext()
             {
                 ExecutionContext? context = owner.callbackExecutionContext;
+                bool suppressFlow = owner.callbackFlowSuppressed;
                 owner.callbackExecutionContext = null;
+                owner.callbackFlowSuppressed = false;
                 bool isInlineOnRegisteringThread = Volatile.Read(ref owner.registeringThreadId) == Environment.CurrentManagedThreadId;
+                CallbackOutcome outcome;
                 if (context is not null && !isInlineOnRegisteringThread)
                 {
-                    ExecutionContext.Run(context, runCallbackInContext, owner);
-                    Outcome = threadCallbackOutcome;
+                    CallbackOutcome previousOutcome = threadCallbackOutcome;
                     threadCallbackOutcome = default;
+                    try
+                    {
+                        ExecutionContext.Run(context, runCallbackInContext, owner);
+                        outcome = threadCallbackOutcome;
+                    }
+                    finally
+                    {
+                        threadCallbackOutcome = previousOutcome;
+                    }
                 }
                 else
                 {
-                    owner.OnReadCompletedCore(out Outcome);
+                    owner.OnReadCompletedCore(out outcome);
+                }
+
+                switch (outcome.Kind)
+                {
+                    case CompletionKind.Result:
+                        owner.CompleteResult(outcome.Result, outcome.ReleaseLease);
+                        break;
+                    case CompletionKind.Exception:
+                        owner.CompleteException(outcome.Error!, outcome.ReleaseLease);
+                        break;
+                    case CompletionKind.CapFallback:
+                        owner.StartCapFallback(outcome.CapToken, context, suppressFlow);
+                        break;
+                    case CompletionKind.None:
+                    default:
+                        break;
                 }
             }
 

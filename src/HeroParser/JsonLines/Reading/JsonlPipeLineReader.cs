@@ -512,7 +512,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     return TakeBufferedResult.OversizedTerminated;
                 }
 
-                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, stripUtf8Bom: !FirstLineEmitted, ref rentedLineBuffer);
+                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(lineSeq, bufferedIsTrustedMemory, stripUtf8Bom: !FirstLineEmitted, ref rentedLineBuffer);
                 FirstLineEmitted = true;
                 bufferedData = candidate;
                 lineNumber++;
@@ -523,7 +523,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             if (bufferedIsCompleted && !bufferedData.IsEmpty && bufferedData.Length <= options.MaxLineSizeBytes)
             {
-                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, stripUtf8Bom: !FirstLineEmitted, ref rentedLineBuffer);
+                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, bufferedIsTrustedMemory, stripUtf8Bom: !FirstLineEmitted, ref rentedLineBuffer);
                 FirstLineEmitted = true;
                 // Keep hasBufferedRead true until the next MoveNextAsync or DisposeAsync so the borrowed pipe segment stays valid.
                 bufferedData = bufferedData.Slice(bufferedData.Length);
@@ -798,10 +798,11 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ReadOnlyMemory<byte> BorrowLineMemory(
         ReadOnlySequence<byte> seq,
+        bool trustedMemory,
         bool stripUtf8Bom,
         ref byte[]? rentedBuffer)
     {
-        if (seq.IsSingleSegment)
+        if (trustedMemory && seq.IsSingleSegment)
         {
             ReadOnlyMemory<byte> memory = seq.First;
             if (stripUtf8Bom)
@@ -816,11 +817,11 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             return memory;
         }
 
-        return CopyMultiSegmentLine(seq, stripUtf8Bom, ref rentedBuffer);
+        return CopyBufferedLine(seq, stripUtf8Bom, ref rentedBuffer);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static ReadOnlyMemory<byte> CopyMultiSegmentLine(
+    private static ReadOnlyMemory<byte> CopyBufferedLine(
         ReadOnlySequence<byte> seq,
         bool stripUtf8Bom,
         ref byte[]? rentedBuffer)

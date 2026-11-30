@@ -149,11 +149,13 @@ internal readonly struct CsvRowBatchScanner(CsvReadOptions options)
         Span<int> sourceLines,
         out int nextPosition,
         out int nextSourceLine,
-        out int errorRowStart)
+        out int errorRowStart,
+        out bool rewoundTrailingCr)
         where T : unmanaged, IEquatable<T>
         where TTrack : struct
         where TQuotePolicy : struct
     {
+        rewoundTrailingCr = false;
         var ctx = new ScanContext<T>
         {
             Data = data,
@@ -210,7 +212,10 @@ internal readonly struct CsvRowBatchScanner(CsvReadOptions options)
             // tracking, count a line that does not exist), so rewind to the CR and let the next call see
             // the pair together.
             if (ctx.RowStart == data.Length && data.Length > start && data[^1].Equals(ctx.Cr))
+            {
                 RewindTrailingCr<T, TTrack>(data.Length - 1, ref ctx);
+                rewoundTrailingCr = true;
+            }
         }
         else if (reachedEnd)
         {

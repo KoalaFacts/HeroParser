@@ -1463,7 +1463,17 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
         if (!LeaveOpen)
         {
-            ValueTask disposeTask = stream.DisposeAsync();
+            ValueTask disposeTask;
+            try
+            {
+                disposeTask = stream.DisposeAsync();
+            }
+            catch
+            {
+                refillDriver?.TryDrainAbandonedRead();
+                throw;
+            }
+
             if (!disposeTask.IsCompletedSuccessfully)
             {
                 return DisposeStreamSlowAsync(this, disposeTask);

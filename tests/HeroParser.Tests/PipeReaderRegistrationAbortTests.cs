@@ -4004,4 +4004,223 @@ public class PipeReaderRegistrationAbortTests
             return ValueTask.CompletedTask;
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task StreamAndPipeReaders_CloseFailureAfterRegistrationThrow_StillDrainsCompletedAbandonedRead()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        FieldInfo? csvBufferField = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwCharBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwByteBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("byteBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(csvBufferField);
+        Assert.NotNull(fwCharBufferField);
+        Assert.NotNull(fwByteBufferField);
+
+        foreach (bool syncThrow in new[] { true, false })
+        {
+            await using (var csvStream = new ThrowOnDisposeCompletesPendingStream("a,b\n"u8.ToArray(), syncThrow))
+            {
+                var csv = HeroParser.Csv.CreateAsyncStreamReader(csvStream, new CsvReadOptions(), leaveOpen: false);
+                Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                var regEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("reg-fault", regEx.Message);
+
+                var closeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("dispose-fault", closeEx.Message);
+                Assert.Equal(1, csvStream.GetResultCalls);
+                Assert.Null(csvBufferField.GetValue(csv));
+            }
+
+            await using (var fwStream = new ThrowOnDisposeCompletesPendingStream("ROW1\n"u8.ToArray(), syncThrow))
+            {
+                var fw = FixedWidth.CreateAsyncStreamReader(fwStream, new FixedWidthReadOptions { HasHeaderRow = false }, Encoding.UTF8, leaveOpen: false);
+                Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                var regEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("reg-fault", regEx.Message);
+
+                var closeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await fw.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("dispose-fault", closeEx.Message);
+                Assert.Equal(1, fwStream.GetResultCalls);
+                Assert.Null(fwCharBufferField.GetValue(fw));
+                Assert.Null(fwByteBufferField.GetValue(fw));
+            }
+
+            {
+                var csvPipe = new ThrowOnCompletePendingPipeReader("a,b\n"u8.ToArray(), syncThrow);
+                var csvReader = Csv.CreatePipeSequenceReader(csvPipe, new CsvReadOptions());
+                Assert.True(await csvReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                var regEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await csvReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("reg-fault", regEx.Message);
+
+                var closeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await csvReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("complete-fault", closeEx.Message);
+                Assert.Equal(1, csvPipe.GetResultCalls);
+            }
+
+            {
+                var fwPipe = new ThrowOnCompletePendingPipeReader("ROW1\n"u8.ToArray(), syncThrow);
+                var fwEnumerator = FixedWidth.ReadFromPipeReaderAsync(fwPipe, new FixedWidthReadOptions { HasHeaderRow = false }, ct).GetAsyncEnumerator(ct);
+                Assert.True(await fwEnumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                var regEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await fwEnumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("reg-fault", regEx.Message);
+
+                var closeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await fwEnumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("complete-fault", closeEx.Message);
+                Assert.Equal(1, fwPipe.GetResultCalls);
+            }
+        }
+    }
+
+    private sealed class ThrowOnDisposeCompletesPendingStream(byte[] firstChunk, bool syncThrow) : Stream, IValueTaskSource<int>
+    {
+        private int reads;
+        private int disposed;
+        private int disposeThrew;
+        private int getResultCalls;
+        private ManualResetValueTaskSourceCore<int> core;
+
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            core.Reset();
+            return new ValueTask<int>(this, core.Version);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public int GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("reg-fault");
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref disposed, 1) == 0)
+            {
+                core.SetResult(0);
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override ValueTask DisposeAsync()
+        {
+            Dispose(true);
+            if (Interlocked.Exchange(ref disposeThrew, 1) == 0)
+            {
+                if (syncThrow)
+                {
+                    throw new InvalidOperationException("dispose-fault");
+                }
+
+                return ValueTask.FromException(new InvalidOperationException("dispose-fault"));
+            }
+
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class ThrowOnCompletePendingPipeReader(byte[] firstChunk, bool syncThrow) : PipeReader, IValueTaskSource<ReadResult>
+    {
+        private int reads;
+        private int completed;
+        private int getResultCalls;
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: false, isCompleted: false));
+            }
+
+            core.Reset();
+            return new ValueTask<ReadResult>(this, core.Version);
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+
+        public override void Complete(Exception? exception = null)
+        {
+            if (Interlocked.Exchange(ref completed, 1) == 0)
+            {
+                core.SetResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+            }
+        }
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            Complete(exception);
+            if (syncThrow)
+            {
+                throw new InvalidOperationException("complete-fault");
+            }
+
+            return ValueTask.FromException(new InvalidOperationException("complete-fault"));
+        }
+
+        public ReadResult GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("reg-fault");
+    }
 }

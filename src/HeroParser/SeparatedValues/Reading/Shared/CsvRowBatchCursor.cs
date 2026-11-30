@@ -126,6 +126,8 @@ internal sealed class CsvRowBatchCursor : IDisposable
     public CsvBatchStep Advance<T>(ReadOnlySpan<T> buffer, ref int offset, int length, bool endOfStream, ref int sourceLine)
         where T : unmanaged, IEquatable<T>
     {
+        RewoundTrailingCr = false;
+
         if (pendingPerRow)
         {
             // The batch just drained up to a flagged row; the per-row parser reproduces its exception
@@ -138,7 +140,8 @@ internal sealed class CsvRowBatchCursor : IDisposable
         if (window.IsEmpty)
             return endOfStream ? CsvBatchStep.EndOfInput : CsvBatchStep.RefillNeeded;
 
-        int rows = Fill(window, sourceLine, isFinalBlock: endOfStream, out int consumed, out int nextSourceLine, out bool rowFlagged);
+        int rows = Fill(window, sourceLine, isFinalBlock: endOfStream, out int consumed, out int nextSourceLine, out bool rowFlagged, out bool rewound);
+        RewoundTrailingCr = rewound;
         WindowBase = offset;
 
         // Consume once, whatever was scanned: rows, blank lines, or the prefix before a flagged row.
@@ -164,7 +167,7 @@ internal sealed class CsvRowBatchCursor : IDisposable
         return endOfStream ? CsvBatchStep.ParsePerRow : CsvBatchStep.RefillNeeded;
     }
 
-    private int Fill<T>(ReadOnlySpan<T> window, int sourceLine, bool isFinalBlock, out int consumed, out int nextSourceLine, out bool rowFlagged)
+    private int Fill<T>(ReadOnlySpan<T> window, int sourceLine, bool isFinalBlock, out int consumed, out int nextSourceLine, out bool rowFlagged, out bool rewoundTrailingCr)
         where T : unmanaged, IEquatable<T>
     {
         Span<int> endsSpan = ends ?? throw new ObjectDisposedException(nameof(CsvRowBatchCursor));
@@ -174,11 +177,11 @@ internal sealed class CsvRowBatchCursor : IDisposable
         var scanner = new CsvRowBatchScanner(options);
         rowCount = !trackLineNumbers
             ? (quotes
-                ? scanner.Scan<T, NoTrackLineNumbers, QuotesEnabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out int errorRowStart)
-                : scanner.Scan<T, NoTrackLineNumbers, QuotesDisabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart))
+                ? scanner.Scan<T, NoTrackLineNumbers, QuotesEnabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out int errorRowStart, out rewoundTrailingCr)
+                : scanner.Scan<T, NoTrackLineNumbers, QuotesDisabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr))
             : (quotes
-                ? scanner.Scan<T, TrackLineNumbers, QuotesEnabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart)
-                : scanner.Scan<T, TrackLineNumbers, QuotesDisabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart));
+                ? scanner.Scan<T, TrackLineNumbers, QuotesEnabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr)
+                : scanner.Scan<T, TrackLineNumbers, QuotesDisabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr));
 
         index = 0;
         rowFlagged = errorRowStart >= 0;
@@ -187,6 +190,9 @@ internal sealed class CsvRowBatchCursor : IDisposable
 
     /// <summary>Buffer offset the current batch was scanned from; row starts are relative to it.</summary>
     public int WindowBase { get; private set; }
+
+    /// <summary>Whether the last advance rewound a trailing CR pending a possible LF on refill.</summary>
+    internal bool RewoundTrailingCr { get; private set; }
 
     /// <summary>
     /// Exposes the pooled <c>ends</c> array as scratch space for single-row fallback when the batch is drained.

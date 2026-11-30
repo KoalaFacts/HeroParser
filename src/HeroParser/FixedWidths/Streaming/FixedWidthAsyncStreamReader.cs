@@ -1955,7 +1955,18 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         if (!TryBeginDispose())
             return ValueTask.CompletedTask;
 
-        ValueTask disposeTask = countingStream.DisposeAsync();
+        ValueTask disposeTask;
+        try
+        {
+            disposeTask = countingStream.DisposeAsync();
+        }
+        catch
+        {
+            rawReadSource?.TryDrainAbandonedRead();
+            steadyRefillSource?.TryDrainAbandonedRead();
+            throw;
+        }
+
         if (!disposeTask.IsCompletedSuccessfully)
         {
             return DisposeStreamSlowAsync(this, disposeTask);

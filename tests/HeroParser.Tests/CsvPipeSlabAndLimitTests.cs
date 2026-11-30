@@ -425,4 +425,143 @@ public class CsvPipeSlabAndLimitTests
             public ChunkSegment? NextSegment => Next as ChunkSegment;
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CsvPipeReaders_TrailingCrInsideQuotesOrEscape_EnforcesMaxRowSizeImmediately()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Single-segment open quote with trailing CR exceeding MaxRowSize must fail immediately before EOF.
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("\"abc\r"u8.ToArray(), ct);
+            await using var enumerator = Csv.ReadFromPipeReaderAsync(
+                pipe.Reader,
+                new CsvReadOptions { MaxRowSize = 4, AllowNewlinesInsideQuotes = true },
+                ct).GetAsyncEnumerator(ct);
+
+            var ex = await Assert.ThrowsAsync<CsvException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(CsvErrorCode.ParseError, ex.ErrorCode);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        }
+
+        // 2. Single-segment escaped trailing CR exceeding MaxRowSize must fail immediately before EOF.
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("abc\\\r"u8.ToArray(), ct);
+            await using var enumerator = Csv.ReadFromPipeReaderAsync(
+                pipe.Reader,
+                new CsvReadOptions { MaxRowSize = 4, EscapeCharacter = '\\' },
+                ct).GetAsyncEnumerator(ct);
+
+            var ex = await Assert.ThrowsAsync<CsvException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(CsvErrorCode.ParseError, ex.ErrorCode);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        }
+
+        // 3. Multi-segment open quote with trailing CR exceeding MaxRowSize (without and with CommentCharacter) must fail before EOF.
+        foreach (char? commentChar in new char?[] { null, '#' })
+        {
+            var pipe = new ScriptedNonCompletedTwoSegmentPipeReader("\"ab"u8.ToArray(), "c\r"u8.ToArray());
+            await using var reader = Csv.CreatePipeSequenceReader(
+                pipe,
+                new CsvReadOptions
+                {
+                    MaxRowSize = 4,
+                    AllowNewlinesInsideQuotes = true,
+                    CommentCharacter = commentChar
+                });
+
+            // Read 1 accumulates first segment ("ab"); read 2 adds second segment ("c\r") -> 5 bytes inside open quotes > MaxRowSize 4.
+            var ex = await Assert.ThrowsAsync<CsvException>(async () =>
+                await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(CsvErrorCode.ParseError, ex.ErrorCode);
+        }
+
+        // 4. Multi-segment escaped trailing CR exceeding MaxRowSize must fail before EOF.
+        {
+            var pipe = new ScriptedNonCompletedTwoSegmentPipeReader("ab"u8.ToArray(), "c\\\r"u8.ToArray());
+            await using var reader = Csv.CreatePipeSequenceReader(
+                pipe,
+                new CsvReadOptions { MaxRowSize = 4, EscapeCharacter = '\\' });
+
+            var ex = await Assert.ThrowsAsync<CsvException>(async () =>
+                await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(CsvErrorCode.ParseError, ex.ErrorCode);
+        }
+
+        // 5. Genuine 4-byte row ending in split CRLF (5 buffered bytes total) still waits for LF and succeeds.
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("abcd\r"u8.ToArray(), ct);
+            await using var enumerator = Csv.ReadFromPipeReaderAsync(
+                pipe.Reader,
+                new CsvReadOptions { MaxRowSize = 4, AllowNewlinesInsideQuotes = true },
+                ct).GetAsyncEnumerator(ct);
+
+            ValueTask<bool> pending = enumerator.MoveNextAsync();
+            await Task.Delay(50, ct);
+            Assert.False(pending.IsCompleted);
+
+            await pipe.Writer.WriteAsync("\n"u8.ToArray(), ct);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.True(await pending.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("abcd", enumerator.Current[0].ToString());
+            Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+    }
+
+    private sealed class ScriptedNonCompletedTwoSegmentPipeReader(byte[] seg1, byte[] seg2) : PipeReader
+    {
+        private int step;
+        private SimpleSegment? head;
+        private SimpleSegment? tail;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = step++;
+            if (call == 0)
+            {
+                head = new SimpleSegment(seg1, null);
+                tail = head;
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, tail, seg1.Length), isCanceled: false, isCompleted: false));
+            }
+
+            if (call == 1)
+            {
+                tail = new SimpleSegment(seg2, head);
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head!, 0, tail, seg2.Length), isCanceled: false, isCompleted: false));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        private sealed class SimpleSegment : ReadOnlySequenceSegment<byte>
+        {
+            public SimpleSegment(ReadOnlyMemory<byte> memory, SimpleSegment? previous)
+            {
+                Memory = memory;
+                if (previous is not null)
+                {
+                    RunningIndex = previous.RunningIndex + previous.Memory.Length;
+                    previous.Next = this;
+                }
+            }
+        }
+    }
 }

@@ -632,24 +632,60 @@ public class PipeReaderContextAndSchedulingTests
             ambient,
             "a,1\nb,2\n"u8.ToArray(),
             (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            row => row[0].ToString() + ":" + row[0].Span.Length,
+            ["a:1", "b:1"],
+            ct);
+
+        await AssertIsolatedAsync(
+            ambient,
+            "a,1\nb,2\n"u8.ToArray(),
+            (r, token) => Csv.ReadFromPipeReaderAsync(r, new CsvReadOptions { CommentCharacter = '#' }, token).GetAsyncEnumerator(token),
+            row => row[0].ToString() + ":" + row[0].Span.Length,
+            ["a:1", "b:1"],
             ct);
 
         await AssertIsolatedAsync(
             ambient,
             "ALICE\nBOB\n"u8.ToArray(),
             (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            row => row.GetField(0, 3).ToString() + ":" + row.RawRecord.Length,
+            ["ALI:5", "BOB:3"],
             ct);
 
         await AssertIsolatedAsync(
             ambient,
             "{\"id\":1}\n{\"id\":2}\n"u8.ToArray(),
             (r, token) => Jsonl.ReadLinesAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            line => line.ToString() + ":" + line.Utf8.Span.Length,
+            ["{\"id\":1}:8", "{\"id\":2}:8"],
             ct);
+
+        foreach (char? commentChar in new char?[] { null, '#' })
+        {
+            using var manager = new AmbientMutatingMemoryManager(ambient, "a,1\nb,2\n"u8.ToArray());
+            var reader = new MemoryManagerPipeReader(manager.Memory);
+            var options = new CsvReadOptions { CommentCharacter = commentChar };
+            await using var seqReader = Csv.CreatePipeSequenceReader(reader, options);
+
+            var rows = new List<string>();
+            ambient.Value = "caller-mem";
+            while (await seqReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct))
+            {
+                Assert.Equal("caller-mem", ambient.Value);
+                rows.Add(seqReader.Current[0].ToString());
+                Assert.Equal("caller-mem", ambient.Value);
+            }
+
+            Assert.Equal(["a", "b"], rows);
+            Assert.Equal("caller-mem", ambient.Value);
+        }
 
         static async Task AssertIsolatedAsync<T>(
             AsyncLocal<string?> ambientLocal,
             byte[] payload,
             Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            Func<T, string> readRow,
+            string[] expectedRows,
             CancellationToken token)
         {
             using var manager = new AmbientMutatingMemoryManager(ambientLocal, payload);
@@ -657,16 +693,24 @@ public class PipeReaderContextAndSchedulingTests
             await using var enumerator = createEnumerator(reader, token);
 
             ambientLocal.Value = "caller-mem";
+            var actual = new List<string>();
             Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal("caller-mem", ambientLocal.Value);
+            actual.Add(readRow(enumerator.Current));
             Assert.Equal("caller-mem", ambientLocal.Value);
 
             ValueTask<bool> secondMove = enumerator.MoveNextAsync();
             Assert.Equal("caller-mem", ambientLocal.Value);
             Assert.True(await secondMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal("caller-mem", ambientLocal.Value);
+            actual.Add(readRow(enumerator.Current));
+            Assert.Equal("caller-mem", ambientLocal.Value);
 
             ValueTask<bool> thirdMove = enumerator.MoveNextAsync();
             Assert.Equal("caller-mem", ambientLocal.Value);
             Assert.False(await thirdMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal("caller-mem", ambientLocal.Value);
+            Assert.Equal(expectedRows, actual);
         }
     }
 

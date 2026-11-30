@@ -653,6 +653,31 @@ public static partial class Csv
         out ReadOnlySequence<byte> rowData,
         out int columnCount,
         out int newlineCount)
+        => TryReadRow(
+            ref buffer,
+            options,
+            quote,
+            escape,
+            enableQuotes,
+            columnEnds,
+            isCompleted,
+            out rowData,
+            out columnCount,
+            out newlineCount,
+            out _);
+
+    internal static bool TryReadRow(
+        ref ReadOnlySequence<byte> buffer,
+        CsvReadOptions options,
+        byte quote,
+        byte? escape,
+        bool enableQuotes,
+        Span<int> columnEnds,
+        bool isCompleted,
+        out ReadOnlySequence<byte> rowData,
+        out int columnCount,
+        out int newlineCount,
+        out bool pendingTerminalCr)
     {
         const byte lf = (byte)'\n';
         const byte cr = (byte)'\r';
@@ -662,6 +687,7 @@ public static partial class Csv
         rowData = default;
         columnCount = 0;
         newlineCount = 0;
+        pendingTerminalCr = false;
 
         var reader = new SequenceReader<byte>(buffer);
         byte delimiter = (byte)options.Delimiter;
@@ -724,6 +750,7 @@ public static partial class Csv
                 {
                     if (reader.Remaining == 0 && !isCompleted)
                     {
+                        pendingTerminalCr = true;
                         return false;
                     }
                     long consumed = reader.Consumed;
@@ -816,6 +843,7 @@ public static partial class Csv
             {
                 if (reader.Remaining == 0 && !isCompleted)
                 {
+                    pendingTerminalCr = true;
                     return false;
                 }
                 long consumed = reader.Consumed;
@@ -871,12 +899,32 @@ public static partial class Csv
         byte? commentCharacter,
         bool isCompleted,
         out ReadOnlySequence<byte> rowData)
+        => TryReadRow(
+            ref buffer,
+            quote,
+            escape,
+            enableQuotes,
+            commentCharacter,
+            isCompleted,
+            out rowData,
+            out _);
+
+    internal static bool TryReadRow(
+        ref ReadOnlySequence<byte> buffer,
+        byte quote,
+        byte? escape,
+        bool enableQuotes,
+        byte? commentCharacter,
+        bool isCompleted,
+        out ReadOnlySequence<byte> rowData,
+        out bool pendingTerminalCr)
     {
         var reader = new SequenceReader<byte>(buffer);
         bool inQuotes = false;
         bool skipNext = false;
         bool commentCandidate = commentCharacter.HasValue;
         bool isCommentLine = false;
+        pendingTerminalCr = false;
 
         while (reader.Remaining > 0)
         {
@@ -951,6 +999,7 @@ public static partial class Csv
             {
                 if (reader.Remaining == 0 && !isCompleted)
                 {
+                    pendingTerminalCr = true;
                     rowData = default;
                     return false;
                 }

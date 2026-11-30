@@ -889,4 +889,43 @@ public class FixedWidthAndJsonlPipeAllocationTests
             return GC.GetAllocatedBytesForCurrentThread() - before;
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeSequenceReader_DefaultUtf8WithHeaderOrSkipRows_SkipsAuxStateWhileStrictUtf8Validates()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        FieldInfo? auxField = typeof(FixedWidthPipeSequenceReader)
+            .GetField("auxState", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(auxField);
+
+        var defaultUtf8Options = new FixedWidthReadOptions { HasHeaderRow = true, SkipRows = 1 };
+        var pipe1 = new Pipe();
+        byte[] payload1 = [0xFF, (byte)'\n', .. "HDR\nROW1\n"u8];
+        await pipe1.Writer.WriteAsync(payload1, ct);
+        await pipe1.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        await using (var reader = new FixedWidthPipeSequenceReader(pipe1.Reader, defaultUtf8Options, Encoding.UTF8))
+        {
+            Assert.Null(auxField.GetValue(reader));
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("ROW1", Encoding.UTF8.GetString(reader.Current.ToOwnedRow().RawRecord));
+            Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        // Strict UTF-8 must still allocate AuxState and reject malformed bytes in discarded skipped/header rows.
+        var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        var pipe2 = new Pipe();
+        byte[] payload2 = [0xFF, (byte)'\n', .. "ROW1\n"u8];
+        await pipe2.Writer.WriteAsync(payload2, ct);
+        await pipe2.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        await using var strictReader = new FixedWidthPipeSequenceReader(
+            pipe2.Reader,
+            new FixedWidthReadOptions { HasHeaderRow = true },
+            strictUtf8);
+        Assert.NotNull(auxField.GetValue(strictReader));
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+            await strictReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
 }

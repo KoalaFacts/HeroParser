@@ -218,7 +218,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             : null;
         bool validateDiscardedRows = encoding is not null
             && (options.SkipRows > 0 || options.HasHeaderRow)
-            && !ReferenceEquals(encoding.DecoderFallback, DecoderFallback.ReplacementFallback);
+            && !CanSkipDiscardedRowValidation(encoding);
         if (bom is not null || commentPrefix is not null || validateDiscardedRows)
         {
             auxState = new AuxState
@@ -921,6 +921,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         return false;
     }
 
+    private static bool CanSkipDiscardedRowValidation(Encoding encoding)
+        => ReferenceEquals(encoding.DecoderFallback, DecoderFallback.ReplacementFallback)
+            || Utf8SpanParser.SupportsDirectUtf8Bytes(encoding);
+
     private void ValidateDiscardedRowIfNeeded(ReadOnlySequence<byte> rowData)
     {
         if (auxState is not { ValidateDiscardedRows: true, Encoding: { } configuredEncoding } || rowData.IsEmpty)
@@ -931,7 +935,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         Encoding effective = !Utf8BomDetected || ConfiguredHasUtf8Preamble
             ? configuredEncoding
             : Encoding.UTF8;
-        if (ReferenceEquals(effective.DecoderFallback, DecoderFallback.ReplacementFallback))
+        if (CanSkipDiscardedRowValidation(effective))
         {
             return;
         }
@@ -1336,7 +1340,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return new FixedWidthPipeRow(ReadOnlyMemory<byte>.Empty, currentRecordNumber, currentSourceLineNumber, options);
         }
 
-        if (currentRowData.IsSingleSegment)
+        if (BufferedIsTrustedMemory && currentRowData.IsSingleSegment)
         {
             return new FixedWidthPipeRow(currentRowData.First, currentRecordNumber, currentSourceLineNumber, options);
         }
@@ -1475,11 +1479,28 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             }
 
             PipeCompleted = true;
-            ValueTask completeTask = reader.CompleteAsync();
-            if (completeTask.IsCompleted)
+            ValueTask completeTask;
+            try
             {
-                completeTask.GetAwaiter().GetResult();
+                completeTask = reader.CompleteAsync();
+            }
+            catch
+            {
                 DrainAbandonedPendingReadIfCompleted();
+                throw;
+            }
+
+            if (completeTask.IsCompletedSuccessfully)
+            {
+                try
+                {
+                    completeTask.GetAwaiter().GetResult();
+                }
+                finally
+                {
+                    DrainAbandonedPendingReadIfCompleted();
+                }
+
                 releaseFailure?.Throw();
                 return default;
             }

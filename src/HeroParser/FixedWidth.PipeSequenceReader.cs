@@ -913,6 +913,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         {
             cold.AbandonedPendingRead = null;
         }
+
+        PipeAbandonedReadRegistry.DrainCompleted(reader);
     }
 
     void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
@@ -1472,7 +1474,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         int prevLifecycle = TryTransitionToDisposed(ref lifecycleState);
         if (prevLifecycle == STATE_DISPOSED)
         {
-            if (auxState is { AbandonedPendingRead: not null })
+            if (auxState is { AbandonedPendingRead: not null } || PipeAbandonedReadRegistry.HasActiveReads(reader))
             {
                 var redrainScope = new RedrainDisposedScope(this);
                 var redrainBuilder = AsyncValueTaskMethodBuilder.Create();
@@ -1545,10 +1547,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             RetainedTrustedTail = false;
             bufferedData = default;
 
-            if (auxState is { AbandonedPendingRead: { } abandoned } &&
-                !abandoned.TryPrepareForDispose(out Task? activeDrainTask))
+            if (!PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask))
             {
-                return DisposeAfterActiveDrainAsync(this, abandoned, activeDrainTask!, releaseFailure);
+                return DisposeAfterActiveDrainAsync(this, activeDrainTask!, releaseFailure);
             }
 
             PipeCompleted = true;
@@ -1563,12 +1564,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 ExceptionDispatchInfo? failureToRethrow = SuppressCleanupFailure
                     ? null
                     : ExceptionDispatchInfo.Capture(completeEx);
-                if (auxState is { AbandonedPendingRead: { } faultedAbandoned } &&
-                    !faultedAbandoned.TryWaitForInFlightAdvance(out Task? faultedDrainTask))
+                if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(reader, auxState?.AbandonedPendingRead, out Task? faultedDrainTask))
                 {
                     return WaitPostCompleteDrainAndRethrowAsync(
                         this,
-                        faultedAbandoned,
                         faultedDrainTask!,
                         failureToRethrow);
                 }
@@ -1593,10 +1592,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 }
 
                 ExceptionDispatchInfo? releaseFailureToThrow = SuppressCleanupFailure ? null : releaseFailure;
-                if (auxState is { AbandonedPendingRead: { } syncAbandoned } &&
-                    !syncAbandoned.TryWaitForInFlightAdvance(out Task? syncDrainTask))
+                if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(reader, auxState?.AbandonedPendingRead, out Task? syncDrainTask))
                 {
-                    return WaitPostCompleteDrainAndRethrowAsync(this, syncAbandoned, syncDrainTask!, releaseFailureToThrow);
+                    return WaitPostCompleteDrainAndRethrowAsync(this, syncDrainTask!, releaseFailureToThrow);
                 }
 
                 releaseFailureToThrow?.Throw();
@@ -1634,7 +1632,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private static async ValueTask DisposeAfterActiveDrainAsync(
         FixedWidthPipeSequenceReader owner,
-        PipePendingRead<FixedWidthPipeSequenceReader> abandoned,
         Task activeDrainTask,
         ExceptionDispatchInfo? releaseFailure)
     {
@@ -1644,7 +1641,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             while (pendingDrain is not null)
             {
                 await pendingDrain.ConfigureAwait(false);
-                if (abandoned.TryPrepareForDispose(out pendingDrain))
+                if (PipeAbandonedReadRegistry.TryPrepareForDispose(owner.reader, owner.auxState?.AbandonedPendingRead, out pendingDrain))
                 {
                     break;
                 }
@@ -1652,7 +1649,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
         finally
         {
-            _ = abandoned.TryPrepareForDispose(out _);
+            _ = PipeAbandonedReadRegistry.TryPrepareForDispose(owner.reader, owner.auxState?.AbandonedPendingRead, out _);
             owner.PipeCompleted = true;
             try
             {
@@ -1703,13 +1700,12 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         try
         {
             owner.DrainAbandonedPendingReadIfCompleted();
-            if (owner.auxState is { AbandonedPendingRead: { } abandoned } &&
-                !abandoned.TryWaitForInFlightAdvance(out Task? pendingDrain))
+            if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(owner.reader, owner.auxState?.AbandonedPendingRead, out Task? pendingDrain))
             {
                 while (pendingDrain is not null)
                 {
                     await pendingDrain.ConfigureAwait(false);
-                    if (abandoned.TryWaitForInFlightAdvance(out pendingDrain))
+                    if (PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(owner.reader, owner.auxState?.AbandonedPendingRead, out pendingDrain))
                     {
                         break;
                     }
@@ -1724,7 +1720,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private static async ValueTask WaitPostCompleteDrainAndRethrowAsync(
         FixedWidthPipeSequenceReader owner,
-        PipePendingRead<FixedWidthPipeSequenceReader> abandoned,
         Task activeDrainTask,
         ExceptionDispatchInfo? capturedFailure)
     {
@@ -1734,7 +1729,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             while (pendingDrain is not null)
             {
                 await pendingDrain.ConfigureAwait(false);
-                if (abandoned.TryWaitForInFlightAdvance(out pendingDrain))
+                if (PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(owner.reader, owner.auxState?.AbandonedPendingRead, out pendingDrain))
                 {
                     break;
                 }
@@ -1751,24 +1746,23 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private ValueTask RedrainOnRepeatDisposeCore()
     {
         DrainAbandonedPendingReadIfCompleted();
-        if (auxState is { AbandonedPendingRead: { } abandoned } &&
-            !abandoned.TryPrepareForDispose(out Task? activeDrainTask))
+        if (!PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask))
         {
-            return WaitForActiveDrainAsync(abandoned, activeDrainTask!);
+            return WaitForActiveDrainAsync(this, activeDrainTask!);
         }
 
         return default;
     }
 
     private static async ValueTask WaitForActiveDrainAsync(
-        PipePendingRead<FixedWidthPipeSequenceReader> abandoned,
+        FixedWidthPipeSequenceReader owner,
         Task activeDrainTask)
     {
         Task? pendingDrain = activeDrainTask;
         while (pendingDrain is not null)
         {
             await pendingDrain.ConfigureAwait(false);
-            if (abandoned.TryPrepareForDispose(out pendingDrain))
+            if (PipeAbandonedReadRegistry.TryPrepareForDispose(owner.reader, owner.auxState?.AbandonedPendingRead, out pendingDrain))
             {
                 break;
             }

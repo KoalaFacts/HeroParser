@@ -210,6 +210,18 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             if (cancellationToken.IsCancellationRequested)
                 return ValueTask.FromCanceled<bool>(cancellationToken);
 
+            if (options.MaxInputSize is not null && BytesRead > options.MaxInputSize.Value)
+            {
+                try
+                {
+                    options.ValidateInputSize(BytesRead);
+                }
+                catch (CsvException ex)
+                {
+                    return ValueTask.FromException<bool>(ex);
+                }
+            }
+
             if (cursor is not null)
             {
                 try
@@ -269,6 +281,10 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             HasCurrent = false;
             if (cancellationToken.IsCancellationRequested)
                 return ValueTask.FromCanceled<bool>(cancellationToken);
+
+            ThrowIfDisposed();
+            if (options.MaxInputSize is not null)
+                options.ValidateInputSize(BytesRead);
 
             if ((Volatile.Read(ref leaseState) & LEASE_DEFERRED_BIT) != 0)
             {
@@ -705,10 +721,10 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             return;
         }
 
-        length += read;
         BytesRead += read;
         if (options.MaxInputSize is not null)
             options.ValidateInputSize(BytesRead);
+        length += read;
     }
 
     private enum CompletionKind : byte

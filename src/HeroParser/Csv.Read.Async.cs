@@ -330,21 +330,7 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
                 else if (!pipeCompleted)
                 {
                     pipeCompleted = true;
-                    if (bodyFaulted)
-                    {
-                        try
-                        {
-                            await reader.CompleteAsync().ConfigureAwait(false);
-                        }
-                        catch (Exception ex) when (ex is not StackOverflowException)
-                        {
-                            // Preserve the primary setup failure when cleanup also faults.
-                        }
-                    }
-                    else
-                    {
-                        await reader.CompleteAsync().ConfigureAwait(false);
-                    }
+                    await PipeAbandonedReadRegistry.CompletePipeSafelyAsync(reader, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
                 }
             }
             finally

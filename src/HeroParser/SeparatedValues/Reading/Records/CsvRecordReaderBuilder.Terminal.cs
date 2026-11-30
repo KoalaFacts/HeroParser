@@ -272,23 +272,8 @@ public sealed partial class CsvRecordReaderBuilder<T>
         }
     }
 
-    private static async ValueTask CompletePipeOnExitAsync(PipeReader pipeReader, bool suppressCleanupFailure)
-    {
-        if (!suppressCleanupFailure)
-        {
-            await pipeReader.CompleteAsync().ConfigureAwait(false);
-            return;
-        }
-
-        try
-        {
-            await pipeReader.CompleteAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not StackOverflowException)
-        {
-            // Preserve the primary read or setup failure when cleanup also faults.
-        }
-    }
+    private static ValueTask CompletePipeOnExitAsync(PipeReader pipeReader, bool suppressCleanupFailure)
+        => PipeAbandonedReadRegistry.CompletePipeSafelyAsync(pipeReader, suppressCleanupFailure);
 
     private CsvRecordReader<char, T> FromTextWithMap(string csvText)
     {

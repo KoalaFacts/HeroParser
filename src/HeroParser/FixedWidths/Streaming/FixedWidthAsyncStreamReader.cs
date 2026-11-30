@@ -190,6 +190,11 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return FromCanceledException(new OperationCanceledException(cancellationToken));
             }
 
+            if (options.MaxInputSize is not null)
+            {
+                options.ValidateInputSize(countingStream.BytesRead);
+            }
+
             if (hasDeferredResult)
             {
                 hasDeferredResult = false;
@@ -776,6 +781,11 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
         {
             hasCurrent = false;
             cancellationToken.ThrowIfCancellationRequested();
+
+            if (options.MaxInputSize is not null)
+            {
+                options.ValidateInputSize(countingStream.BytesRead);
+            }
 
             if (options.SkipRows > 0 && initialRowsSkipped < options.SkipRows)
             {

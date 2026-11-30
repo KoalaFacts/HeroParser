@@ -996,23 +996,8 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         }
     }
 
-    private static async ValueTask CompletePipeOnExitAsync(PipeReader reader, bool suppressCleanupFailure)
-    {
-        if (!suppressCleanupFailure)
-        {
-            await reader.CompleteAsync().ConfigureAwait(false);
-            return;
-        }
-
-        try
-        {
-            await reader.CompleteAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not StackOverflowException)
-        {
-            // Preserve the primary failure when cleanup also faults.
-        }
-    }
+    private static ValueTask CompletePipeOnExitAsync(PipeReader reader, bool suppressCleanupFailure)
+        => PipeAbandonedReadRegistry.CompletePipeSafelyAsync(reader, suppressCleanupFailure);
 
     /// <summary>
     /// Iterates over records from fixed-width text using a callback, reusing a single instance for minimal allocation.

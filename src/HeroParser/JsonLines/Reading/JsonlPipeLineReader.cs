@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 
 namespace HeroParser.JsonLines.Reading;
 
@@ -19,6 +20,12 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public IAsyncEnumerable<JsonlLine> ReadLinesAsync(CancellationToken cancellationToken = default)
         => new LineAsyncEnumerable(reader, options, cancellationToken);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal LineEnumerator CreateEnumerator(
+        CancellationToken methodCancellationToken,
+        CancellationToken enumeratorCancellationToken = default)
+        => new(reader, options, methodCancellationToken, enumeratorCancellationToken);
 
     private enum BufferedStep
     {
@@ -61,7 +68,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             => new LineEnumerator(reader, options, methodCancellationToken, cancellationToken);
     }
 
-    private sealed class LineEnumerator : IAsyncEnumerator<JsonlLine>, IPipePendingReadHost
+    internal sealed class LineEnumerator : IAsyncEnumerator<JsonlLine>, IPipePendingReadHost
     {
         private const int STATE_IDLE = 0;
         private const int STATE_ACTIVE = 1;
@@ -73,6 +80,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         private const byte FLAG_FIRST_LINE_EMITTED = 1 << 1;
         private const byte FLAG_COMPLETED = 1 << 2;
         private const byte FLAG_RETAINED_TRUSTED_TAIL = 1 << 3;
+        private const byte FLAG_SUPPRESS_CLEANUP_FAILURE = 1 << 4;
 
         private readonly PipeReader reader;
         private readonly JsonlReadOptions options;
@@ -115,6 +123,15 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             get => (lifecycleFlags & FLAG_RETAINED_TRUSTED_TAIL) != 0;
             set => SetLifecycleFlag(FLAG_RETAINED_TRUSTED_TAIL, value);
         }
+
+        private bool SuppressCleanupFailure
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (lifecycleFlags & FLAG_SUPPRESS_CLEANUP_FAILURE) != 0;
+        }
+
+        internal void SuppressCleanupFailureOnDispose()
+            => SetLifecycleFlag(FLAG_SUPPRESS_CLEANUP_FAILURE, true);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void SetLifecycleFlag(byte flag, bool value)
@@ -462,6 +479,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 cold.AbandonedPendingRead = null;
             }
+
+            PipeAbandonedReadRegistry.DrainCompleted(reader);
         }
 
         void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
@@ -676,10 +695,9 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (prevLifecycle == STATE_DISPOSED)
             {
                 DrainAbandonedPendingReadIfCompleted();
-                if (asyncState is { AbandonedPendingRead: { } stillAbandoned } &&
-                    !stillAbandoned.TryWaitForInFlightAdvance(out Task? inFlightDrainTask))
+                if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(reader, asyncState?.AbandonedPendingRead, out Task? inFlightDrainTask))
                 {
-                    return WaitForActiveDrainOnDisposeAsync(this, stillAbandoned, inFlightDrainTask!);
+                    return WaitForActiveDrainOnDisposeAsync(this, inFlightDrainTask!, releaseFailure: null);
                 }
 
                 return default;
@@ -702,32 +720,57 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             Current = default;
 
             bool handedOff = false;
+            ExceptionDispatchInfo? releaseFailure = null;
             try
             {
                 DrainAbandonedPendingReadIfCompleted();
                 if (hasBufferedRead)
                 {
-                    ReleaseBufferedRead(bufferedData.Start, bufferedData.Start);
+                    try
+                    {
+                        ReleaseBufferedRead(bufferedData.Start, bufferedData.Start);
+                    }
+                    catch (Exception ex) when (ex is not StackOverflowException)
+                    {
+                        if (!SuppressCleanupFailure)
+                        {
+                            releaseFailure = ExceptionDispatchInfo.Capture(ex);
+                        }
+                    }
                 }
 
                 bufferedData = default;
-                if (asyncState is { AbandonedPendingRead: { } abandoned } &&
-                    !abandoned.TryWaitForInFlightAdvance(out Task? activeDrainTask))
+                if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(reader, asyncState?.AbandonedPendingRead, out Task? activeDrainTask))
                 {
                     handedOff = true;
-                    return WaitForActiveDrainOnDisposeAsync(this, abandoned, activeDrainTask!);
+                    return WaitForActiveDrainOnDisposeAsync(this, activeDrainTask!, releaseFailure);
+                }
+
+                if (!SuppressCleanupFailure)
+                {
+                    releaseFailure?.Throw();
                 }
 
                 return default;
             }
             catch (OperationCanceledException oce)
             {
+                if (SuppressCleanupFailure)
+                {
+                    return default;
+                }
+
                 var builder = AsyncValueTaskMethodBuilder.Create();
                 builder.SetException(oce);
                 return builder.Task;
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
+                if (SuppressCleanupFailure)
+                {
+                    return default;
+                }
+
                 return ValueTask.FromException(ex);
             }
             finally
@@ -749,8 +792,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
         private static async ValueTask WaitForActiveDrainOnDisposeAsync(
             LineEnumerator owner,
-            PipePendingRead<LineEnumerator> abandoned,
-            Task activeDrainTask)
+            Task activeDrainTask,
+            ExceptionDispatchInfo? releaseFailure)
         {
             try
             {
@@ -758,7 +801,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 while (pendingDrain is not null)
                 {
                     await pendingDrain.ConfigureAwait(false);
-                    if (abandoned.TryWaitForInFlightAdvance(out pendingDrain))
+                    if (PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(owner.reader, owner.asyncState?.AbandonedPendingRead, out pendingDrain))
                     {
                         break;
                     }
@@ -768,6 +811,11 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 owner.DrainAbandonedPendingReadIfCompleted();
                 owner.asyncState?.DisposeLinkedCancellation();
+            }
+
+            if (!owner.SuppressCleanupFailure)
+            {
+                releaseFailure?.Throw();
             }
         }
 

@@ -954,7 +954,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             {
                 try
                 {
-                    Result = reader.CompleteAsync();
+                    Result = PipeAbandonedReadRegistry.CompletePipeSafelyAsync(reader);
                 }
                 catch (OperationCanceledException oce)
                 {

@@ -570,23 +570,8 @@ public static partial class FixedWidth
         }
     }
 
-    private static async ValueTask CompletePipeOnExitAsync(System.IO.Pipelines.PipeReader reader, bool suppressCleanupFailure)
-    {
-        if (!suppressCleanupFailure)
-        {
-            await reader.CompleteAsync().ConfigureAwait(false);
-            return;
-        }
-
-        try
-        {
-            await reader.CompleteAsync().ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is not StackOverflowException)
-        {
-            // Preserve the primary failure when cleanup also faults.
-        }
-    }
+    private static ValueTask CompletePipeOnExitAsync(System.IO.Pipelines.PipeReader reader, bool suppressCleanupFailure)
+        => PipeAbandonedReadRegistry.CompletePipeSafelyAsync(reader, suppressCleanupFailure);
 
     internal static string ReadFileText(string path, FixedWidthReadOptions options, Encoding encoding)
     {

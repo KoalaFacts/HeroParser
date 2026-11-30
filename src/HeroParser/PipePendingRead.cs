@@ -97,13 +97,230 @@ internal readonly ref struct PipeBufferWindow(ReadOnlySequence<byte> buffer)
 
 internal interface IPipeAbandonedRead
 {
+    bool IsAborted { get; }
+    bool TryDrainCompleted();
     bool TryDrainOrGetActiveDrainTask(out Task? activeDrainTask);
+    bool TryPrepareForDispose(out Task? activeDrainTask);
+    bool TryWaitForInFlightAdvance(out Task? activeDrainTask);
 }
 
 internal static class PipeAbandonedReadRegistry
 {
     private static readonly ConditionalWeakTable<PipeReader, List<IPipeAbandonedRead>> table = [];
     private static int activeCount;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool HasActiveReads(PipeReader reader)
+        => Volatile.Read(ref activeCount) != 0 && table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket) && HasEntries(bucket);
+
+    private static bool HasEntries(List<IPipeAbandonedRead> bucket)
+    {
+        lock (bucket)
+        {
+            return bucket.Count > 0;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void DrainCompleted(PipeReader reader, IPipeAbandonedRead? localAbandoned = null)
+    {
+        _ = localAbandoned?.TryDrainCompleted();
+        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        {
+            return;
+        }
+
+        DrainCompletedBucket(bucket);
+    }
+
+    private static void DrainCompletedBucket(List<IPipeAbandonedRead> bucket)
+    {
+        if (!TrySnapshotBucket(bucket, out IPipeAbandonedRead? single, out IPipeAbandonedRead[]? many))
+        {
+            return;
+        }
+
+        if (single is not null)
+        {
+            if (single.TryDrainCompleted() || single.IsAborted)
+            {
+                RemoveEntry(bucket, single);
+            }
+
+            return;
+        }
+
+        foreach (IPipeAbandonedRead entry in many!)
+        {
+            if (entry.TryDrainCompleted() || entry.IsAborted)
+            {
+                RemoveEntry(bucket, entry);
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryPrepareForDispose(PipeReader reader, IPipeAbandonedRead? localAbandoned, out Task? activeDrainTask)
+    {
+        if (localAbandoned is not null && !localAbandoned.TryPrepareForDispose(out activeDrainTask))
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        {
+            activeDrainTask = null;
+            return true;
+        }
+
+        return TryPrepareBucketForDispose(bucket, out activeDrainTask);
+    }
+
+    private static bool TryPrepareBucketForDispose(List<IPipeAbandonedRead> bucket, out Task? activeDrainTask)
+    {
+        if (!TrySnapshotBucket(bucket, out IPipeAbandonedRead? single, out IPipeAbandonedRead[]? many))
+        {
+            activeDrainTask = null;
+            return true;
+        }
+
+        if (single is not null)
+        {
+            if (!single.TryPrepareForDispose(out activeDrainTask))
+            {
+                return false;
+            }
+
+            if (single.IsAborted)
+            {
+                RemoveEntry(bucket, single);
+            }
+
+            return true;
+        }
+
+        foreach (IPipeAbandonedRead entry in many!)
+        {
+            if (!entry.TryPrepareForDispose(out activeDrainTask))
+            {
+                return false;
+            }
+
+            if (entry.IsAborted)
+            {
+                RemoveEntry(bucket, entry);
+            }
+        }
+
+        activeDrainTask = null;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryWaitForInFlightAdvance(PipeReader reader, IPipeAbandonedRead? localAbandoned, out Task? activeDrainTask)
+    {
+        if (localAbandoned is not null && !localAbandoned.TryWaitForInFlightAdvance(out activeDrainTask))
+        {
+            return false;
+        }
+
+        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        {
+            activeDrainTask = null;
+            return true;
+        }
+
+        return TryWaitBucketForInFlightAdvance(bucket, out activeDrainTask);
+    }
+
+    private static bool TryWaitBucketForInFlightAdvance(List<IPipeAbandonedRead> bucket, out Task? activeDrainTask)
+    {
+        if (!TrySnapshotBucket(bucket, out IPipeAbandonedRead? single, out IPipeAbandonedRead[]? many))
+        {
+            activeDrainTask = null;
+            return true;
+        }
+
+        if (single is not null)
+        {
+            if (!single.TryWaitForInFlightAdvance(out activeDrainTask))
+            {
+                return false;
+            }
+
+            if (single.IsAborted)
+            {
+                RemoveEntry(bucket, single);
+            }
+
+            return true;
+        }
+
+        foreach (IPipeAbandonedRead entry in many!)
+        {
+            if (!entry.TryWaitForInFlightAdvance(out activeDrainTask))
+            {
+                return false;
+            }
+
+            if (entry.IsAborted)
+            {
+                RemoveEntry(bucket, entry);
+            }
+        }
+
+        activeDrainTask = null;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ValueTask CompletePipeSafelyAsync(PipeReader reader, bool suppressCleanupFailure = false)
+    {
+        if (Volatile.Read(ref activeCount) == 0 && !suppressCleanupFailure)
+        {
+            return reader.CompleteAsync();
+        }
+
+        return CompletePipeSafelySlowAsync(reader, suppressCleanupFailure);
+    }
+
+    private static async ValueTask CompletePipeSafelySlowAsync(PipeReader reader, bool suppressCleanupFailure)
+    {
+        try
+        {
+            while (!TryPrepareForDispose(reader, localAbandoned: null, out Task? pendingDrain))
+            {
+                await pendingDrain!.ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _ = TryPrepareForDispose(reader, localAbandoned: null, out _);
+        }
+
+        try
+        {
+            await reader.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException && suppressCleanupFailure)
+        {
+            // Preserve the primary failure when cleanup also faults.
+        }
+        finally
+        {
+            try
+            {
+                while (!TryWaitForInFlightAdvance(reader, localAbandoned: null, out Task? postDrain))
+                {
+                    await postDrain!.ConfigureAwait(false);
+                }
+            }
+            finally
+            {
+                DrainCompleted(reader);
+            }
+        }
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryDrainOrGetActiveDrainTask(PipeReader reader, out Task? activeDrainTask)
@@ -115,6 +332,45 @@ internal static class PipeAbandonedReadRegistry
         }
 
         return TryDrainBucket(bucket, out activeDrainTask);
+    }
+
+    private static bool TrySnapshotBucket(
+        List<IPipeAbandonedRead> bucket,
+        out IPipeAbandonedRead? single,
+        out IPipeAbandonedRead[]? many)
+    {
+        lock (bucket)
+        {
+            int count = bucket.Count;
+            if (count == 0)
+            {
+                single = null;
+                many = null;
+                return false;
+            }
+
+            if (count == 1)
+            {
+                single = bucket[0];
+                many = null;
+                return true;
+            }
+
+            single = null;
+            many = [.. bucket];
+            return true;
+        }
+    }
+
+    private static void RemoveEntry(List<IPipeAbandonedRead> bucket, IPipeAbandonedRead entry)
+    {
+        lock (bucket)
+        {
+            if (bucket.Remove(entry))
+            {
+                _ = Interlocked.Decrement(ref activeCount);
+            }
+        }
     }
 
     private static bool TryDrainBucket(List<IPipeAbandonedRead> bucket, out Task? activeDrainTask)
@@ -251,6 +507,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
         onReadCompleted = OnReadCompleted;
     }
 
+    public bool IsAborted => Volatile.Read(ref handoffState) == HANDOFF_ABORTED;
     internal bool IsInFlight => Volatile.Read(ref inFlight) != 0;
     internal bool CanReuse => Volatile.Read(ref inFlight) == 0 && Volatile.Read(ref awaitingGetResult) == 0 && IsPublishCompleteForCurrentThread();
 

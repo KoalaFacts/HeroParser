@@ -16,7 +16,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     internal const int ABSOLUTE_MAX_BUFFER_SIZE = 128 * 1024 * 1024;
 
     private const int LEASE_DISPOSED_BIT = 0x4000_0000;
-    private const int LEASE_ACTIVE_MASK = 0x3FFF_FFFF;
+    private const int LEASE_AWAITING_GET_RESULT_BIT = 0x2000_0000;
+    private const int LEASE_ACTIVE_MASK = 0x1FFF_FFFF;
 
     private readonly ArrayPool<char> charPool;
     private readonly ArrayPool<byte> bytePool;
@@ -1923,7 +1924,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         if (!TryBeginDispose())
             return;
 
-        countingStream.Dispose();
+        try
+        {
+            countingStream.Dispose();
+        }
+        finally
+        {
+            rawReadSource?.TryDrainAbandonedRead();
+            steadyRefillSource?.TryDrainAbandonedRead();
+        }
     }
 
     /// <summary>
@@ -1946,7 +1955,28 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         if (!TryBeginDispose())
             return ValueTask.CompletedTask;
 
-        return countingStream.DisposeAsync();
+        ValueTask disposeTask = countingStream.DisposeAsync();
+        if (!disposeTask.IsCompletedSuccessfully)
+        {
+            return DisposeStreamSlowAsync(this, disposeTask);
+        }
+
+        rawReadSource?.TryDrainAbandonedRead();
+        steadyRefillSource?.TryDrainAbandonedRead();
+        return ValueTask.CompletedTask;
+    }
+
+    private static async ValueTask DisposeStreamSlowAsync(FixedWidthAsyncStreamReader owner, ValueTask disposeTask)
+    {
+        try
+        {
+            await disposeTask.ConfigureAwait(false);
+        }
+        finally
+        {
+            owner.rawReadSource?.TryDrainAbandonedRead();
+            owner.steadyRefillSource?.TryDrainAbandonedRead();
+        }
     }
 
     private readonly struct DisposeSyncScope(FixedWidthAsyncStreamReader owner) : IAsyncStateMachine
@@ -1975,7 +2005,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 throw new ObjectDisposedException(nameof(FixedWidthAsyncStreamReader));
             }
 
-            if ((state & LEASE_ACTIVE_MASK) != 0)
+            if ((state & (LEASE_ACTIVE_MASK | LEASE_AWAITING_GET_RESULT_BIT)) != 0)
             {
                 throw new InvalidOperationException("Concurrent reads on FixedWidthAsyncStreamReader are not supported.");
             }
@@ -1989,9 +2019,33 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private void IncrementActiveLease() => Interlocked.Increment(ref leaseState);
 
+    private void CompleteActiveOperationAwaitingGetResult()
+    {
+        while (true)
+        {
+            int state = Volatile.Read(ref leaseState);
+            int next = (state & LEASE_DISPOSED_BIT) != 0
+                ? state - 1
+                : ((state - 1) | LEASE_AWAITING_GET_RESULT_BIT);
+            if (Interlocked.CompareExchange(ref leaseState, next, state) == state)
+            {
+                if ((next & (LEASE_DISPOSED_BIT | LEASE_ACTIVE_MASK)) == LEASE_DISPOSED_BIT)
+                {
+                    ReturnAllPooledBuffers();
+                }
+
+                return;
+            }
+        }
+    }
+
+    private void ClearAwaitingGetResult()
+        => _ = Interlocked.And(ref leaseState, ~LEASE_AWAITING_GET_RESULT_BIT);
+
     private void ExitActiveOperation()
     {
-        if (Interlocked.Decrement(ref leaseState) == LEASE_DISPOSED_BIT)
+        int remaining = Interlocked.Decrement(ref leaseState);
+        if ((remaining & (LEASE_DISPOSED_BIT | LEASE_ACTIVE_MASK)) == LEASE_DISPOSED_BIT)
         {
             ReturnAllPooledBuffers();
         }
@@ -2009,7 +2063,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return false;
             }
 
-            if (Interlocked.CompareExchange(ref leaseState, state | LEASE_DISPOSED_BIT, state) == state)
+            if (Interlocked.CompareExchange(ref leaseState, (state & ~LEASE_AWAITING_GET_RESULT_BIT) | LEASE_DISPOSED_BIT, state) == state)
             {
                 hasCurrent = false;
                 hasDeferredResult = false;
@@ -3192,7 +3246,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             Volatile.Write(ref publishingState, publishToken);
             try
             {
-                Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
+                if (releaseLease)
+                {
+                    Volatile.Write(ref awaitingLeaseRelease, 1);
+                    owner.CompleteActiveOperationAwaitingGetResult();
+                }
+                else
+                {
+                    Volatile.Write(ref awaitingLeaseRelease, 0);
+                }
+
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                 core.SetResult(result);
             }
@@ -3208,7 +3271,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             Volatile.Write(ref publishingState, publishToken);
             try
             {
-                Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
+                if (releaseLease)
+                {
+                    Volatile.Write(ref awaitingLeaseRelease, 1);
+                    owner.CompleteActiveOperationAwaitingGetResult();
+                }
+                else
+                {
+                    Volatile.Write(ref awaitingLeaseRelease, 0);
+                }
+
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                 core.SetException(exception);
             }
@@ -3230,7 +3302,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             {
                 if (releaseLease)
                 {
-                    owner.ExitActiveOperation();
+                    owner.ClearAwaitingGetResult();
                 }
             }
         }

@@ -100,6 +100,7 @@ internal interface IPipePendingReadHost
     void OnPendingReadAborted(bool preserveRowResult, bool pendingResult);
     void ProcessPendingReadResult(ReadResult result, CancellationToken cancellationToken);
     bool TryAdvancePendingBuffered(CancellationToken cancellationToken, out bool hasRow);
+    void OnPendingReadAwaitingGetResult();
     void OnPendingReadCompleted();
 }
 
@@ -832,6 +833,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         try
         {
             Volatile.Write(ref awaitingGetResult, 1);
+            owner.OnPendingReadAwaitingGetResult();
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
             core.SetResult(result);
         }
@@ -848,6 +850,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         try
         {
             Volatile.Write(ref awaitingGetResult, 1);
+            owner.OnPendingReadAwaitingGetResult();
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
             core.SetException(exception);
         }

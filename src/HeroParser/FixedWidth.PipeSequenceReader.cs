@@ -14,6 +14,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private const int STATE_ACTIVE = 1;
     private const int STATE_PENDING = 2;
     private const int STATE_DISPOSED = 3;
+    private const int STATE_AWAITING_GET_RESULT = 4;
 
     private const ushort FLAG_UTF8_BOM_DETECTED = 1 << 0;
     private const ushort FLAG_CONFIGURED_HAS_UTF8_PREAMBLE = 1 << 1;
@@ -841,7 +842,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     PipeReader IPipePendingReadHost.PipeReader => reader;
     bool IPipePendingReadHost.HasCompletedPipeReader => PipeCompleted;
-    void IPipePendingReadHost.OnPendingReadCompleted() => Volatile.Write(ref lifecycleState, STATE_IDLE);
+    void IPipePendingReadHost.OnPendingReadAwaitingGetResult() => _ = Interlocked.CompareExchange(ref lifecycleState, STATE_AWAITING_GET_RESULT, STATE_PENDING);
+    void IPipePendingReadHost.OnPendingReadCompleted() => _ = Interlocked.CompareExchange(ref lifecycleState, STATE_IDLE, STATE_AWAITING_GET_RESULT);
 
     void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
     {
@@ -1398,13 +1400,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     public ValueTask DisposeAsync()
     {
-        int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_DISPOSED, STATE_IDLE);
+        int prevLifecycle = TryTransitionToDisposed(ref lifecycleState);
         if (prevLifecycle == STATE_DISPOSED)
         {
             return default;
         }
 
-        if (prevLifecycle != STATE_IDLE)
+        if (prevLifecycle is not (STATE_IDLE or STATE_AWAITING_GET_RESULT))
         {
             return ValueTask.FromException(
                 new NotSupportedException($"Cannot dispose {nameof(FixedWidthPipeSequenceReader)} while MoveNextAsync is still in progress."));
@@ -1421,6 +1423,23 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         var builder = AsyncValueTaskMethodBuilder.Create();
         builder.Start(ref scope);
         return scope.Result;
+    }
+
+    private static int TryTransitionToDisposed(ref int lifecycleState)
+    {
+        while (true)
+        {
+            int state = Volatile.Read(ref lifecycleState);
+            if (state is not (STATE_IDLE or STATE_AWAITING_GET_RESULT))
+            {
+                return state;
+            }
+
+            if (Interlocked.CompareExchange(ref lifecycleState, STATE_DISPOSED, state) == state)
+            {
+                return state;
+            }
+        }
     }
 
     private ValueTask DisposeCore()

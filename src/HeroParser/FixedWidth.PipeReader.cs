@@ -270,6 +270,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
         private const int STATE_PENDING = 2;
         private const int STATE_TERMINAL_IN_FLIGHT = 3;
         private const int STATE_DISPOSED = 4;
+        private const int STATE_AWAITING_GET_RESULT = 5;
 
         private readonly PipeReader reader;
         private readonly FixedWidthReadOptions options;
@@ -736,6 +737,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 try
                 {
                     Volatile.Write(ref awaitingGetResult, 1);
+                    _ = Interlocked.CompareExchange(ref owner.lifecycleState, STATE_AWAITING_GET_RESULT, STATE_PENDING);
                     core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                     core.SetResult(result);
                 }
@@ -752,6 +754,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                 try
                 {
                     Volatile.Write(ref awaitingGetResult, 1);
+                    _ = Interlocked.CompareExchange(ref owner.lifecycleState, STATE_AWAITING_GET_RESULT, STATE_PENDING);
                     core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
                     core.SetException(exception);
                 }
@@ -774,7 +777,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     if (releaseGate)
                     {
                         Volatile.Write(ref inFlight, 0);
-                        Volatile.Write(ref owner.lifecycleState, STATE_IDLE);
+                        _ = Interlocked.CompareExchange(ref owner.lifecycleState, STATE_IDLE, STATE_AWAITING_GET_RESULT);
                     }
                 }
             }
@@ -797,15 +800,32 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             return scope.Result;
         }
 
+        private static int TryTransitionToDisposed(ref int lifecycleState)
+        {
+            while (true)
+            {
+                int state = Volatile.Read(ref lifecycleState);
+                if (state is not (STATE_IDLE or STATE_AWAITING_GET_RESULT))
+                {
+                    return state;
+                }
+
+                if (Interlocked.CompareExchange(ref lifecycleState, STATE_DISPOSED, state) == state)
+                {
+                    return state;
+                }
+            }
+        }
+
         private ValueTask DisposeCore()
         {
-            int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_DISPOSED, STATE_IDLE);
+            int prevLifecycle = TryTransitionToDisposed(ref lifecycleState);
             if (prevLifecycle == STATE_DISPOSED)
             {
                 return default;
             }
 
-            if (prevLifecycle != STATE_IDLE)
+            if (prevLifecycle is not (STATE_IDLE or STATE_AWAITING_GET_RESULT))
             {
                 return ValueTask.FromException(
                     new NotSupportedException("Cannot dispose an async enumerator while MoveNextAsync is still in progress."));

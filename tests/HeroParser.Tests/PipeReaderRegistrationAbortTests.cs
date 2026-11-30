@@ -3714,4 +3714,294 @@ public class PipeReaderRegistrationAbortTests
             base.Dispose(disposing);
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_StreamDisposalCompletesAbandonedRead_DrainsAndReturnsBuffersOnFirstDispose()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        FieldInfo? csvBufferField = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwCharBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwByteBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("byteBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(csvBufferField);
+        Assert.NotNull(fwCharBufferField);
+        Assert.NotNull(fwByteBufferField);
+
+        // 1. CsvAsyncStreamReader (leaveOpen: false)
+        {
+            var stream = new CompletesPendingReadOnStreamDisposeStream("a,b\n"u8.ToArray());
+            var csv = new HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader(
+                stream,
+                new CsvReadOptions(),
+                leaveOpen: false,
+                initialBufferSize: 4096);
+            Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(1, stream.GetResultCalls);
+            Assert.Null(csvBufferField.GetValue(csv));
+        }
+
+        // 2. FixedWidthAsyncStreamReader across RawByteReadSource (empty initial chunk) and SteadyStateRefillSource,
+        // tested with both sync Dispose() and async DisposeAsync().
+        foreach (bool useRawBytePath in new[] { true, false })
+        {
+            foreach (bool useAsyncDispose in new[] { false, true })
+            {
+                byte[] firstChunk = useRawBytePath ? [] : "ROW1\n"u8.ToArray();
+                var stream = new CompletesPendingReadOnStreamDisposeStream(firstChunk);
+                var fw = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(
+                    stream,
+                    new FixedWidthReadOptions { HasHeaderRow = false },
+                    Encoding.UTF8,
+                    leaveOpen: false,
+                    initialBufferSize: 4096);
+
+                if (!useRawBytePath)
+                {
+                    Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                }
+
+                await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                if (useAsyncDispose)
+                {
+                    await fw.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                }
+                else
+                {
+                    fw.Dispose();
+                }
+
+                Assert.Equal(1, stream.GetResultCalls);
+                Assert.Null(fwCharBufferField.GetValue(fw));
+                Assert.Null(fwByteBufferField.GetValue(fw));
+            }
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeAndStreamReaders_DiscardedCompletedMoveNext_AllowsDisposeAndReleasesPipeAndBuffers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        FieldInfo? csvBufferField = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwCharBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwByteBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("byteBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(csvBufferField);
+        Assert.NotNull(fwCharBufferField);
+        Assert.NotNull(fwByteBufferField);
+
+        // Pipe readers: discard a completed suspended MoveNextAsync while a PipeWriter is backpressured, then DisposeAsync.
+        await AssertPipeDiscardCompletedThenDisposeAsync(
+            Encoding.UTF8.GetBytes("a,b," + new string('x', 24) + "\n"),
+            completesPipeOnDispose: true,
+            p =>
+            {
+                var reader = Csv.CreatePipeSequenceReader(p, new CsvReadOptions());
+                return (reader, token => reader.MoveNextAsync(token));
+            },
+            ct);
+
+        await AssertPipeDiscardCompletedThenDisposeAsync(
+            Encoding.UTF8.GetBytes("a,b," + new string('x', 24) + "\n"),
+            completesPipeOnDispose: true,
+            p =>
+            {
+                var enumerator = Csv.ReadFromPipeReaderAsync(p, new CsvReadOptions(), ct).GetAsyncEnumerator(ct);
+                ValueTask<bool> MoveNext(CancellationToken _) => enumerator.MoveNextAsync();
+                return (enumerator, MoveNext);
+            },
+            ct);
+
+        await AssertPipeDiscardCompletedThenDisposeAsync(
+            Encoding.UTF8.GetBytes(new string('x', 30) + "\n"),
+            completesPipeOnDispose: true,
+            p =>
+            {
+                var enumerator = FixedWidth.ReadFromPipeReaderAsync(p, new FixedWidthReadOptions { HasHeaderRow = false }, ct).GetAsyncEnumerator(ct);
+                ValueTask<bool> MoveNext(CancellationToken _) => enumerator.MoveNextAsync();
+                return (enumerator, MoveNext);
+            },
+            ct);
+
+        await AssertPipeDiscardCompletedThenDisposeAsync(
+            Encoding.UTF8.GetBytes("{\"k\":\"" + new string('x', 20) + "\"}\n"),
+            completesPipeOnDispose: false,
+            p =>
+            {
+                var enumerator = Jsonl.ReadLinesAsync(p, cancellationToken: ct).GetAsyncEnumerator(ct);
+                ValueTask<bool> MoveNext(CancellationToken _) => enumerator.MoveNextAsync();
+                return (enumerator, MoveNext);
+            },
+            ct);
+
+        // Stream readers: discard completed suspended MoveNextAsync, then DisposeAsync must return pooled buffers immediately.
+        {
+            await using var stream = new ManualAsyncStream("a,b\n"u8.ToArray(), "c,d\n"u8.ToArray());
+            var csv = HeroParser.Csv.CreateAsyncStreamReader(stream, new CsvReadOptions(), leaveOpen: true);
+            Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            ValueTask<bool> pending = csv.MoveNextAsync(ct);
+            Assert.False(pending.IsCompleted);
+            stream.CompletePendingRead();
+
+            await WaitUntilValueTaskCompletedAsync(pending, ct);
+            await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Null(csvBufferField.GetValue(csv));
+        }
+
+        {
+            await using var stream = new ManualAsyncStream("ROW1\n"u8.ToArray(), "ROW2\n"u8.ToArray());
+            var fw = FixedWidth.CreateAsyncStreamReader(stream, new FixedWidthReadOptions { HasHeaderRow = false }, Encoding.UTF8, leaveOpen: true);
+            Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            ValueTask<bool> pending = fw.MoveNextAsync(ct);
+            Assert.False(pending.IsCompleted);
+            stream.CompletePendingRead();
+
+            await WaitUntilValueTaskCompletedAsync(pending, ct);
+            await fw.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Null(fwCharBufferField.GetValue(fw));
+            Assert.Null(fwByteBufferField.GetValue(fw));
+        }
+
+        static async Task AssertPipeDiscardCompletedThenDisposeAsync(
+            byte[] rowPayload,
+            bool completesPipeOnDispose,
+            Func<PipeReader, (IAsyncDisposable Reader, Func<CancellationToken, ValueTask<bool>> MoveNext)> create,
+            CancellationToken token)
+        {
+            var pipe = new Pipe(new PipeOptions(
+                pauseWriterThreshold: 16,
+                resumeWriterThreshold: 8,
+                readerScheduler: PipeScheduler.Inline,
+                writerScheduler: PipeScheduler.Inline,
+                useSynchronizationContext: false));
+            var (reader, moveNext) = create(pipe.Reader);
+
+            ValueTask<bool> pending = moveNext(token);
+            Assert.False(pending.IsCompleted);
+
+            ValueTask<FlushResult> write1 = pipe.Writer.WriteAsync(rowPayload, token);
+            await WaitUntilValueTaskCompletedAsync(pending, token);
+
+            // Second write ensures backpressure; if DisposeAsync fails to complete the pipe, this stays blocked.
+            ValueTask<FlushResult> blockedWrite = write1.IsCompleted
+                ? pipe.Writer.WriteAsync(new byte[32], token)
+                : write1;
+
+            // Premature MoveNextAsync before GetResult must still be rejected.
+            await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                await moveNext(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+
+            // Disposing without calling GetResult on 'pending' must succeed and unblock completed-on-dispose writers.
+            await reader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            if (completesPipeOnDispose)
+            {
+                await blockedWrite.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            }
+            else
+            {
+                await pipe.Reader.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                await blockedWrite.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+            }
+
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+        }
+
+        static async Task WaitUntilValueTaskCompletedAsync(ValueTask<bool> valueTask, CancellationToken token)
+        {
+            using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            waitCts.CancelAfter(TimeSpan.FromSeconds(5));
+            while (!valueTask.IsCompleted)
+            {
+                waitCts.Token.ThrowIfCancellationRequested();
+                await Task.Yield();
+            }
+        }
+    }
+
+    private sealed class CompletesPendingReadOnStreamDisposeStream(byte[] firstChunk) : Stream, IValueTaskSource<int>
+    {
+        private int reads;
+        private int disposed;
+        private int getResultCalls;
+        private ManualResetValueTaskSourceCore<int> core;
+
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1 && firstChunk.Length > 0)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            if ((firstChunk.Length == 0 && call == 1) || (firstChunk.Length > 0 && call == 2))
+            {
+                core.Reset();
+                return new ValueTask<int>(this, core.Version);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public int GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("reg-fault");
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && Interlocked.Exchange(ref disposed, 1) == 0)
+            {
+                core.SetResult(0);
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override ValueTask DisposeAsync()
+        {
+            Dispose(true);
+            return ValueTask.CompletedTask;
+        }
+    }
 }

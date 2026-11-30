@@ -495,17 +495,29 @@ public static partial class FixedWidth
         encoding ??= Encoding.UTF8;
         culture ??= CultureInfo.InvariantCulture;
 
-        var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
-        await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
-        await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
-            sequenceReader,
-            options,
-            encoding,
-            culture,
-            onError,
-            cancellationToken: cancellationToken).ConfigureAwait(false))
+        bool readerOwnershipTransferred = false;
+        try
         {
-            yield return record;
+            var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
+            readerOwnershipTransferred = true;
+            await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
+            await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
+                sequenceReader,
+                options,
+                encoding,
+                culture,
+                onError,
+                cancellationToken: cancellationToken).ConfigureAwait(false))
+            {
+                yield return record;
+            }
+        }
+        finally
+        {
+            if (!readerOwnershipTransferred)
+            {
+                await reader.CompleteAsync().ConfigureAwait(false);
+            }
         }
     }
 

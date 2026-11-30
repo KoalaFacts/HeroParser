@@ -663,6 +663,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             int prevLifecycle = TryTransitionToDisposed(ref lifecycleState);
             if (prevLifecycle == STATE_DISPOSED)
             {
+                DrainAbandonedPendingReadIfCompleted();
+                if (asyncState is { AbandonedPendingRead: { } stillAbandoned } &&
+                    !stillAbandoned.TryWaitForInFlightAdvance(out Task? inFlightDrainTask))
+                {
+                    return WaitForActiveDrainOnDisposeAsync(this, inFlightDrainTask!);
+                }
+
                 return default;
             }
 

@@ -334,7 +334,17 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private static byte[]? ResolveConfiguredBom(Encoding encoding, bool isUtf8, out bool hasUtf8Preamble)
     {
-        ReadOnlySpan<byte> preamble = encoding.Preamble;
+        ReadOnlySpan<byte> preamble;
+        try
+        {
+            preamble = encoding.Preamble;
+        }
+        catch (NotSupportedException)
+        {
+            hasUtf8Preamble = false;
+            preamble = default;
+        }
+
         ReadOnlySpan<byte> utf8Bom = [0xEF, 0xBB, 0xBF];
         if (preamble.SequenceEqual(utf8Bom))
         {
@@ -1407,6 +1417,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         int prevLifecycle = TryTransitionToDisposed(ref lifecycleState);
         if (prevLifecycle == STATE_DISPOSED)
         {
+            if (auxState is { AbandonedPendingRead: not null })
+            {
+                var redrainScope = new RedrainDisposedScope(this);
+                var redrainBuilder = AsyncValueTaskMethodBuilder.Create();
+                redrainBuilder.Start(ref redrainScope);
+                return redrainScope.Result;
+            }
+
             return default;
         }
 
@@ -1568,11 +1586,34 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         releaseFailure?.Throw();
     }
 
+    private ValueTask RedrainOnRepeatDisposeCore()
+    {
+        DrainAbandonedPendingReadIfCompleted();
+        if (auxState is { AbandonedPendingRead: { } abandoned } &&
+            !abandoned.TryPrepareForDispose(out Task? activeDrainTask))
+        {
+            return WaitForActiveDrainAsync(activeDrainTask!);
+        }
+
+        return default;
+    }
+
+    private static async ValueTask WaitForActiveDrainAsync(Task activeDrainTask)
+        => await activeDrainTask.ConfigureAwait(false);
+
     private struct DisposeScope(FixedWidthPipeSequenceReader owner) : IAsyncStateMachine
     {
         public ValueTask Result;
 
         public void MoveNext() => Result = owner.DisposeCore();
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+
+    private struct RedrainDisposedScope(FixedWidthPipeSequenceReader owner) : IAsyncStateMachine
+    {
+        public ValueTask Result;
+
+        public void MoveNext() => Result = owner.RedrainOnRepeatDisposeCore();
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
@@ -1613,6 +1654,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private bool CanUseBufferedFastPath()
     {
         if (!HasBufferedRead || !BufferedIsTrustedMemory)
+        {
+            return false;
+        }
+
+        if (auxState is { DecodeCommentFallback: true } && !Utf8BomDetected)
         {
             return false;
         }

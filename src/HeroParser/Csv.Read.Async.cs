@@ -146,6 +146,7 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
         private ICsvSourceBinder<byte, T>? binder;
         private byte[]? scratchBuffer;
         private bool completed;
+        private bool pipeCompleted;
         private int dataRowCount;
 
         public Enumerator(
@@ -234,8 +235,14 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
         {
             if (pipeReader is not null)
             {
+                pipeCompleted = true;
                 await pipeReader.DisposeAsync().ConfigureAwait(false);
                 pipeReader = null;
+            }
+            else if (!pipeCompleted)
+            {
+                pipeCompleted = true;
+                await reader.CompleteAsync().ConfigureAwait(false);
             }
 
             if (scratchBuffer is not null)

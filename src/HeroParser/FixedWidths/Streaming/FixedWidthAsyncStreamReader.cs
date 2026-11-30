@@ -114,8 +114,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         // so constructor failures never leak pooled buffers and fragmented reads avoid per-chunk allocations.
         activeEncoding = encoding;
         decoder = encoding.GetDecoder();
-        var preambleSpan = encoding.Preamble;
-        configuredPreamble = preambleSpan.IsEmpty ? [] : preambleSpan.ToArray();
+        try
+        {
+            var preambleSpan = encoding.Preamble;
+            configuredPreamble = preambleSpan.IsEmpty ? [] : preambleSpan.ToArray();
+        }
+        catch (NotSupportedException)
+        {
+            configuredPreamble = [];
+        }
         // Use shared pools for better memory efficiency - arrays are always cleared on return.
         charPool = ArrayPool<char>.Shared;
         bytePool = ArrayPool<byte>.Shared;
@@ -259,9 +266,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     continue;
                 }
 
-                SteadyStateRefillSource source = steadyRefillSource is { CanReuse: true } reusable
-                    ? reusable
-                    : (steadyRefillSource = new SteadyStateRefillSource(this));
+                SteadyStateRefillSource source;
+                if (Volatile.Read(ref steadyRefillSource) is { CanReuse: true } reusable)
+                {
+                    source = reusable;
+                }
+                else
+                {
+                    source = new SteadyStateRefillSource(this);
+                    Volatile.Write(ref steadyRefillSource, source);
+                }
                 handedOff = true;
                 return source.Start(pendingRead, cancellationToken);
             }
@@ -1608,9 +1622,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             readTask = CountingReadStream.BridgePendingFileStreamReadAsync(readTask);
         }
 
-        RawByteReadSource source = rawReadSource is { CanReuse: true } reusable
-            ? reusable
-            : (rawReadSource = new RawByteReadSource(this));
+        RawByteReadSource source;
+        if (Volatile.Read(ref rawReadSource) is { CanReuse: true } reusable)
+        {
+            source = reusable;
+        }
+        else
+        {
+            source = new RawByteReadSource(this);
+            Volatile.Write(ref rawReadSource, source);
+        }
         int asyncRead = await source.Start(readTask, destinationOffset).ConfigureAwait(false);
         ThrowIfDisposed();
         countingStream.TrackBytesRead(asyncRead);
@@ -1922,7 +1943,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private void DisposeCore()
     {
         if (!TryBeginDispose())
+        {
+            Volatile.Read(ref rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
+            Volatile.Read(ref steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
             return;
+        }
 
         try
         {
@@ -1930,8 +1955,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
         finally
         {
-            rawReadSource?.TryDrainAbandonedRead();
-            steadyRefillSource?.TryDrainAbandonedRead();
+            Volatile.Read(ref rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
+            Volatile.Read(ref steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
         }
     }
 
@@ -1953,7 +1978,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private ValueTask DisposeAsyncCore()
     {
         if (!TryBeginDispose())
+        {
+            Volatile.Read(ref rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
+            Volatile.Read(ref steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
             return ValueTask.CompletedTask;
+        }
 
         ValueTask disposeTask;
         try
@@ -1962,19 +1991,27 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
         catch
         {
-            rawReadSource?.TryDrainAbandonedRead();
-            steadyRefillSource?.TryDrainAbandonedRead();
+            Volatile.Read(ref rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
+            Volatile.Read(ref steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
             throw;
         }
 
-        if (!disposeTask.IsCompletedSuccessfully)
+        if (disposeTask.IsCompletedSuccessfully)
         {
-            return DisposeStreamSlowAsync(this, disposeTask);
+            try
+            {
+                disposeTask.GetAwaiter().GetResult();
+            }
+            finally
+            {
+                Volatile.Read(ref rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
+                Volatile.Read(ref steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
+            }
+
+            return ValueTask.CompletedTask;
         }
 
-        rawReadSource?.TryDrainAbandonedRead();
-        steadyRefillSource?.TryDrainAbandonedRead();
-        return ValueTask.CompletedTask;
+        return DisposeStreamSlowAsync(this, disposeTask);
     }
 
     private static async ValueTask DisposeStreamSlowAsync(FixedWidthAsyncStreamReader owner, ValueTask disposeTask)
@@ -1985,8 +2022,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         }
         finally
         {
-            owner.rawReadSource?.TryDrainAbandonedRead();
-            owner.steadyRefillSource?.TryDrainAbandonedRead();
+            Volatile.Read(ref owner.rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
+            Volatile.Read(ref owner.steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
         }
     }
 
@@ -2006,8 +2043,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private void EnterActiveOperation()
     {
-        rawReadSource?.TryDrainAbandonedRead();
-        steadyRefillSource?.TryDrainAbandonedRead();
+        Volatile.Read(ref rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
+        Volatile.Read(ref steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
         while (true)
         {
             int state = Volatile.Read(ref leaseState);
@@ -2064,8 +2101,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private bool TryBeginDispose()
     {
-        rawReadSource?.TryDrainAbandonedRead();
-        steadyRefillSource?.TryDrainAbandonedRead();
+        Volatile.Read(ref rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
+        Volatile.Read(ref steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
         while (true)
         {
             int state = Volatile.Read(ref leaseState);
@@ -2084,6 +2121,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     ReturnAllPooledBuffers();
                 }
 
+                Volatile.Read(ref rawReadSource)?.StartFallbackDrainPollIfNeeded();
+                Volatile.Read(ref steadyRefillSource)?.StartFallbackDrainPollIfNeeded();
                 return true;
             }
         }
@@ -2156,6 +2195,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private const int HANDOFF_ABORT_DELAYED_DRAIN = 7;
         private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 8;
         private const int HANDOFF_ABORTED = 9;
+        private const int HANDOFF_ABORT_COMPLETING_DRAIN = 10;
 
         [ThreadStatic]
         private static CallbackOutcome threadCallbackOutcome;
@@ -2165,6 +2205,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             ((RawByteReadSource)state!).OnReadCompletedCore(out CallbackOutcome outcome);
             threadCallbackOutcome = outcome;
         };
+
+        private static readonly ConditionalWeakTable<Stream, List<object>> unsubscribedAbandonedReads = [];
 
         private readonly FixedWidthAsyncStreamReader owner;
         private readonly Action onReadCompleted;
@@ -2179,6 +2221,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private Exception? abortedException;
         private bool retired;
         private int awaitingLeaseRelease;
+        private int fallbackPollNeeded;
+        private int fallbackPollStarted;
+        private int drainThreadId;
         private long publishingState;
         private int publishEpoch;
 
@@ -2209,6 +2254,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             callbackExecutionContext = null;
             abortedException = null;
             registeringThreadId = 0;
+            fallbackPollNeeded = 0;
+            fallbackPollStarted = 0;
+            drainThreadId = 0;
             Volatile.Write(ref handoffState, HANDOFF_NONE);
             short token = core.Version;
 
@@ -2256,6 +2304,48 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 DrainCompletedAwaiter();
                 return true;
             }
+        }
+
+        public void DrainOrWaitCompletedAbandonedRead()
+        {
+            _ = TryDrainAbandonedRead();
+            if (Volatile.Read(ref handoffState) != HANDOFF_ABORT_COMPLETING_DRAIN ||
+                Volatile.Read(ref drainThreadId) == Environment.CurrentManagedThreadId)
+            {
+                return;
+            }
+
+            SpinWait spinner = default;
+            while (Volatile.Read(ref handoffState) == HANDOFF_ABORT_COMPLETING_DRAIN)
+            {
+                if (Volatile.Read(ref drainThreadId) == Environment.CurrentManagedThreadId)
+                {
+                    return;
+                }
+
+                spinner.SpinOnce();
+            }
+        }
+
+        public void StartFallbackDrainPollIfNeeded()
+        {
+            if (Volatile.Read(ref fallbackPollNeeded) == 0 ||
+                Volatile.Read(ref handoffState) == HANDOFF_ABORTED)
+            {
+                return;
+            }
+
+            if (TryDrainAbandonedRead() || Volatile.Read(ref handoffState) == HANDOFF_ABORTED)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref fallbackPollStarted, 1, 0) != 0)
+            {
+                return;
+            }
+
+            StartFallbackDrainPoll();
         }
 
         private bool TryRegisterAwaiter(out int result, out Exception? exception, out bool releaseLease)
@@ -2472,6 +2562,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void DrainCompletedAwaiter()
         {
+            Volatile.Write(ref drainThreadId, Environment.CurrentManagedThreadId);
+            Volatile.Write(ref handoffState, HANDOFF_ABORT_COMPLETING_DRAIN);
             var scope = new DrainScope(this);
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.Start(ref scope);
@@ -2498,8 +2590,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
                 finally
                 {
-                    Volatile.Write(ref source.handoffState, HANDOFF_ABORTED);
-                    source.owner.ExitActiveOperation();
+                    source.UntrackUnsubscribedAbandonedRead();
+                    try
+                    {
+                        source.owner.ExitActiveOperation();
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref source.drainThreadId, 0);
+                        Volatile.Write(ref source.handoffState, HANDOFF_ABORTED);
+                    }
                 }
             }
 
@@ -2515,13 +2615,24 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return;
             }
 
+            bool bothRegistrationsFailed = false;
             try
             {
                 readAwaiter.UnsafeOnCompleted(onReadCompleted);
             }
             catch (Exception reregisterEx) when (reregisterEx is not StackOverflowException)
             {
-                // Initial OnCompleted may have already registered a single-shot continuation.
+                if (!readAwaiter.IsCompleted)
+                {
+                    try
+                    {
+                        readAwaiter.OnCompleted(onReadCompleted);
+                    }
+                    catch (Exception fallbackEx) when (fallbackEx is not StackOverflowException)
+                    {
+                        bothRegistrationsFailed = true;
+                    }
+                }
             }
 
             if (readAwaiter.IsCompleted)
@@ -2540,6 +2651,96 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
 
                 Volatile.Write(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN);
+            }
+
+            if (TryDrainAbandonedRead())
+            {
+                return;
+            }
+
+            if (bothRegistrationsFailed)
+            {
+                _ = Interlocked.Exchange(ref fallbackPollNeeded, 1);
+                if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) != 0)
+                {
+                    StartFallbackDrainPollIfNeeded();
+                }
+            }
+        }
+
+        private void TrackUnsubscribedAbandonedRead()
+        {
+            List<object> bucket = unsubscribedAbandonedReads.GetOrCreateValue(owner.countingStream.InnerStream);
+            lock (bucket)
+            {
+                if (!bucket.Contains(this))
+                {
+                    bucket.Add(this);
+                }
+            }
+        }
+
+        private void UntrackUnsubscribedAbandonedRead()
+        {
+            if (unsubscribedAbandonedReads.TryGetValue(owner.countingStream.InnerStream, out List<object>? bucket))
+            {
+                lock (bucket)
+                {
+                    _ = bucket.Remove(this);
+                }
+            }
+        }
+
+        private void StartFallbackDrainPoll()
+        {
+            TrackUnsubscribedAbandonedRead();
+            if (Volatile.Read(ref handoffState) == HANDOFF_ABORTED || TryDrainAbandonedRead())
+            {
+                UntrackUnsubscribedAbandonedRead();
+                return;
+            }
+
+            var weakSelf = new WeakReference<RawByteReadSource>(this);
+            if (ExecutionContext.IsFlowSuppressed())
+            {
+                _ = PollUnsubscribedReadAsync(weakSelf);
+                return;
+            }
+
+            using (ExecutionContext.SuppressFlow())
+            {
+                _ = PollUnsubscribedReadAsync(weakSelf);
+            }
+        }
+
+        private static bool PollFallbackStep(WeakReference<RawByteReadSource> weakSelf)
+        {
+            if (!weakSelf.TryGetTarget(out RawByteReadSource? self))
+            {
+                return true;
+            }
+
+            if (Volatile.Read(ref self.handoffState) == HANDOFF_ABORTED || self.TryDrainAbandonedRead())
+            {
+                self.UntrackUnsubscribedAbandonedRead();
+                return true;
+            }
+
+            return false;
+        }
+
+        private static async Task PollUnsubscribedReadAsync(WeakReference<RawByteReadSource> weakSelf)
+        {
+            for (int attempt = 0; !PollFallbackStep(weakSelf); attempt++)
+            {
+                if (attempt < 16)
+                {
+                    await Task.Yield();
+                }
+                else
+                {
+                    await Task.Delay(attempt < 64 ? 1 : 10).ConfigureAwait(false);
+                }
             }
         }
 
@@ -2657,6 +2858,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 9;
         private const int HANDOFF_ABORTED = 10;
         private const int HANDOFF_CAP_FALLBACK = 11;
+        private const int HANDOFF_ABORT_COMPLETING_DRAIN = 12;
 
         [ThreadStatic]
         private static CallbackOutcome threadCallbackOutcome;
@@ -2681,6 +2883,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             _ = self.CompleteAfterCapFallbackAsync(capToken);
         };
 
+        private static readonly ConditionalWeakTable<Stream, List<object>> unsubscribedAbandonedReads = [];
+
         private readonly FixedWidthAsyncStreamReader owner;
         private readonly Action onReadCompleted;
         private ManualResetValueTaskSourceCore<bool> core;
@@ -2700,6 +2904,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private Exception? abortedException;
         private bool retired;
         private int awaitingLeaseRelease;
+        private int fallbackPollNeeded;
+        private int fallbackPollStarted;
+        private int drainThreadId;
         private long publishingState;
         private int publishEpoch;
 
@@ -2734,6 +2941,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             pendingCapToken = default;
             abortedException = null;
             registeringThreadId = 0;
+            fallbackPollNeeded = 0;
+            fallbackPollStarted = 0;
+            drainThreadId = 0;
             Volatile.Write(ref handoffState, HANDOFF_NONE);
             short token = core.Version;
 
@@ -2781,6 +2991,48 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 DrainCompletedAwaiter();
                 return true;
             }
+        }
+
+        public void DrainOrWaitCompletedAbandonedRead()
+        {
+            _ = TryDrainAbandonedRead();
+            if (Volatile.Read(ref handoffState) != HANDOFF_ABORT_COMPLETING_DRAIN ||
+                Volatile.Read(ref drainThreadId) == Environment.CurrentManagedThreadId)
+            {
+                return;
+            }
+
+            SpinWait spinner = default;
+            while (Volatile.Read(ref handoffState) == HANDOFF_ABORT_COMPLETING_DRAIN)
+            {
+                if (Volatile.Read(ref drainThreadId) == Environment.CurrentManagedThreadId)
+                {
+                    return;
+                }
+
+                spinner.SpinOnce();
+            }
+        }
+
+        public void StartFallbackDrainPollIfNeeded()
+        {
+            if (Volatile.Read(ref fallbackPollNeeded) == 0 ||
+                Volatile.Read(ref handoffState) == HANDOFF_ABORTED)
+            {
+                return;
+            }
+
+            if (TryDrainAbandonedRead() || Volatile.Read(ref handoffState) == HANDOFF_ABORTED)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref fallbackPollStarted, 1, 0) != 0)
+            {
+                return;
+            }
+
+            StartFallbackDrainPoll();
         }
 
         private bool TryRegisterAwaiterLoop(out bool result, out Exception? exception, out bool releaseLease)
@@ -3140,6 +3392,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void DrainCompletedAwaiter()
         {
+            Volatile.Write(ref drainThreadId, Environment.CurrentManagedThreadId);
+            Volatile.Write(ref handoffState, HANDOFF_ABORT_COMPLETING_DRAIN);
             var scope = new DrainScope(this);
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.Start(ref scope);
@@ -3166,8 +3420,16 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
                 finally
                 {
-                    Volatile.Write(ref source.handoffState, HANDOFF_ABORTED);
-                    source.owner.ExitActiveOperation();
+                    source.UntrackUnsubscribedAbandonedRead();
+                    try
+                    {
+                        source.owner.ExitActiveOperation();
+                    }
+                    finally
+                    {
+                        Volatile.Write(ref source.drainThreadId, 0);
+                        Volatile.Write(ref source.handoffState, HANDOFF_ABORTED);
+                    }
                 }
             }
 
@@ -3183,13 +3445,24 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return;
             }
 
+            bool bothRegistrationsFailed = false;
             try
             {
                 readAwaiter.UnsafeOnCompleted(onReadCompleted);
             }
             catch (Exception reregisterEx) when (reregisterEx is not StackOverflowException)
             {
-                // Initial OnCompleted may have already registered a single-shot continuation.
+                if (!readAwaiter.IsCompleted)
+                {
+                    try
+                    {
+                        readAwaiter.OnCompleted(onReadCompleted);
+                    }
+                    catch (Exception fallbackEx) when (fallbackEx is not StackOverflowException)
+                    {
+                        bothRegistrationsFailed = true;
+                    }
+                }
             }
 
             if (readAwaiter.IsCompleted)
@@ -3208,6 +3481,96 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
 
                 Volatile.Write(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN);
+            }
+
+            if (TryDrainAbandonedRead())
+            {
+                return;
+            }
+
+            if (bothRegistrationsFailed)
+            {
+                _ = Interlocked.Exchange(ref fallbackPollNeeded, 1);
+                if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) != 0)
+                {
+                    StartFallbackDrainPollIfNeeded();
+                }
+            }
+        }
+
+        private void TrackUnsubscribedAbandonedRead()
+        {
+            List<object> bucket = unsubscribedAbandonedReads.GetOrCreateValue(owner.countingStream.InnerStream);
+            lock (bucket)
+            {
+                if (!bucket.Contains(this))
+                {
+                    bucket.Add(this);
+                }
+            }
+        }
+
+        private void UntrackUnsubscribedAbandonedRead()
+        {
+            if (unsubscribedAbandonedReads.TryGetValue(owner.countingStream.InnerStream, out List<object>? bucket))
+            {
+                lock (bucket)
+                {
+                    _ = bucket.Remove(this);
+                }
+            }
+        }
+
+        private void StartFallbackDrainPoll()
+        {
+            TrackUnsubscribedAbandonedRead();
+            if (Volatile.Read(ref handoffState) == HANDOFF_ABORTED || TryDrainAbandonedRead())
+            {
+                UntrackUnsubscribedAbandonedRead();
+                return;
+            }
+
+            var weakSelf = new WeakReference<SteadyStateRefillSource>(this);
+            if (ExecutionContext.IsFlowSuppressed())
+            {
+                _ = PollUnsubscribedReadAsync(weakSelf);
+                return;
+            }
+
+            using (ExecutionContext.SuppressFlow())
+            {
+                _ = PollUnsubscribedReadAsync(weakSelf);
+            }
+        }
+
+        private static bool PollFallbackStep(WeakReference<SteadyStateRefillSource> weakSelf)
+        {
+            if (!weakSelf.TryGetTarget(out SteadyStateRefillSource? self))
+            {
+                return true;
+            }
+
+            if (Volatile.Read(ref self.handoffState) == HANDOFF_ABORTED || self.TryDrainAbandonedRead())
+            {
+                self.UntrackUnsubscribedAbandonedRead();
+                return true;
+            }
+
+            return false;
+        }
+
+        private static async Task PollUnsubscribedReadAsync(WeakReference<SteadyStateRefillSource> weakSelf)
+        {
+            for (int attempt = 0; !PollFallbackStep(weakSelf); attempt++)
+            {
+                if (attempt < 16)
+                {
+                    await Task.Yield();
+                }
+                else
+                {
+                    await Task.Delay(attempt < 64 ? 1 : 10).ConfigureAwait(false);
+                }
             }
         }
 

@@ -2266,4 +2266,221 @@ public class PipeReaderContextAndSchedulingTests
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => throw new InvalidOperationException("register-fault");
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task StreamReaders_CompletedIValueTaskSourceDispose_ConsumesResultAndIsolatesContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?>();
+        var priorSync = SynchronizationContext.Current;
+        var origSync = new SynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(origSync);
+        try
+        {
+            ambient.Value = "caller-csv-dispose";
+            await using (var csvStream = new CompletedIValueTaskSourceDisposeStream("a,b\n"u8.ToArray(), ambient))
+            {
+                var csv = Csv.CreateAsyncStreamReader(csvStream, new CsvReadOptions(), leaveOpen: false);
+                Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                Assert.True(csvStream.DisposeCalled);
+                Assert.Equal(1, csvStream.GetResultCalls);
+                Assert.Equal("caller-csv-dispose", ambient.Value);
+                Assert.Same(origSync, SynchronizationContext.Current);
+            }
+
+            SynchronizationContext.SetSynchronizationContext(origSync);
+            ambient.Value = "caller-fw-dispose";
+            await using var fwStream = new CompletedIValueTaskSourceDisposeStream("ROW1\n"u8.ToArray(), ambient);
+            var fw = FixedWidth.CreateAsyncStreamReader(fwStream, new FixedWidthReadOptions { HasHeaderRow = false }, Encoding.UTF8, leaveOpen: false);
+            Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            await fw.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.True(fwStream.DisposeCalled);
+            Assert.Equal(1, fwStream.GetResultCalls);
+            Assert.Equal("caller-fw-dispose", ambient.Value);
+            Assert.Same(origSync, SynchronizationContext.Current);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(priorSync);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_BufferedCommentDecoder_IsolatesCallerAndSetterContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?>();
+        var priorSync = SynchronizationContext.Current;
+        var origSync = new SynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(origSync);
+        try
+        {
+            byte[] payload = [(byte)'A', (byte)'B', (byte)'\n', 0x80, (byte)'c', (byte)'m', (byte)'\n', (byte)'C', (byte)'D', (byte)'\n'];
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(payload, ct);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            ambient.Value = "caller-comment";
+            var observedInSetter = new List<string?>();
+            var values = new List<string>();
+            await using var enumerator = FixedWidth.Read<ContextCheckingRecord>()
+                .WithEncoding(new AmbientMutatingCommentFallbackEncoding(ambient))
+                .WithCommentCharacter('§')
+                .Map(x => x.Name, f => f.Start(0).Length(2))
+                .FromPipeReaderAsync(pipe.Reader, ct)
+                .GetAsyncEnumerator(ct);
+
+            ContextCheckingRecord.ObservedAmbient = value => observedInSetter.Add(ambient.Value);
+            try
+            {
+                while (await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct))
+                {
+                    Assert.Equal("caller-comment", ambient.Value);
+                    Assert.Same(origSync, SynchronizationContext.Current);
+                    values.Add(enumerator.Current.Name);
+                }
+            }
+            finally
+            {
+                ContextCheckingRecord.ObservedAmbient = null;
+            }
+
+            Assert.Equal(["AB", "CD"], values);
+            Assert.Equal(["caller-comment", "caller-comment"], observedInSetter);
+            Assert.Equal("caller-comment", ambient.Value);
+            Assert.Same(origSync, SynchronizationContext.Current);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(priorSync);
+        }
+    }
+
+    private sealed class ContextCheckingRecord
+    {
+        internal static Action<string>? ObservedAmbient;
+
+        public string Name
+        {
+            get;
+            set
+            {
+                ObservedAmbient?.Invoke(value);
+                field = value;
+            }
+        } = string.Empty;
+    }
+
+    private sealed class AmbientMutatingCommentFallbackEncoding(AsyncLocal<string?> ambient)
+        : Encoding(codePage: 0, EncoderFallback.ExceptionFallback, new CustomCommentFallback())
+    {
+        public override int GetByteCount(char[] chars, int index, int count) => throw new EncoderFallbackException();
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex) => throw new EncoderFallbackException();
+        public override int GetCharCount(byte[] bytes, int index, int count) => count;
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex) => DecodeBytes(bytes, byteIndex, byteCount, chars, charIndex);
+        public override int GetMaxByteCount(int charCount) => charCount;
+        public override int GetMaxCharCount(int byteCount) => byteCount;
+        public override Decoder GetDecoder() => new MutatingDecoder(ambient);
+
+        private static int DecodeBytes(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+        {
+            for (int i = 0; i < byteCount; i++)
+            {
+                byte b = bytes[byteIndex + i];
+                chars[charIndex + i] = b == 0x80 ? '§' : (char)b;
+            }
+
+            return byteCount;
+        }
+
+        private sealed class MutatingDecoder(AsyncLocal<string?> ambient) : Decoder
+        {
+            public override int GetCharCount(byte[] bytes, int index, int count) => count;
+
+            public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+            {
+                ambient.Value = "mutated-by-comment-decoder";
+                SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+                return DecodeBytes(bytes, byteIndex, byteCount, chars, charIndex);
+            }
+        }
+
+        private sealed class CustomCommentFallback : DecoderFallback
+        {
+            public override int MaxCharCount => 1;
+            public override DecoderFallbackBuffer CreateFallbackBuffer() => throw new NotSupportedException();
+        }
+    }
+
+    private sealed class CompletedIValueTaskSourceDisposeStream(byte[] payload, AsyncLocal<string?> ambient)
+        : Stream, IValueTaskSource
+    {
+        private int offset;
+        private int getResultCalls;
+        private ManualResetValueTaskSourceCore<bool> core;
+
+        public bool DisposeCalled { get; private set; }
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int remaining = payload.Length - offset;
+            if (remaining <= 0)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            int toCopy = Math.Min(remaining, buffer.Length);
+            payload.AsSpan(offset, toCopy).CopyTo(buffer.Span);
+            offset += toCopy;
+            return ValueTask.FromResult(toCopy);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override ValueTask DisposeAsync()
+        {
+            DisposeCalled = true;
+            ambient.Value = "mutated-in-dispose-async";
+            SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+            core.Reset();
+            core.SetResult(true);
+            return new ValueTask(this, core.Version);
+        }
+
+        public void GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            ambient.Value = "mutated-in-dispose-get-result";
+            SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+            _ = core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("Should not register continuation on already-completed DisposeAsync.");
+    }
 }

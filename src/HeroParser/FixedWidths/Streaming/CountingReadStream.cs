@@ -11,6 +11,8 @@ internal sealed class CountingReadStream(Stream inner, FixedWidthReadOptions opt
 
     public long BytesRead { get; private set; }
 
+    internal Stream InnerStream => inner;
+
     public override bool CanRead => inner.CanRead;
     public override bool CanSeek => inner.CanSeek;
     public override bool CanWrite => inner.CanWrite;

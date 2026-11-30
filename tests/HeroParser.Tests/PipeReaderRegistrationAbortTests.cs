@@ -4223,4 +4223,223 @@ public class PipeReaderRegistrationAbortTests
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => throw new InvalidOperationException("reg-fault");
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task JsonlAndStreamReaders_DoubleRegistrationThrowCompletedAfterDispose_DrainsPipeAndReturnsBuffers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        FieldInfo? csvBufferField = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwCharBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwByteBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("byteBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(csvBufferField);
+        Assert.NotNull(fwCharBufferField);
+        Assert.NotNull(fwByteBufferField);
+
+        // 1. JSONL open PipeReader: single DisposeAsync() before late completion still drains via fallback poller.
+        {
+            var pipe = new DeferredDoubleThrowPipeReader([]);
+            var enumerator = Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+            var regEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("reg-fault", regEx.Message);
+
+            await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            pipe.Finish();
+
+            await WaitForConditionAsync(() => pipe.GetResultCalls == 1 && !pipe.HasOutstandingRead, ct);
+            ReadResult next = await pipe.ReadAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.True(next.IsCompleted);
+        }
+
+        // 2. JSONL open PipeReader: repeat DisposeAsync() after late completion drains synchronously.
+        {
+            var pipe = new DeferredDoubleThrowPipeReader([]);
+            var enumerator = Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            pipe.Finish();
+            await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.Equal(1, pipe.GetResultCalls);
+            Assert.False(pipe.HasOutstandingRead);
+        }
+
+        // 3. CSV stream reader with leaveOpen: true returns pooled buffer when pending read completes after DisposeAsync().
+        {
+            await using var csvStream = new DeferredDoubleThrowStream([]);
+            var csv = HeroParser.Csv.CreateAsyncStreamReader(csvStream, new CsvReadOptions(), leaveOpen: true);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.NotNull(csvBufferField.GetValue(csv));
+
+            csvStream.Finish();
+            await WaitForConditionAsync(() => csvStream.GetResultCalls == 1 && csvBufferField.GetValue(csv) is null, ct);
+        }
+
+        // 4. FixedWidth stream reader (both RawByteReadSource and SteadyStateRefillSource) with leaveOpen: true returns pooled buffers.
+        byte[][] fwChunks = [[], "ROW1\n"u8.ToArray()];
+        foreach (byte[] firstChunk in fwChunks)
+        {
+            await using var fwStream = new DeferredDoubleThrowStream(firstChunk);
+            var fw = FixedWidth.CreateAsyncStreamReader(fwStream, new FixedWidthReadOptions { HasHeaderRow = false }, Encoding.UTF8, leaveOpen: true);
+            if (firstChunk.Length > 0)
+            {
+                Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await fw.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.NotNull(fwByteBufferField.GetValue(fw));
+
+            fwStream.Finish();
+            await WaitForConditionAsync(
+                () => fwStream.GetResultCalls == 1 &&
+                      fwCharBufferField.GetValue(fw) is null &&
+                      fwByteBufferField.GetValue(fw) is null,
+                ct);
+        }
+
+        static async Task WaitForConditionAsync(Func<bool> condition, CancellationToken token)
+        {
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            timeoutCts.CancelAfter(TimeSpan.FromSeconds(5));
+            while (!condition())
+            {
+                timeoutCts.Token.ThrowIfCancellationRequested();
+                await Task.Delay(5, timeoutCts.Token);
+            }
+        }
+    }
+
+    private sealed class DeferredDoubleThrowPipeReader(byte[] firstChunk) : PipeReader, IValueTaskSource<ReadResult>
+    {
+        private int reads;
+        private int outstanding;
+        private int getResultCalls;
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+        public bool HasOutstandingRead => Volatile.Read(ref outstanding) != 0;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (Interlocked.Exchange(ref outstanding, 1) != 0)
+            {
+                throw new InvalidOperationException("Prior read has not been advanced.");
+            }
+
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1 && firstChunk.Length > 0)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: false, isCompleted: false));
+            }
+
+            if ((firstChunk.Length == 0 && call == 1) || (firstChunk.Length > 0 && call == 2))
+            {
+                core.Reset();
+                return new ValueTask<ReadResult>(this, core.Version);
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public void Finish() => core.SetResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: true, isCompleted: false));
+
+        public override void AdvanceTo(SequencePosition consumed) => Volatile.Write(ref outstanding, 0);
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => Volatile.Write(ref outstanding, 0);
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        public ReadResult GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("reg-fault");
+    }
+
+    private sealed class DeferredDoubleThrowStream(byte[] firstChunk) : Stream, IValueTaskSource<int>
+    {
+        private int reads;
+        private int finished;
+        private int getResultCalls;
+        private ManualResetValueTaskSourceCore<int> core;
+
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1 && firstChunk.Length > 0)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            if ((firstChunk.Length == 0 && call == 1) || (firstChunk.Length > 0 && call == 2))
+            {
+                core.Reset();
+                return new ValueTask<int>(this, core.Version);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public void Finish()
+        {
+            if (Interlocked.Exchange(ref finished, 1) == 0)
+            {
+                core.SetResult(0);
+            }
+        }
+
+        public int GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("reg-fault");
+    }
 }

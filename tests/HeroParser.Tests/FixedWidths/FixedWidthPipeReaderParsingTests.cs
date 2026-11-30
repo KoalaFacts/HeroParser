@@ -2148,4 +2148,81 @@ public class FixedWidthPipeReaderParsingTests
             public override DecoderFallbackBuffer CreateFallbackBuffer() => throw new NotSupportedException();
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthTypedPipeReaders_DecoderOnlyOrThrowingPreamble_HandlesOrCompletesPipeUnblockingWriter()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Decoder-only UTF-8 whose Preamble throws NotSupportedException still deserializes cleanly.
+        {
+            var pipe1 = new Pipe();
+            await pipe1.Writer.WriteAsync("Al\n"u8.ToArray(), ct);
+            await pipe1.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var staticRecords = new List<string?>();
+            await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                pipe1.Reader,
+                encoding: new DecoderOnlyUtf8Encoding(),
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                staticRecords.Add(record.Name);
+            }
+
+            Assert.Equal(["Al"], staticRecords);
+
+            var pipe2 = new Pipe();
+            await pipe2.Writer.WriteAsync("Bo\n"u8.ToArray(), ct);
+            await pipe2.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var fluentRecords = new List<string?>();
+            await foreach (var record in FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(new DecoderOnlyUtf8Encoding())
+                .FromPipeReaderAsync(pipe2.Reader, ct)
+                .WithCancellation(ct))
+            {
+                fluentRecords.Add(record.Name);
+            }
+
+            Assert.Equal(["Bo"], fluentRecords);
+        }
+
+        // 2. Arbitrary setup error (e.g. InvalidOperationException from Preamble) completes PipeReader on dispose and unblocks writer.
+        foreach (bool useFluent in new[] { false, true })
+        {
+            var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 4, resumeWriterThreshold: 2));
+            ValueTask<FlushResult> writeTask = pipe.Writer.WriteAsync("DATA\n"u8.ToArray(), ct);
+            Assert.False(writeTask.IsCompleted);
+
+            await using var enumerator = (useFluent
+                ? FixedWidth.Read<GeneratedPipeNameRecord>()
+                    .WithEncoding(new ThrowingPreambleEncoding())
+                    .FromPipeReaderAsync(pipe.Reader, ct)
+                : FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                    pipe.Reader,
+                    encoding: new ThrowingPreambleEncoding(),
+                    cancellationToken: ct)).GetAsyncEnumerator(ct);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("preamble-unavailable", ex.Message);
+
+            await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await writeTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        }
+    }
+
+    private sealed class DecoderOnlyUtf8Encoding : UTF8Encoding
+    {
+        public override ReadOnlySpan<byte> Preamble => throw new NotSupportedException("decoder-only");
+        public override byte[] GetPreamble() => throw new NotSupportedException("decoder-only");
+    }
+
+    private sealed class ThrowingPreambleEncoding : UTF8Encoding
+    {
+        public override ReadOnlySpan<byte> Preamble => throw new InvalidOperationException("preamble-unavailable");
+        public override byte[] GetPreamble() => throw new InvalidOperationException("preamble-unavailable");
+    }
 }

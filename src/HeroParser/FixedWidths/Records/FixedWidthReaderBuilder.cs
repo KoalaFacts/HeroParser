@@ -766,73 +766,86 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
     {
         ArgumentNullException.ThrowIfNull(reader);
 
-        var options = GetOptions();
-        if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
+        bool readerOwnershipTransferred = false;
+        try
         {
-            await using var pipeStream = reader.AsStream(leaveOpen: true);
-            try
+            var options = GetOptions();
+            if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
             {
-                await foreach (var record in FromStreamAsync(pipeStream, cancellationToken).ConfigureAwait(false))
+                readerOwnershipTransferred = true;
+                await using var pipeStream = reader.AsStream(leaveOpen: true);
+                try
+                {
+                    await foreach (var record in FromStreamAsync(pipeStream, cancellationToken).ConfigureAwait(false))
+                    {
+                        yield return record;
+                    }
+                }
+                finally
+                {
+                    await reader.CompleteAsync().ConfigureAwait(false);
+                }
+
+                yield break;
+            }
+
+            var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
+            readerOwnershipTransferred = true;
+            await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
+
+            if (readMapSource is not null)
+            {
+                FixedWidthRecordDescriptor<T> descriptor = readMapSource is InlineFixedWidthMapWrapper<T> inlineWrapper
+                    && inlineWrapper.HasHeaderNames
+                    && options.HasHeaderRow
+                    && await sequenceReader.TryReadHeaderRowAsync(cancellationToken).ConfigureAwait(false)
+                    ? BuildPipeHeaderDescriptor(
+                        inlineWrapper,
+                        sequenceReader.ConsumeCapturedHeaderRow(),
+                        encoding,
+                        sequenceReader.Utf8BomDetected,
+                        sequenceReader.ConfiguredHasUtf8Preamble,
+                        options.CaseSensitiveHeaders)
+                    : readMapSource.BuildReadDescriptor();
+
+                var binder = new FixedWidthDescriptorBinder<T>(descriptor, culture, nullValues);
+
+                await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
+                    sequenceReader,
+                    binder,
+                    options,
+                    encoding,
+                    progress,
+                    progressIntervalRows,
+                    cancellationToken).ConfigureAwait(false))
                 {
                     yield return record;
                 }
+
+                yield break;
             }
-            finally
-            {
-                await reader.CompleteAsync().ConfigureAwait(false);
-            }
-
-            yield break;
-        }
-
-        var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
-        await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
-
-        if (readMapSource is not null)
-        {
-            FixedWidthRecordDescriptor<T> descriptor = readMapSource is InlineFixedWidthMapWrapper<T> inlineWrapper
-                && inlineWrapper.HasHeaderNames
-                && options.HasHeaderRow
-                && await sequenceReader.TryReadHeaderRowAsync(cancellationToken).ConfigureAwait(false)
-                ? BuildPipeHeaderDescriptor(
-                    inlineWrapper,
-                    sequenceReader.ConsumeCapturedHeaderRow(),
-                    encoding,
-                    sequenceReader.Utf8BomDetected,
-                    sequenceReader.ConfiguredHasUtf8Preamble,
-                    options.CaseSensitiveHeaders)
-                : readMapSource.BuildReadDescriptor();
-
-            var binder = new FixedWidthDescriptorBinder<T>(descriptor, culture, nullValues);
 
             await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
                 sequenceReader,
-                binder,
                 options,
                 encoding,
+                culture,
+                onDeserializeError,
+                nullValues,
+                customConverters,
                 progress,
                 progressIntervalRows,
                 cancellationToken).ConfigureAwait(false))
             {
                 yield return record;
             }
-
-            yield break;
         }
-
-        await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
-            sequenceReader,
-            options,
-            encoding,
-            culture,
-            onDeserializeError,
-            nullValues,
-            customConverters,
-            progress,
-            progressIntervalRows,
-            cancellationToken).ConfigureAwait(false))
+        finally
         {
-            yield return record;
+            if (!readerOwnershipTransferred)
+            {
+                await reader.CompleteAsync().ConfigureAwait(false);
+            }
         }
     }
 

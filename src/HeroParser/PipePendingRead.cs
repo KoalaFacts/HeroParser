@@ -137,6 +137,8 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private static readonly ContextCallback runCallbackInContext = static state =>
         ((PipePendingRead<TOwner>)state!).OnReadCompletedCore();
 
+    private static readonly ConditionalWeakTable<PipeReader, List<object>> unsubscribedAbandonedReads = [];
+
     private readonly TOwner owner;
     private readonly Action onReadCompleted;
     private ManualResetValueTaskSourceCore<bool> core;
@@ -385,6 +387,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             }
             finally
             {
+                pending.UntrackUnsubscribedAbandonedRead();
                 _ = Interlocked.Exchange(ref pending.handoffState, HANDOFF_ABORTED);
                 Volatile.Read(ref pending.drainCompletedTcs)?.TrySetResult();
             }
@@ -411,27 +414,29 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         }
     }
 
+    private bool HasActiveDrainInFlight()
+        => Volatile.Read(ref pipeCompletionGate) == GATE_ADVANCING ||
+           Volatile.Read(ref handoffState) is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED;
+
     public bool TryPrepareForDispose(out Task? activeDrainTask)
     {
         _ = TryDrainCompleted();
         while (true)
         {
             int gate = Volatile.Read(ref pipeCompletionGate);
-            if (gate == GATE_DISPOSING)
+            bool drainingInFlight = Volatile.Read(ref handoffState) is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED;
+            if (gate == GATE_DISPOSING && !drainingInFlight)
             {
                 activeDrainTask = null;
                 return true;
             }
 
-            if (gate == GATE_OPEN)
+            if (gate == GATE_OPEN &&
+                !drainingInFlight &&
+                Interlocked.CompareExchange(ref pipeCompletionGate, GATE_DISPOSING, GATE_OPEN) == GATE_OPEN)
             {
-                if (Interlocked.CompareExchange(ref pipeCompletionGate, GATE_DISPOSING, GATE_OPEN) == GATE_OPEN)
-                {
-                    activeDrainTask = null;
-                    return true;
-                }
-
-                continue;
+                activeDrainTask = null;
+                return true;
             }
 
             if (Volatile.Read(ref drainCompletedTcs) is not { } tcs)
@@ -440,7 +445,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 tcs = Interlocked.CompareExchange(ref drainCompletedTcs, created, null) ?? created;
             }
 
-            if (Volatile.Read(ref pipeCompletionGate) != GATE_ADVANCING)
+            if (!HasActiveDrainInFlight())
             {
                 continue;
             }
@@ -455,7 +460,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         _ = TryDrainCompleted();
         while (true)
         {
-            if (Volatile.Read(ref pipeCompletionGate) != GATE_ADVANCING)
+            if (!HasActiveDrainInFlight())
             {
                 activeDrainTask = null;
                 return true;
@@ -467,7 +472,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 tcs = Interlocked.CompareExchange(ref drainCompletedTcs, created, null) ?? created;
             }
 
-            if (Volatile.Read(ref pipeCompletionGate) != GATE_ADVANCING)
+            if (!HasActiveDrainInFlight())
             {
                 continue;
             }
@@ -582,15 +587,26 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             return;
         }
 
-        // If the initial OnCompleted threw before registering, try direct unsafe registration
+        // If the initial registration threw before registering, try direct unsafe and safe registration
         // while holding HANDOFF_ABORT_DRAINING so delayed completion drains immediately.
+        bool bothRegistrationsFailed = false;
         try
         {
             readAwaiter.UnsafeOnCompleted(onReadCompleted);
         }
         catch (Exception reregisterEx) when (reregisterEx is not StackOverflowException)
         {
-            // Initial OnCompleted may have already registered a single-shot continuation.
+            if (!readAwaiter.IsCompleted)
+            {
+                try
+                {
+                    readAwaiter.OnCompleted(onReadCompleted);
+                }
+                catch (Exception fallbackEx) when (fallbackEx is not StackOverflowException)
+                {
+                    bothRegistrationsFailed = true;
+                }
+            }
         }
 
         if (readAwaiter.IsCompleted)
@@ -617,6 +633,88 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         if (TryDrainCompleted())
         {
             owner.DetachPendingRead(keepForDeferredDrain: false);
+            return;
+        }
+
+        if (bothRegistrationsFailed)
+        {
+            StartFallbackDrainPoll();
+        }
+    }
+
+    private void TrackUnsubscribedAbandonedRead()
+    {
+        List<object> bucket = unsubscribedAbandonedReads.GetOrCreateValue(owner.PipeReader);
+        lock (bucket)
+        {
+            if (!bucket.Contains(this))
+            {
+                bucket.Add(this);
+            }
+        }
+    }
+
+    private void UntrackUnsubscribedAbandonedRead()
+    {
+        if (unsubscribedAbandonedReads.TryGetValue(owner.PipeReader, out List<object>? bucket))
+        {
+            lock (bucket)
+            {
+                _ = bucket.Remove(this);
+            }
+        }
+    }
+
+    private void StartFallbackDrainPoll()
+    {
+        TrackUnsubscribedAbandonedRead();
+        if (Volatile.Read(ref handoffState) == HANDOFF_ABORTED || TryDrainCompleted())
+        {
+            UntrackUnsubscribedAbandonedRead();
+            return;
+        }
+
+        var weakSelf = new WeakReference<PipePendingRead<TOwner>>(this);
+        if (ExecutionContext.IsFlowSuppressed())
+        {
+            _ = PollUnsubscribedReadAsync(weakSelf);
+            return;
+        }
+
+        using (ExecutionContext.SuppressFlow())
+        {
+            _ = PollUnsubscribedReadAsync(weakSelf);
+        }
+    }
+
+    private static bool PollFallbackStep(WeakReference<PipePendingRead<TOwner>> weakSelf)
+    {
+        if (!weakSelf.TryGetTarget(out PipePendingRead<TOwner>? self))
+        {
+            return true;
+        }
+
+        if (Volatile.Read(ref self.handoffState) == HANDOFF_ABORTED || self.TryDrainCompleted())
+        {
+            self.UntrackUnsubscribedAbandonedRead();
+            return true;
+        }
+
+        return false;
+    }
+
+    private static async Task PollUnsubscribedReadAsync(WeakReference<PipePendingRead<TOwner>> weakSelf)
+    {
+        for (int attempt = 0; !PollFallbackStep(weakSelf); attempt++)
+        {
+            if (attempt < 16)
+            {
+                await Task.Yield();
+            }
+            else
+            {
+                await Task.Delay(attempt < 64 ? 1 : 10).ConfigureAwait(false);
+            }
         }
     }
 

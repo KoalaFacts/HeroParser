@@ -1437,6 +1437,14 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         int prevLifecycle = TryTransitionToDisposed(ref lifecycleState);
         if (prevLifecycle == STATE_DISPOSED)
         {
+            if (auxState is { AbandonedPendingRead: not null })
+            {
+                var redrainScope = new RedrainDisposedScope(this);
+                var redrainBuilder = AsyncValueTaskMethodBuilder.Create();
+                redrainBuilder.Start(ref redrainScope);
+                return redrainScope.Result;
+            }
+
             return default;
         }
 
@@ -1648,11 +1656,34 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
+    private ValueTask RedrainOnRepeatDisposeCore()
+    {
+        DrainAbandonedPendingReadIfCompleted();
+        if (auxState is { AbandonedPendingRead: { } abandoned } &&
+            !abandoned.TryPrepareForDispose(out Task? activeDrainTask))
+        {
+            return WaitForActiveDrainAsync(activeDrainTask!);
+        }
+
+        return default;
+    }
+
+    private static async ValueTask WaitForActiveDrainAsync(Task activeDrainTask)
+        => await activeDrainTask.ConfigureAwait(false);
+
     private struct DisposeScope(CsvPipeSequenceReader owner) : IAsyncStateMachine
     {
         public ValueTask Result;
 
         public void MoveNext() => Result = owner.DisposeCore();
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+
+    private struct RedrainDisposedScope(CsvPipeSequenceReader owner) : IAsyncStateMachine
+    {
+        public ValueTask Result;
+
+        public void MoveNext() => Result = owner.RedrainOnRepeatDisposeCore();
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 

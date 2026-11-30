@@ -3634,12 +3634,15 @@ public class PipeReaderRegistrationAbortTests
             int call = Volatile.Read(ref calls);
             if (call == 2)
             {
-                _ = Task.Run(() =>
+                new Thread(() =>
                 {
                     "AAAA"u8.CopyTo(call2Destination.Span);
                     call2Core.SetResult(4);
                     continuation(state);
-                }, testToken);
+                })
+                {
+                    IsBackground = true
+                }.Start();
                 return;
             }
 
@@ -3647,7 +3650,10 @@ public class PipeReaderRegistrationAbortTests
             {
                 "BBB\r"u8.CopyTo(call3Destination.Span);
                 call3Core.SetResult(4);
-                _ = Task.Run(() => continuation(state), testToken);
+                new Thread(() => continuation(state))
+                {
+                    IsBackground = true
+                }.Start();
                 OldRegistrationPaused.Set();
                 try
                 {

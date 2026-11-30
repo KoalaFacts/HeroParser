@@ -724,13 +724,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             // CancelPendingRead can cancel this read even when the caller's token is not canceled.
             // Leave buffered bytes both unconsumed and unexamined. Otherwise a caller
             // that catches cancellation cannot resume until the writer appends more data.
-            reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+            AdvanceZeroSuppressingErrors(result.Buffer.Start);
             throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
         }
 
         if (cancellationToken.IsCancellationRequested)
         {
-            reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+            AdvanceZeroSuppressingErrors(result.Buffer.Start);
             cancellationToken.ThrowIfCancellationRequested();
         }
 
@@ -740,7 +740,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             totalSeen = totalBytesTracked + result.Buffer.Length;
             if (totalSeen > maxInputSize)
             {
-                reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+                AdvanceZeroSuppressingErrors(result.Buffer.Start);
                 options.ValidateInputSize(totalSeen);
             }
         }
@@ -1777,6 +1777,18 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
 
         public void MoveNext() => Result = owner.RedrainOnRepeatDisposeCore();
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+
+    private void AdvanceZeroSuppressingErrors(SequencePosition position)
+    {
+        try
+        {
+            reader.AdvanceTo(position, position);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            // Preserve the primary limit or cancellation exception when cleanup AdvanceTo faults.
+        }
     }
 
     private void ReleaseBufferedRead(SequencePosition consumed)

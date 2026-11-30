@@ -231,7 +231,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             ? ResolveCommentPrefix(encoding!, commentChar, out decodeFallback)
             : null;
         bool validateDiscardedRows = encoding is not null
-            && (options.SkipRows > 0 || options.HasHeaderRow)
+            && (options.SkipRows > 0 || options.HasHeaderRow || (!options.RecordLength.HasValue && options.CommentCharacter.HasValue))
             && !CanSkipDiscardedRowValidation(encoding);
         if (bom is not null || commentPrefix is not null || validateDiscardedRows)
         {
@@ -807,13 +807,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         {
             // CancelPendingRead can cancel a read without canceling the caller's token.
             // Keep any buffered data unconsumed and unexamined so a retry can resume.
-            reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+            AdvanceZeroSuppressingErrors(result.Buffer.Start);
             throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
         }
 
         if (cancellationToken.IsCancellationRequested)
         {
-            reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+            AdvanceZeroSuppressingErrors(result.Buffer.Start);
             cancellationToken.ThrowIfCancellationRequested();
         }
 
@@ -824,7 +824,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             totalBytesRead += newBytes;
             if (options.MaxInputSize.HasValue && totalBytesRead > options.MaxInputSize.Value)
             {
-                reader.AdvanceTo(originalBuffer.Start, originalBuffer.Start);
+                AdvanceZeroSuppressingErrors(originalBuffer.Start);
             }
 
             options.ValidateInputSize(totalBytesRead);
@@ -1189,6 +1189,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 if (options.CommentCharacter is { } commentChar &&
                     StartsWithComment(rowData, commentChar))
                 {
+                    ValidateDiscardedRowIfNeeded(rowData);
                     if (TrackSourceLineNumbers)
                     {
                         sourceLineNumber++;
@@ -1783,6 +1784,18 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
         public void MoveNext() => Result = owner.RedrainOnRepeatDisposeCore();
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+
+    private void AdvanceZeroSuppressingErrors(SequencePosition position)
+    {
+        try
+        {
+            reader.AdvanceTo(position, position);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            // Preserve the primary limit or cancellation exception when cleanup AdvanceTo faults.
+        }
     }
 
     private void ReleaseBufferedRead(SequencePosition consumed, long unreadBytes)

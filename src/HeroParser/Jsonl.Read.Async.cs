@@ -91,21 +91,33 @@ public static partial class Jsonl
         bool completePipe,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        JsonlReadOptions effective = options ?? JsonlReadOptions.Default;
-        effective.Validate();
-        JsonSerializerOptions serializerOptions = JsonLines.BigIntegerJsonConverter.ResolveOptions(effective.SerializerOptions);
-        JsonLines.Reading.Binders.IJsonlSourceBinder<byte, T>? binder = null;
-        if (effective.SerializerOptions is null)
-            JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetByteBinder<T>(out binder);
-        JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out var validator);
-        long recordsRead = 0;
-        long recordIndex = 0;
-        int skipped = 0;
-
         bool bodyFaulted = false;
         try
         {
-            var lineEnumerator = new JsonlPipeLineReader(reader, effective).CreateEnumerator(cancellationToken);
+            JsonlReadOptions effective;
+            JsonSerializerOptions serializerOptions;
+            JsonLines.Reading.Binders.IJsonlSourceBinder<byte, T>? binder = null;
+            JsonLines.Reading.Binders.IJsonlRecordValidator<T>? validator;
+            JsonlPipeLineReader.LineEnumerator lineEnumerator;
+            try
+            {
+                effective = options ?? JsonlReadOptions.Default;
+                effective.Validate();
+                serializerOptions = JsonLines.BigIntegerJsonConverter.ResolveOptions(effective.SerializerOptions);
+                if (effective.SerializerOptions is null)
+                    JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetByteBinder<T>(out binder);
+                JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out validator);
+                lineEnumerator = new JsonlPipeLineReader(reader, effective).CreateEnumerator(cancellationToken);
+            }
+            catch
+            {
+                bodyFaulted = true;
+                throw;
+            }
+
+            long recordsRead = 0;
+            long recordIndex = 0;
+            int skipped = 0;
             await using var lineEnumeratorDisposal = lineEnumerator.ConfigureAwait(false);
             while (true)
             {
@@ -231,17 +243,28 @@ public static partial class Jsonl
         bool completePipe,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        JsonlReadOptions effective = options ?? JsonlReadOptions.Default;
-        effective.Validate();
-        JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out var validator);
-        long recordsRead = 0;
-        long recordIndex = 0;
-        int skipped = 0;
-
         bool bodyFaulted = false;
         try
         {
-            var lineEnumerator = new JsonlPipeLineReader(reader, effective).CreateEnumerator(cancellationToken);
+            JsonlReadOptions effective;
+            JsonLines.Reading.Binders.IJsonlRecordValidator<T>? validator;
+            JsonlPipeLineReader.LineEnumerator lineEnumerator;
+            try
+            {
+                effective = options ?? JsonlReadOptions.Default;
+                effective.Validate();
+                JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out validator);
+                lineEnumerator = new JsonlPipeLineReader(reader, effective).CreateEnumerator(cancellationToken);
+            }
+            catch
+            {
+                bodyFaulted = true;
+                throw;
+            }
+
+            long recordsRead = 0;
+            long recordIndex = 0;
+            int skipped = 0;
             await using var lineEnumeratorDisposal = lineEnumerator.ConfigureAwait(false);
             while (true)
             {

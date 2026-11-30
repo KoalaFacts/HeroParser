@@ -823,7 +823,9 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             var options = GetOptions();
             if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
             {
-                await using var cleanupScope = new PipeStreamCleanupScope(reader);
+                var cleanupScope = new PipeStreamCleanupScope(reader);
+                await using var cleanupScopeDisposal = cleanupScope.ConfigureAwait(false);
+                await PipeAbandonedReadRegistry.WaitOrThrowBeforeReadAsync(reader, cancellationToken).ConfigureAwait(false);
                 Stream pipeStream = cleanupScope.Open();
                 readerOwnershipTransferred = true;
                 IAsyncEnumerator<T> streamEnumerator;

@@ -323,6 +323,31 @@ internal static class PipeAbandonedReadRegistry
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ValueTask WaitOrThrowBeforeReadAsync(PipeReader reader, CancellationToken cancellationToken)
+    {
+        if (!cancellationToken.IsCancellationRequested && Volatile.Read(ref activeCount) == 0)
+        {
+            return default;
+        }
+
+        return WaitOrThrowBeforeReadSlowAsync(reader, cancellationToken);
+    }
+
+    private static async ValueTask WaitOrThrowBeforeReadSlowAsync(PipeReader reader, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        while (!TryDrainOrGetActiveDrainTask(reader, out Task? sharedDrainTask))
+        {
+            if (sharedDrainTask is null)
+            {
+                throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
+            }
+
+            await sharedDrainTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryDrainOrGetActiveDrainTask(PipeReader reader, out Task? activeDrainTask)
     {
         if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))

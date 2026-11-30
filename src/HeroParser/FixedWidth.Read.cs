@@ -415,11 +415,12 @@ public static partial class FixedWidth
 
         var streamReader = CreateDeserializationStreamReader(path, options, encoding);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
-        await using var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
+        var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
             streamReader,
             culture,
             onError,
             cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+        await using var recordEnumeratorDisposal = recordEnumerator.ConfigureAwait(false);
         while (true)
         {
             bool hasNext;
@@ -471,11 +472,12 @@ public static partial class FixedWidth
 
         var streamReader = CreateDeserializationStreamReader(stream, options, encoding, leaveOpen);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
-        await using var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
+        var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
             streamReader,
             culture,
             onError,
             cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+        await using var recordEnumeratorDisposal = recordEnumerator.ConfigureAwait(false);
         while (true)
         {
             bool hasNext;
@@ -533,13 +535,14 @@ public static partial class FixedWidth
             var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
             readerOwnershipTransferred = true;
             await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
-            await using var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
+            var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
                 sequenceReader,
                 options,
                 encoding,
                 culture,
                 onError,
                 cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+            await using var recordEnumeratorDisposal = recordEnumerator.ConfigureAwait(false);
             while (true)
             {
                 bool hasNext;

@@ -188,8 +188,9 @@ public sealed partial class CsvRecordReaderBuilder<T>
         bool bodyFaulted = false;
         try
         {
-            await using var enumerator = Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken)
+            var enumerator = Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken)
                 .GetAsyncEnumerator(cancellationToken);
+            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
             while (true)
             {
                 bool hasNext;
@@ -243,8 +244,9 @@ public sealed partial class CsvRecordReaderBuilder<T>
         bool bodyFaulted = false;
         try
         {
-            await using var enumerator = Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken)
+            var enumerator = Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken)
                 .GetAsyncEnumerator(cancellationToken);
+            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
             while (true)
             {
                 bool hasNext;

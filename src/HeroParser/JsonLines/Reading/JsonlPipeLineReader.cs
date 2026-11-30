@@ -437,13 +437,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             if (result.IsCanceled)
             {
-                reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+                AdvanceZeroSuppressingErrors(result.Buffer.Start);
                 throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
             }
 
             if (cancellationToken.IsCancellationRequested)
             {
-                reader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
+                AdvanceZeroSuppressingErrors(result.Buffer.Start);
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
@@ -588,7 +588,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (takeResult == TakeBufferedResult.OversizedTerminated)
             {
                 Completed = true;
-                ReleaseBufferedRead(oversizedNextStart, bufferedData.End);
+                ReleaseBufferedReadSuppressingErrors(oversizedNextStart, bufferedData.End);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
                     string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
@@ -600,7 +600,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 if (!bufferedData.IsEmpty)
                 {
                     Completed = true;
-                    ReleaseBufferedRead(bufferedData.End, bufferedData.End);
+                    ReleaseBufferedReadSuppressingErrors(bufferedData.End, bufferedData.End);
                     throw new JsonlException(
                         JsonlErrorCode.LineTooLong,
                         string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
@@ -620,7 +620,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (bufferedData.Length > options.MaxLineSizeBytes && !pendingCrLf)
             {
                 Completed = true;
-                ReleaseBufferedRead(bufferedData.Start, bufferedData.End);
+                ReleaseBufferedReadSuppressingErrors(bufferedData.Start, bufferedData.End);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
                     string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
@@ -630,6 +630,30 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             ReleaseBufferedRead(bufferedData.Start, bufferedData.End);
             nextLine = default;
             return BufferedStep.NeedMoreData;
+        }
+
+        private void AdvanceZeroSuppressingErrors(SequencePosition position)
+        {
+            try
+            {
+                reader.AdvanceTo(position, position);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                // Preserve the primary cancellation exception when cleanup AdvanceTo faults.
+            }
+        }
+
+        private void ReleaseBufferedReadSuppressingErrors(SequencePosition consumed, SequencePosition examined)
+        {
+            try
+            {
+                ReleaseBufferedRead(consumed, examined);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                // Preserve the primary LineTooLong exception when cleanup AdvanceTo faults.
+            }
         }
 
         private void ReleaseBufferedRead(SequencePosition consumed, SequencePosition examined)

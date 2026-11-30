@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 using HeroParser.JsonLines;
+using HeroParser.JsonLines.Reading;
 using HeroParser.SeparatedValues.Core;
 using Xunit;
 
@@ -13,9 +14,17 @@ namespace HeroParser.Tests;
 [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
 public sealed partial class StreamingAndPipeCleanupRegressionTests
 {
+    [GenerateBinder]
     public sealed class SamplePerson
     {
         public string? Name { get; set; }
+    }
+
+    [GenerateBinder]
+    public sealed class SampleFixedRecord
+    {
+        [PositionalMap(Start = 0, Length = 4)]
+        public string? Code { get; set; }
     }
 
     [JsonSerializable(typeof(SamplePerson))]
@@ -307,6 +316,210 @@ public sealed partial class StreamingAndPipeCleanupRegressionTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task AsyncEnumDisposables_DelayedCleanupUnderNonPumpingSyncContext_DoNotCaptureSyncContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var nonPumping = new RecordingNonPumpingSyncContext();
+        var priorSync = SynchronizationContext.Current;
+
+        // 1. Csv FromStreamAsync(leaveOpen: false) with delayed async stream DisposeAsync
+        {
+            await using var stream = new DelayedDisposeAsyncStream("Name\nAlice\n"u8.ToArray());
+            var enumerator = Csv.Read<SamplePerson>().FromStreamAsync(stream, leaveOpen: false, ct).GetAsyncEnumerator(ct);
+            SynchronizationContext.SetSynchronizationContext(nonPumping);
+            ValueTask<bool> first;
+            try
+            {
+                first = enumerator.MoveNextAsync();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(priorSync);
+            }
+
+            Assert.True(await first.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("Alice", enumerator.Current.Name);
+
+            SynchronizationContext.SetSynchronizationContext(nonPumping);
+            ValueTask disposeTask;
+            try
+            {
+                disposeTask = enumerator.DisposeAsync();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(priorSync);
+            }
+
+            await stream.WaitUntilDisposeStartedAsync(ct);
+            stream.CompleteDispose();
+            await disposeTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(0, nonPumping.PostCount);
+        }
+
+        // 2. FixedWidth UTF-16 FromPipeReaderAsync with delayed async PipeReader.CompleteAsync
+        {
+            var pipe = new DelayedCompletePipeReader(Encoding.Unicode.GetBytes("ABCD\nEFGH\n"));
+            var enumerator = FixedWidth.Read<SampleFixedRecord>().WithEncoding(Encoding.Unicode).FromPipeReaderAsync(pipe, ct).GetAsyncEnumerator(ct);
+            SynchronizationContext.SetSynchronizationContext(nonPumping);
+            ValueTask<bool> first;
+            try
+            {
+                first = enumerator.MoveNextAsync();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(priorSync);
+            }
+
+            Assert.True(await first.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("ABCD", enumerator.Current.Code);
+
+            SynchronizationContext.SetSynchronizationContext(nonPumping);
+            ValueTask disposeTask;
+            try
+            {
+                disposeTask = enumerator.DisposeAsync();
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(priorSync);
+            }
+
+            await pipe.WaitUntilCompleteStartedAsync(ct);
+            pipe.CompleteFinish();
+            await disposeTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(0, nonPumping.PostCount);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FixedWidthUtf16PipeReader_SharedPipeWhileAbandonedReadInAdvanceTo_WaitsBeforeReading()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var pipe = new CrossReaderPausedDrainPipeReader("{\"a\":1}\n"u8.ToArray(), ct);
+
+        var jsonl = Jsonl.ReadLinesAsync(pipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+        Assert.True(await jsonl.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await jsonl.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        await jsonl.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        Task drainTask = pipe.CompleteAbandonedReadAndWaitAsync(pauseInAdvance: true);
+        pipe.WaitUntilDrainEnteredAdvance();
+
+        var enumerator = FixedWidth.Read<SampleFixedRecord>()
+            .WithEncoding(Encoding.Unicode)
+            .FromPipeReaderAsync(pipe, ct)
+            .GetAsyncEnumerator(ct);
+        Task<bool> moveTask = enumerator.MoveNextAsync().AsTask();
+        await Task.Delay(50, ct);
+        Assert.False(moveTask.IsCompleted);
+        Assert.Equal(2, pipe.ReadCalls);
+
+        pipe.ReleaseDrainAdvance();
+        await drainTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+            await moveTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FixedWidthPipeReader_StrictUtf8CommentWithInvalidBytes_ThrowsDecoderFallbackException()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = [(byte)'#', (byte)' ', 0xFF, (byte)'\n', (byte)'A', (byte)'B', (byte)'C', (byte)'D', (byte)'\n'];
+        var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+        var options = new FixedWidthReadOptions { CommentCharacter = '#', HasHeaderRow = false };
+
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(payload, ct);
+        await pipe.Writer.CompleteAsync();
+
+        await Assert.ThrowsAsync<DecoderFallbackException>(async () =>
+        {
+            await foreach (SampleFixedRecord _ in FixedWidth.DeserializeRecordsAsync<SampleFixedRecord>(pipe.Reader, options, strictUtf8, cancellationToken: ct))
+            {
+            }
+        }).WaitAsync(TimeSpan.FromSeconds(5), ct);
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task PipeReaders_AdvanceToThrowsOnLimitViolation_PreservesParserLimitException()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. CsvPipeSequenceReader MaxInputSize
+        {
+            var pipe = new ThrowOnAdvancePipeReader("a,b\n1234567890\n"u8.ToArray());
+            await using var reader = Csv.CreatePipeSequenceReader(pipe, new CsvReadOptions { MaxInputSize = 4 });
+            var ex = await Assert.ThrowsAsync<CsvException>(async () =>
+                await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(CsvErrorCode.InvalidOptions, ex.ErrorCode);
+        }
+
+        // 2. FixedWidth.ReadFromPipeReaderAsync MaxInputSize
+        {
+            var pipe = new ThrowOnAdvancePipeReader("1234567890\n"u8.ToArray());
+            await using var enumerator = FixedWidth.ReadFromPipeReaderAsync(
+                pipe,
+                new FixedWidthReadOptions { MaxInputSize = 4 },
+                ct).GetAsyncEnumerator(ct);
+            var ex = await Assert.ThrowsAsync<FixedWidthException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(FixedWidthErrorCode.InvalidOptions, ex.ErrorCode);
+        }
+
+        // 3. Jsonl.ReadLinesAsync MaxLineSizeBytes
+        {
+            var pipe = new ThrowOnAdvancePipeReader("{\"Name\":\"TooLongForFourBytes\"}\n"u8.ToArray());
+            await using var enumerator = Jsonl.ReadLinesAsync(pipe, new JsonlReadOptions { MaxLineSizeBytes = 4 }, ct).GetAsyncEnumerator(ct);
+            var ex = await Assert.ThrowsAsync<JsonlException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(JsonlErrorCode.LineTooLong, ex.ErrorCode);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task JsonlDeserializeRecordsAsync_InvalidOptionsOnOwnedStream_ThrowsAndDisposesStream()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var invalidOptions = new JsonlReadOptions { MaxLineSizeBytes = 0 };
+
+        // 1. Reflection overload with ThrowOnDisposeAsyncStream(leaveOpen: false)
+        {
+            await using var stream = new ThrowOnDisposeAsyncStream("{\"Name\":\"Alice\"}\n"u8.ToArray());
+            var ex = await Assert.ThrowsAsync<JsonlException>(async () =>
+            {
+                await foreach (SamplePerson _ in Jsonl.DeserializeRecordsAsync<SamplePerson>(stream, invalidOptions, leaveOpen: false, ct))
+                {
+                }
+            }).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(JsonlErrorCode.InvalidOptions, ex.ErrorCode);
+            Assert.Equal(1, stream.DisposeCalls);
+        }
+
+        // 2. JsonTypeInfo<T> overload with ThrowOnDisposeAsyncStream(leaveOpen: false)
+        {
+            await using var stream = new ThrowOnDisposeAsyncStream("{\"Name\":\"Alice\"}\n"u8.ToArray());
+            var ex = await Assert.ThrowsAsync<JsonlException>(async () =>
+            {
+                await foreach (SamplePerson _ in Jsonl.DeserializeRecordsAsync(
+                    stream,
+                    SamplePersonJsonContext.Default.SamplePerson,
+                    invalidOptions,
+                    leaveOpen: false,
+                    ct))
+                {
+                }
+            }).WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(JsonlErrorCode.InvalidOptions, ex.ErrorCode);
+            Assert.Equal(1, stream.DisposeCalls);
+        }
+    }
+
     private sealed class RegistrationAbortSizeStream(
         byte[] firstChunk,
         byte[] secondChunk,
@@ -471,6 +684,7 @@ public sealed partial class StreamingAndPipeCleanupRegressionTests
         private Action<object?>? storedContinuation;
         private object? storedState;
 
+        public int ReadCalls => Volatile.Read(ref reads);
         public int CompleteCalls => Volatile.Read(ref completeCalls);
         public bool CompleteCalledDuringAdvance => Volatile.Read(ref completeCalledDuringAdvance) != 0;
 
@@ -568,6 +782,76 @@ public sealed partial class StreamingAndPipeCleanupRegressionTests
         {
             enteredDrainAdvance.Dispose();
             releaseDrainAdvance.Dispose();
+        }
+    }
+
+    private sealed class RecordingNonPumpingSyncContext : SynchronizationContext
+    {
+        private int postCount;
+        public int PostCount => Volatile.Read(ref postCount);
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            Interlocked.Increment(ref postCount);
+            // Intentionally do not invoke d(state) to expose any SynchronizationContext capture.
+        }
+    }
+
+    private sealed class DelayedDisposeAsyncStream(byte[] payload) : MemoryStream(payload)
+    {
+        private readonly TaskCompletionSource disposeStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource disposeFinish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public Task WaitUntilDisposeStartedAsync(CancellationToken ct)
+            => disposeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        public void CompleteDispose() => disposeFinish.TrySetResult();
+
+        public override async ValueTask DisposeAsync()
+        {
+            base.Dispose();
+            disposeStarted.TrySetResult();
+            await disposeFinish.Task.ConfigureAwait(false);
+        }
+    }
+
+    private sealed class DelayedCompletePipeReader(byte[] payload) : PipeReader
+    {
+        private readonly TaskCompletionSource completeStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource completeFinish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private bool served;
+
+        public Task WaitUntilCompleteStartedAsync(CancellationToken ct)
+            => completeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        public void CompleteFinish() => completeFinish.TrySetResult();
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        public override async ValueTask CompleteAsync(Exception? exception = null)
+        {
+            completeStarted.TrySetResult();
+            await completeFinish.Task.ConfigureAwait(false);
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (!served)
+            {
+                served = true;
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
         }
     }
 }

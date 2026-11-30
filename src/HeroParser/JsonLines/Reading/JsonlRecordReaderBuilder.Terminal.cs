@@ -66,7 +66,8 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         bool bodyFaulted = false;
         try
         {
-            await using var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
             while (true)
             {
                 bool hasNext;
@@ -111,7 +112,8 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         bool bodyFaulted = false;
         try
         {
-            await using var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
             while (true)
             {
                 bool hasNext;
@@ -204,7 +206,8 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         bool bodyFaulted = false;
         try
         {
-            await using var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
             while (true)
             {
                 bool hasNext;
@@ -248,7 +251,8 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         bool bodyFaulted = false;
         try
         {
-            await using var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
             while (true)
             {
                 bool hasNext;

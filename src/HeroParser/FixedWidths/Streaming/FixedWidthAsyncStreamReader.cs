@@ -61,8 +61,11 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
     private int lineScanned;
     private bool hasDeferredResult;
     private bool deferredResult;
+    private bool suppressCleanupFailure;
     private SteadyStateRefillSource? steadyRefillSource;
     private RawByteReadSource? rawReadSource;
+
+    internal void SuppressCleanupFailureOnDispose() => suppressCleanupFailure = true;
 
     private bool IsSteadyState =>
         configuredPreambleSettled
@@ -1686,7 +1689,14 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
             ReturnBuffer(previousStaged);
         }
 
-        stagedChars = RentBuffer(requiredChars);
+        char[] rented = RentBuffer(requiredChars);
+        if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
+        {
+            ReturnBuffer(rented);
+            ThrowIfDisposed();
+        }
+
+        stagedChars = rented;
     }
 
     private void ReleaseStagedBuffer()
@@ -1732,6 +1742,12 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         int nextSize = (int)Math.Min((long)buffer.Length * 2, maxBufferSize);
         var newBuffer = RentBuffer(nextSize);
+        if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
+        {
+            ReturnBuffer(newBuffer);
+            ThrowIfDisposed();
+        }
+
         buffer.AsSpan(0, length).CopyTo(newBuffer);
         ReturnBuffer(buffer);
         buffer = newBuffer;
@@ -1989,10 +2005,15 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
         {
             disposeTask = countingStream.DisposeAsync();
         }
-        catch
+        catch (Exception ex) when (ex is not StackOverflowException)
         {
             Volatile.Read(ref rawReadSource)?.DrainOrWaitCompletedAbandonedRead();
             Volatile.Read(ref steadyRefillSource)?.DrainOrWaitCompletedAbandonedRead();
+            if (suppressCleanupFailure)
+            {
+                return ValueTask.CompletedTask;
+            }
+
             throw;
         }
 
@@ -2019,6 +2040,10 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
         try
         {
             await disposeTask.ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException && owner.suppressCleanupFailure)
+        {
+            // Preserve the primary read or setup failure when cleanup also faults.
         }
         finally
         {

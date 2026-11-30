@@ -2658,6 +2658,111 @@ public class FixedWidthPipeReaderParsingTests
             await csvEnum.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
             Assert.Equal(1, csvPipe.CompleteCalls);
         }
+
+        // 4. Stream-backed typed enumerators preserve primary read failures when stream cleanup also faults, while surfacing cleanup-only errors.
+        {
+            using var fwDualFailStream = new FaultInjectingCleanupStream(failRead: true, payload: null);
+            await using var fwDualEnum = FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                fwDualFailStream,
+                leaveOpen: false,
+                cancellationToken: ct).GetAsyncEnumerator(ct);
+            var fwDualEx = await Assert.ThrowsAsync<IOException>(async () =>
+                await fwDualEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-read-failed", fwDualEx.Message);
+
+            using var fwCleanupFailStream = new FaultInjectingCleanupStream(failRead: false, payload: "Al\n"u8.ToArray());
+            await using var fwCleanupEnum = FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                fwCleanupFailStream,
+                leaveOpen: false,
+                cancellationToken: ct).GetAsyncEnumerator(ct);
+            Assert.True(await fwCleanupEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("Al", fwCleanupEnum.Current.Name);
+            var fwCleanupEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await fwCleanupEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-dispose-failed", fwCleanupEx.Message);
+
+            using var csvDualFailStream = new FaultInjectingCleanupStream(failRead: true, payload: null);
+            await using var csvDualEnum = Csv.Read<CoveragePerson>()
+                .FromStreamAsync(csvDualFailStream, leaveOpen: false, cancellationToken: ct)
+                .GetAsyncEnumerator(ct);
+            var csvDualEx = await Assert.ThrowsAsync<IOException>(async () =>
+                await csvDualEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-read-failed", csvDualEx.Message);
+
+            using var csvCleanupFailStream = new FaultInjectingCleanupStream(failRead: false, payload: "Name,Age\nAl,30\n"u8.ToArray());
+            await using var csvCleanupEnum = Csv.Read<CoveragePerson>()
+                .FromStreamAsync(csvCleanupFailStream, leaveOpen: false, cancellationToken: ct)
+                .GetAsyncEnumerator(ct);
+            Assert.True(await csvCleanupEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("Al", csvCleanupEnum.Current.Name);
+            var csvCleanupEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await csvCleanupEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-dispose-failed", csvCleanupEx.Message);
+
+            using var jsonlDualFailStream = new FaultInjectingCleanupStream(failRead: true, payload: null);
+            await using var jsonlDualEnum = Jsonl.Read<CoveragePerson>()
+                .FromStreamAsync(jsonlDualFailStream, leaveOpen: false, cancellationToken: ct)
+                .GetAsyncEnumerator(ct);
+            var jsonlDualEx = await Assert.ThrowsAsync<IOException>(async () =>
+                await jsonlDualEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-read-failed", jsonlDualEx.Message);
+
+            using var jsonlCleanupFailStream = new FaultInjectingCleanupStream(failRead: false, payload: "{\"Name\":\"Al\",\"Age\":30}\n"u8.ToArray());
+            await using var jsonlCleanupEnum = Jsonl.Read<CoveragePerson>()
+                .FromStreamAsync(jsonlCleanupFailStream, leaveOpen: false, cancellationToken: ct)
+                .GetAsyncEnumerator(ct);
+            Assert.True(await jsonlCleanupEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("Al", jsonlCleanupEnum.Current.Name);
+            var jsonlCleanupEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await jsonlCleanupEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-dispose-failed", jsonlCleanupEx.Message);
+        }
+    }
+
+    private sealed class FaultInjectingCleanupStream(bool failRead, byte[]? payload) : Stream
+    {
+        private int offset;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => offset;
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (failRead)
+            {
+                return ValueTask.FromException<int>(new IOException("stream-read-failed"));
+            }
+
+            if (payload is null || offset >= payload.Length)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            int toCopy = Math.Min(buffer.Length, payload.Length - offset);
+            payload.AsSpan(offset, toCopy).CopyTo(buffer.Span);
+            offset += toCopy;
+            return ValueTask.FromResult(toCopy);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask DisposeAsync()
+            => ValueTask.FromException(new InvalidOperationException("stream-dispose-failed"));
     }
 
     private sealed class FaultInjectingAdapterPipeReader(

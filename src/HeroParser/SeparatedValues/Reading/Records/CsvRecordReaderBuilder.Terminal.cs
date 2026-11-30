@@ -185,14 +185,35 @@ public sealed partial class CsvRecordReaderBuilder<T>
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         await using var fileStreamDisposal = fileStream.ConfigureAwait(false);
         var pipeReader = PipeReader.Create(fileStream);
+        bool bodyFaulted = false;
         try
         {
-            await foreach (var record in Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken).ConfigureAwait(false))
-                yield return record;
+            await using var enumerator = Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken)
+                .GetAsyncEnumerator(cancellationToken);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    bodyFaulted = true;
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                yield return enumerator.Current;
+            }
         }
         finally
         {
-            await pipeReader.CompleteAsync().ConfigureAwait(false);
+            await CompletePipeOnExitAsync(pipeReader, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
         }
     }
 
@@ -219,14 +240,53 @@ public sealed partial class CsvRecordReaderBuilder<T>
         if (stream.CanSeek)
             parserOptions.ValidateInputSize(stream.Length);
         var pipeReader = PipeReader.Create(stream, new StreamPipeReaderOptions(leaveOpen: leaveOpen));
+        bool bodyFaulted = false;
         try
         {
-            await foreach (var record in Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken).ConfigureAwait(false))
-                yield return record;
+            await using var enumerator = Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken)
+                .GetAsyncEnumerator(cancellationToken);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    bodyFaulted = true;
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                yield return enumerator.Current;
+            }
         }
         finally
         {
+            await CompletePipeOnExitAsync(pipeReader, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
+        }
+    }
+
+    private static async ValueTask CompletePipeOnExitAsync(PipeReader pipeReader, bool suppressCleanupFailure)
+    {
+        if (!suppressCleanupFailure)
+        {
             await pipeReader.CompleteAsync().ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await pipeReader.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            // Preserve the primary read or setup failure when cleanup also faults.
         }
     }
 

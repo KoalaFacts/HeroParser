@@ -415,14 +415,30 @@ public static partial class FixedWidth
 
         var streamReader = CreateDeserializationStreamReader(path, options, encoding);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
-
-        await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
+        await using var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
             streamReader,
             culture,
             onError,
-            cancellationToken: cancellationToken).ConfigureAwait(false))
+            cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+        while (true)
         {
-            yield return record;
+            bool hasNext;
+            try
+            {
+                hasNext = await recordEnumerator.MoveNextAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                streamReader.SuppressCleanupFailureOnDispose();
+                throw;
+            }
+
+            if (!hasNext)
+            {
+                break;
+            }
+
+            yield return recordEnumerator.Current;
         }
     }
 
@@ -455,14 +471,30 @@ public static partial class FixedWidth
 
         var streamReader = CreateDeserializationStreamReader(stream, options, encoding, leaveOpen);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
-
-        await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
+        await using var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
             streamReader,
             culture,
             onError,
-            cancellationToken: cancellationToken).ConfigureAwait(false))
+            cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+        while (true)
         {
-            yield return record;
+            bool hasNext;
+            try
+            {
+                hasNext = await recordEnumerator.MoveNextAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                streamReader.SuppressCleanupFailureOnDispose();
+                throw;
+            }
+
+            if (!hasNext)
+            {
+                break;
+            }
+
+            yield return recordEnumerator.Current;
         }
     }
 

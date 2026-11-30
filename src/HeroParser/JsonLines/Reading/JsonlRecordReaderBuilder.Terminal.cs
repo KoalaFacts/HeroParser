@@ -63,14 +63,34 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         await using var streamDisposal = stream.ConfigureAwait(false);
 
         PipeReader pipe = PipeReader.Create(stream);
+        bool bodyFaulted = false;
         try
         {
-            await foreach (T record in EnumeratePipeAsync(pipe, cancellationToken).ConfigureAwait(false))
-                yield return record;
+            await using var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    bodyFaulted = true;
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                yield return enumerator.Current;
+            }
         }
         finally
         {
-            await pipe.CompleteAsync().ConfigureAwait(false);
+            await CompletePipeOnExitAsync(pipe, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
         }
     }
 
@@ -88,14 +108,34 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         this.typeInfo = typeInfo;
 
         PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(leaveOpen: leaveOpen));
+        bool bodyFaulted = false;
         try
         {
-            await foreach (T record in EnumeratePipeAsync(pipe, cancellationToken).ConfigureAwait(false))
-                yield return record;
+            await using var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    bodyFaulted = true;
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                yield return enumerator.Current;
+            }
         }
         finally
         {
-            await pipe.CompleteAsync().ConfigureAwait(false);
+            await CompletePipeOnExitAsync(pipe, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
         }
     }
 
@@ -161,14 +201,34 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         await using var streamDisposal = stream.ConfigureAwait(false);
 
         PipeReader pipe = PipeReader.Create(stream);
+        bool bodyFaulted = false;
         try
         {
-            await foreach (T record in EnumeratePipeAsync(pipe, cancellationToken).ConfigureAwait(false))
-                yield return record;
+            await using var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    bodyFaulted = true;
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                yield return enumerator.Current;
+            }
         }
         finally
         {
-            await pipe.CompleteAsync().ConfigureAwait(false);
+            await CompletePipeOnExitAsync(pipe, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
         }
     }
 
@@ -185,14 +245,52 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         ArgumentNullException.ThrowIfNull(stream);
 
         PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(leaveOpen: leaveOpen));
+        bool bodyFaulted = false;
         try
         {
-            await foreach (T record in EnumeratePipeAsync(pipe, cancellationToken).ConfigureAwait(false))
-                yield return record;
+            await using var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    bodyFaulted = true;
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                yield return enumerator.Current;
+            }
         }
         finally
         {
+            await CompletePipeOnExitAsync(pipe, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
+        }
+    }
+
+    private static async ValueTask CompletePipeOnExitAsync(PipeReader pipe, bool suppressCleanupFailure)
+    {
+        if (!suppressCleanupFailure)
+        {
             await pipe.CompleteAsync().ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await pipe.CompleteAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            // Preserve the primary read or setup failure when cleanup also faults.
         }
     }
 

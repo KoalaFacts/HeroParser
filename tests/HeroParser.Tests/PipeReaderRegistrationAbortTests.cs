@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.Tracing;
 using System.IO.Pipelines;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -1791,6 +1792,7 @@ public class PipeReaderRegistrationAbortTests
         private readonly ManualResetEventSlim secondReadEntered = new(false);
         private readonly ManualResetEventSlim allowSecondReadReturn = new(false);
         private int readCalls;
+        private int scheduledCompletionForCall;
 
         public Task CallbackTask { get; private set; } = Task.CompletedTask;
         public Task DrainCallbackTask { get; private set; } = Task.CompletedTask;
@@ -1833,10 +1835,22 @@ public class PipeReaderRegistrationAbortTests
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
         {
-            core.OnCompleted(continuation, state, token, flags);
-            if (Volatile.Read(ref readCalls) == 1)
+            int call = Volatile.Read(ref readCalls);
+            if (Interlocked.Exchange(ref scheduledCompletionForCall, call) != call)
             {
-                CallbackTask = Task.Run(() => core.SetResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: false, isCompleted: false)));
+                core.OnCompleted(continuation, state, token, flags);
+                if (call == 1)
+                {
+                    CallbackTask = Task.Run(() => core.SetResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: false, isCompleted: false)));
+                }
+                else
+                {
+                    DrainCallbackTask = Task.Run(() => core.SetResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: true, isCompleted: false)));
+                }
+            }
+
+            if (call == 1)
+            {
                 if (!secondReadEntered.Wait(TimeSpan.FromSeconds(5)))
                 {
                     throw new TimeoutException("Timed out waiting for second pending read.");
@@ -1845,7 +1859,6 @@ public class PipeReaderRegistrationAbortTests
                 throw new InvalidOperationException("oncompleted-after-second-read");
             }
 
-            DrainCallbackTask = Task.Run(() => core.SetResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: true, isCompleted: false)));
             throw new InvalidOperationException("drain-oncompleted-failed");
         }
     }
@@ -5413,6 +5426,153 @@ public class PipeReaderRegistrationAbortTests
         {
             allowProbeAdvance.Set();
             allowProbeAdvance.Dispose();
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CsvAsyncStreamReader_DisposedDuringBufferGrowth_NeverConsumesSecondRead()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] firstChunk = new byte[4096];
+        Array.Fill(firstChunk, (byte)'a');
+        byte[] remainingChunk = "bb\n"u8.ToArray();
+
+        using var stream = new SyncChunkThenRemainingStream(firstChunk, remainingChunk);
+        using var listener = new BufferGrowthPauseEventListener(8192);
+        await using var reader = Csv.CreateAsyncStreamReader(stream, leaveOpen: true, bufferSize: 4096);
+
+        Task<bool> pendingMoveTask = Task.Run(async () =>
+        {
+            listener.ArmCurrentThread();
+            return await reader.MoveNextAsync(ct).ConfigureAwait(false);
+        }, ct);
+
+        await listener.EnteredRent.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        await reader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.False(stream.IsDisposed);
+
+        listener.ReleaseRent();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
+            await pendingMoveTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal(1, stream.ReadCalls);
+
+        byte[] unread = new byte[remainingChunk.Length];
+        int read = stream.Read(unread, 0, unread.Length);
+        Assert.Equal(remainingChunk, unread[..read]);
+    }
+
+    private sealed class SyncChunkThenRemainingStream(byte[] firstChunk, byte[] remainingChunk) : Stream
+    {
+        private int readCalls;
+        private int remainingOffset;
+        private bool disposed;
+
+        public int ReadCalls => Volatile.Read(ref readCalls);
+        public bool IsDisposed => Volatile.Read(ref disposed);
+
+        public override bool CanRead => !disposed;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            int toCopy = Math.Min(count, remainingChunk.Length - remainingOffset);
+            remainingChunk.AsSpan(remainingOffset, toCopy).CopyTo(buffer.AsSpan(offset, toCopy));
+            remainingOffset += toCopy;
+            return toCopy;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            int call = Interlocked.Increment(ref readCalls);
+            if (call == 1)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            int toCopy = Math.Min(buffer.Length, remainingChunk.Length - remainingOffset);
+            remainingChunk.AsSpan(remainingOffset, toCopy).CopyTo(buffer.Span);
+            remainingOffset += toCopy;
+            return ValueTask.FromResult(toCopy);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            Volatile.Write(ref disposed, true);
+            base.Dispose(disposing);
+        }
+
+        public override ValueTask DisposeAsync()
+        {
+            Volatile.Write(ref disposed, true);
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class BufferGrowthPauseEventListener(int minSize) : EventListener
+    {
+        private readonly TaskCompletionSource enteredRent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim allowResume = new(initialState: false);
+        private int armedThreadId;
+        private int triggered;
+
+        public Task EnteredRent => enteredRent.Task;
+        public void ArmCurrentThread() => Volatile.Write(ref armedThreadId, Environment.CurrentManagedThreadId);
+        public void ReleaseRent() => allowResume.Set();
+
+        protected override void OnEventSourceCreated(EventSource eventSource)
+        {
+            if (eventSource.Name == "System.Buffers.ArrayPoolEventSource")
+            {
+                EnableEvents(eventSource, EventLevel.Verbose);
+            }
+        }
+
+        protected override void OnEventWritten(EventWrittenEventArgs eventData)
+        {
+            if (Volatile.Read(ref armedThreadId) != Environment.CurrentManagedThreadId ||
+                eventData.EventName != "BufferRented" ||
+                eventData.Payload is not { Count: >= 2 } payload ||
+                payload[1] is not int size ||
+                size < minSize)
+            {
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref triggered, 1, 0) == 0)
+            {
+                enteredRent.TrySetResult();
+                _ = allowResume.Wait(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        public override void Dispose()
+        {
+            Volatile.Write(ref armedThreadId, 0);
+            allowResume.Set();
+            base.Dispose();
+            allowResume.Dispose();
         }
     }
 }

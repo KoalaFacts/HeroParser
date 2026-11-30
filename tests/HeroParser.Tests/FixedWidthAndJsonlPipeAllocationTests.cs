@@ -730,34 +730,45 @@ public class FixedWidthAndJsonlPipeAllocationTests
         var ct = TestContext.Current.CancellationToken;
         const int segmentCount = 200;
 
-        var head = new ChainSegment("A"u8.ToArray(), 0);
-        ChainSegment tail = head;
+        using var smallBlockPool = new OneByteMemoryPool();
+        var trustPipe = new Pipe(new PipeOptions(pool: smallBlockPool, minimumSegmentSize: 1, pauseWriterThreshold: 0));
         long totalVisited = 0;
         ReadOnlySequence<byte> previousWindow = default;
 
-        for (int i = 1; i < segmentCount; i++)
+        for (int i = 0; i < segmentCount; i++)
+        {
+            await trustPipe.Writer.WriteAsync("B"u8.ToArray(), ct);
+            await trustPipe.Writer.FlushAsync(ct);
+
+            Assert.True(trustPipe.Reader.TryRead(out ReadResult readResult));
+            bool trusted = new PipeBufferWindow(readResult.Buffer).IsTrustedMemory(previousWindow, out long visited);
+            Assert.True(trusted);
+            totalVisited += visited;
+            previousWindow = readResult.Buffer;
+            trustPipe.Reader.AdvanceTo(readResult.Buffer.Start, readResult.Buffer.End);
+        }
+
+        // 200 incremental appends over System.IO.Pipelines.Pipe segments visit ~2 segments per step (~399), whereas quadratic walks visit ~20,100.
+        Assert.InRange(totalVisited, segmentCount - 1, 500);
+        await trustPipe.Writer.CompleteAsync();
+        await trustPipe.Reader.CompleteAsync();
+
+        var head = new ChainSegment("A"u8.ToArray(), 0);
+        ChainSegment tail = head;
+        for (int i = 1; i < 4; i++)
         {
             var next = new ChainSegment("B"u8.ToArray(), tail.RunningIndex + tail.Memory.Length);
             tail.SetNext(next);
             tail = next;
-
-            var sequence = new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length);
-            bool trusted = new PipeBufferWindow(sequence).IsTrustedMemory(previousWindow, out long visited);
-            Assert.True(trusted);
-            totalVisited += visited;
-            previousWindow = sequence;
         }
 
-        // 200 incremental appends visit ~2 segments per step (~398), whereas quadratic full walks visit ~20,100.
-        Assert.InRange(totalVisited, segmentCount - 1, 500);
-
+        var customTrustedSeq = new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length);
         using var untrustedManager = new CustomAsyncMutatingMemoryManager("C\n"u8.ToArray());
         var untrustedTail = new ChainSegment(untrustedManager.Memory, tail.RunningIndex + tail.Memory.Length);
         tail.SetNext(untrustedTail);
 
         var untrustedSequence = new ReadOnlySequence<byte>(head, 0, untrustedTail, untrustedTail.Memory.Length);
-        Assert.False(new PipeBufferWindow(untrustedSequence).IsTrustedMemory(previousWindow, out long untrustedVisited));
-        Assert.True(untrustedVisited <= 2);
+        Assert.False(new PipeBufferWindow(untrustedSequence).IsTrustedMemory(customTrustedSeq, out _));
 
         // Verify full end-to-end AsyncLocal isolation across FixedWidth, CSV, and JSONL when an untrusted tail segment is appended.
         var asyncLocal = new AsyncLocal<string?> { Value = "caller" };
@@ -781,16 +792,75 @@ public class FixedWidthAndJsonlPipeAllocationTests
         await using (var fwEnum = FixedWidth.ReadFromPipeReaderAsync(new TwoSegmentRefillPipeReader(head, untrustedSequence), cancellationToken: ct).GetAsyncEnumerator(ct))
         {
             Assert.True(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
-            Assert.Equal(segmentCount + 1, fwEnum.Current.Length);
+            Assert.Equal(5, fwEnum.Current.Length);
             Assert.False(await fwEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
             Assert.Equal("caller", asyncLocal.Value);
         }
 
-        await using var jsonlEnum = Jsonl.ReadLinesAsync(new TwoSegmentRefillPipeReader(head, untrustedSequence), cancellationToken: ct).GetAsyncEnumerator(ct);
-        Assert.True(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
-        Assert.Equal(segmentCount + 1, jsonlEnum.Current.Utf8.Length);
-        Assert.False(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
-        Assert.Equal("caller", asyncLocal.Value);
+        await using (var jsonlEnum = Jsonl.ReadLinesAsync(new TwoSegmentRefillPipeReader(head, untrustedSequence), cancellationToken: ct).GetAsyncEnumerator(ct))
+        {
+            Assert.True(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(5, jsonlEnum.Current.Utf8.Length);
+            Assert.False(await jsonlEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("caller", asyncLocal.Value);
+        }
+
+        // Verify interior custom segment mutation preserving Start/End segment references never bypasses AsyncLocal isolation.
+        foreach (string mode in new[] { "csv", "fw", "jsonl" })
+        {
+            using var swappedManager = new CustomAsyncMutatingMemoryManager(mode == "csv" ? ","u8.ToArray() : "x"u8.ToArray());
+            ReadOnlyMemory<byte> swappedMemory = swappedManager.Memory;
+            swappedManager.OnAccess = () => asyncLocal.Value = "mutated";
+
+            var swapHead = new ChainSegment("a"u8.ToArray(), 0);
+            var swapMiddle = new ChainSegment(mode == "csv" ? ","u8.ToArray() : "x"u8.ToArray(), 1);
+            var swapTail = new ChainSegment("b\n"u8.ToArray(), 2);
+            swapHead.SetNext(swapMiddle);
+            swapMiddle.SetNext(swapTail);
+
+            var swapPipe = new InteriorSwapPipeReader(swapHead, swapMiddle, swapTail, swappedMemory);
+            if (mode == "csv")
+            {
+                await using var e = Csv.ReadFromPipeReaderAsync(swapPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+                Assert.True(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("a", e.Current[0].ToString());
+                Assert.Equal("b", e.Current[1].ToString());
+                Assert.False(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+            else if (mode == "fw")
+            {
+                await using var e = FixedWidth.ReadFromPipeReaderAsync(swapPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+                Assert.True(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("axb", Encoding.UTF8.GetString(e.Current.RawRecord));
+                Assert.False(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+            else
+            {
+                await using var e = Jsonl.ReadLinesAsync(swapPipe, cancellationToken: ct).GetAsyncEnumerator(ct);
+                Assert.True(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("axb", e.Current.ToString());
+                Assert.False(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+
+            Assert.Equal("caller", asyncLocal.Value);
+        }
+    }
+
+    private sealed class OneByteMemoryPool : MemoryPool<byte>
+    {
+        public override int MaxBufferSize => 1;
+
+        public override IMemoryOwner<byte> Rent(int minBufferSize = -1)
+            => new SingleByteOwner();
+
+        protected override void Dispose(bool disposing) { }
+
+        private sealed class SingleByteOwner : IMemoryOwner<byte>
+        {
+            private byte[]? buffer = new byte[1];
+            public Memory<byte> Memory => buffer ?? throw new ObjectDisposedException(nameof(SingleByteOwner));
+            public void Dispose() => buffer = null;
+        }
     }
 
     private sealed class ChainSegment : ReadOnlySequenceSegment<byte>
@@ -802,6 +872,44 @@ public class FixedWidthAndJsonlPipeAllocationTests
         }
 
         public void SetNext(ChainSegment next) => Next = next;
+        public void SetMemory(ReadOnlyMemory<byte> memory) => Memory = memory;
+    }
+
+    private sealed class InteriorSwapPipeReader(
+        ChainSegment head,
+        ChainSegment middle,
+        ChainSegment tail,
+        ReadOnlyMemory<byte> swappedMiddleMemory) : PipeReader
+    {
+        private int step;
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            int current = step++;
+            if (current == 0)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, tail, 1), isCanceled: false, isCompleted: false));
+            }
+
+            if (current == 1)
+            {
+                middle.SetMemory(swappedMiddleMemory);
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
     }
 
     private sealed class CustomAsyncMutatingMemoryManager(byte[] data) : MemoryManager<byte>

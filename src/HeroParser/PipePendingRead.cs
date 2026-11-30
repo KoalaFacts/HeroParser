@@ -35,12 +35,14 @@ internal readonly ref struct PipeBufferWindow(ReadOnlySequence<byte> buffer)
         if (buffer.Start.GetObject() is ReadOnlySequenceSegment<byte> startSeg &&
             previouslyVerifiedWindow.Start.GetObject() is ReadOnlySequenceSegment<byte> prevStartSeg &&
             ReferenceEquals(startSeg, prevStartSeg) &&
+            IsImmutableSystemPipeSegment(startSeg) &&
             previouslyVerifiedWindow.End.GetObject() is ReadOnlySequenceSegment<byte> prevTailSeg &&
+            IsImmutableSystemPipeSegment(prevTailSeg) &&
             buffer.End.GetObject() is ReadOnlySequenceSegment<byte> endSeg)
         {
             long tailCount = 0;
             ReadOnlySequenceSegment<byte>? current = prevTailSeg;
-            while (current is not null)
+            while (current is not null && IsImmutableSystemPipeSegment(current))
             {
                 tailCount++;
                 if (!IsTrustedSegment(current.Memory))
@@ -75,6 +77,10 @@ internal readonly ref struct PipeBufferWindow(ReadOnlySequence<byte> buffer)
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsImmutableSystemPipeSegment(ReadOnlySequenceSegment<byte> segment)
+        => segment.GetType().Assembly == typeof(Pipe).Assembly;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool IsTrustedSegment(ReadOnlyMemory<byte> memory)
     {
         if (!MemoryMarshal.TryGetMemoryManager<byte, MemoryManager<byte>>(memory, out MemoryManager<byte>? manager))
@@ -86,6 +92,86 @@ internal readonly ref struct PipeBufferWindow(ReadOnlySequence<byte> buffer)
         return assembly == typeof(Pipe).Assembly
             || assembly == typeof(MemoryPool<byte>).Assembly
             || assembly == typeof(byte[]).Assembly;
+    }
+}
+
+internal interface IPipeAbandonedRead
+{
+    bool TryDrainOrGetActiveDrainTask(out Task? activeDrainTask);
+}
+
+internal static class PipeAbandonedReadRegistry
+{
+    private static readonly ConditionalWeakTable<PipeReader, List<IPipeAbandonedRead>> table = [];
+    private static int activeCount;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool TryDrainOrGetActiveDrainTask(PipeReader reader, out Task? activeDrainTask)
+    {
+        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        {
+            activeDrainTask = null;
+            return true;
+        }
+
+        return TryDrainBucket(bucket, out activeDrainTask);
+    }
+
+    private static bool TryDrainBucket(List<IPipeAbandonedRead> bucket, out Task? activeDrainTask)
+    {
+        IPipeAbandonedRead? current;
+        lock (bucket)
+        {
+            current = bucket.Count > 0 ? bucket[0] : null;
+        }
+
+        while (current is not null)
+        {
+            if (!current.TryDrainOrGetActiveDrainTask(out activeDrainTask))
+            {
+                return false;
+            }
+
+            lock (bucket)
+            {
+                if (bucket.Remove(current))
+                {
+                    _ = Interlocked.Decrement(ref activeCount);
+                }
+
+                current = bucket.Count > 0 ? bucket[0] : null;
+            }
+        }
+
+        activeDrainTask = null;
+        return true;
+    }
+
+    public static void Register(PipeReader reader, IPipeAbandonedRead read)
+    {
+        List<IPipeAbandonedRead> bucket = table.GetOrCreateValue(reader);
+        lock (bucket)
+        {
+            if (!bucket.Contains(read))
+            {
+                bucket.Add(read);
+                _ = Interlocked.Increment(ref activeCount);
+            }
+        }
+    }
+
+    public static void Unregister(PipeReader reader, IPipeAbandonedRead read)
+    {
+        if (table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        {
+            lock (bucket)
+            {
+                if (bucket.Remove(read))
+                {
+                    _ = Interlocked.Decrement(ref activeCount);
+                }
+            }
+        }
     }
 }
 
@@ -109,7 +195,7 @@ internal interface IPipePendingReadHost
 /// <see cref="PipeReader"/> refills, inline-scheduler trampolining, cancellation/abort draining,
 /// and context isolation across CSV, Fixed-Width, and JSONL pipe readers.
 /// </summary>
-internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
+internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAbandonedRead
     where TOwner : class, IPipePendingReadHost
 {
     private const int HANDOFF_NONE = 0;
@@ -137,8 +223,6 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
 
     private static readonly ContextCallback runCallbackInContext = static state =>
         ((PipePendingRead<TOwner>)state!).OnReadCompletedCore();
-
-    private static readonly ConditionalWeakTable<PipeReader, List<object>> unsubscribedAbandonedReads = [];
 
     private readonly TOwner owner;
     private readonly Action onReadCompleted;
@@ -388,7 +472,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
             }
             finally
             {
-                pending.UntrackUnsubscribedAbandonedRead();
+                PipeAbandonedReadRegistry.Unregister(pending.owner.PipeReader, pending);
                 _ = Interlocked.Exchange(ref pending.handoffState, HANDOFF_ABORTED);
                 Volatile.Read(ref pending.drainCompletedTcs)?.TrySetResult();
             }
@@ -620,6 +704,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         }
 
         owner.DetachPendingRead(keepForDeferredDrain: true);
+        PipeAbandonedReadRegistry.Register(owner.PipeReader, this);
         if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_DRAINING) != HANDOFF_ABORT_DRAINING)
         {
             Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
@@ -647,35 +732,12 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         }
     }
 
-    private void TrackUnsubscribedAbandonedRead()
-    {
-        List<object> bucket = unsubscribedAbandonedReads.GetOrCreateValue(owner.PipeReader);
-        lock (bucket)
-        {
-            if (!bucket.Contains(this))
-            {
-                bucket.Add(this);
-            }
-        }
-    }
-
-    private void UntrackUnsubscribedAbandonedRead()
-    {
-        if (unsubscribedAbandonedReads.TryGetValue(owner.PipeReader, out List<object>? bucket))
-        {
-            lock (bucket)
-            {
-                _ = bucket.Remove(this);
-            }
-        }
-    }
-
     private void StartFallbackDrainPoll()
     {
-        TrackUnsubscribedAbandonedRead();
+        PipeAbandonedReadRegistry.Register(owner.PipeReader, this);
         if (Volatile.Read(ref handoffState) == HANDOFF_ABORTED || TryDrainCompleted())
         {
-            UntrackUnsubscribedAbandonedRead();
+            PipeAbandonedReadRegistry.Unregister(owner.PipeReader, this);
             return;
         }
 
@@ -692,7 +754,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
 
         if (Volatile.Read(ref self.handoffState) == HANDOFF_ABORTED || self.TryDrainCompleted())
         {
-            self.UntrackUnsubscribedAbandonedRead();
+            PipeAbandonedReadRegistry.Unregister(self.owner.PipeReader, self);
             return true;
         }
 

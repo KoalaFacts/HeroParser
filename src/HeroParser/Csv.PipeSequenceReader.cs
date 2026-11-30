@@ -613,6 +613,18 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                         }
                     }
 
+                    if (!PipeAbandonedReadRegistry.TryDrainOrGetActiveDrainTask(reader, out Task? sharedDrainTask))
+                    {
+                        if (sharedDrainTask is not null)
+                        {
+                            Volatile.Write(ref lifecycleState, STATE_PENDING);
+                            handedOffToPending = true;
+                            return WaitForAbandonedDrainAndMoveNextAsync(sharedDrainTask, cancellationToken);
+                        }
+
+                        throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
+                    }
+
                     ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {

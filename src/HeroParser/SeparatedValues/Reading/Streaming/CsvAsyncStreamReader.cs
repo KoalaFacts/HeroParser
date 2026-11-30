@@ -655,12 +655,19 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
             int newSize = Math.Min(capacity * 2, maxBuffer);
             var newBuffer = RentBuffer(newSize);
+            if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
+            {
+                ReturnBuffer(newBuffer);
+                ThrowIfDisposed();
+            }
+
             buffer.AsSpan(0, length).CopyTo(newBuffer);
             ReturnBuffer(buffer);
             buffer = newBuffer;
             capacity = Math.Min(buffer.Length, maxBuffer);
         }
 
+        ThrowIfDisposed();
         ValueTask<int> readTask = stream.ReadAsync(buffer.AsMemory(length, capacity - length), cancellationToken);
         if (readTask.IsCompletedSuccessfully)
         {

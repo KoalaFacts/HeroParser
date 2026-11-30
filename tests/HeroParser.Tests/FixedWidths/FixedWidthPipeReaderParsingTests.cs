@@ -2212,6 +2212,50 @@ public class FixedWidthPipeReaderParsingTests
             await writeTask.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
             await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
         }
+
+        // 3. Non-ASCII-newline fallback when PipeReader.AsStream throws still completes the PipeReader.
+        {
+            var failingPipe = new ThrowingAsStreamPipeReader();
+            await using var enumerator = FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(Encoding.Unicode)
+                .FromPipeReaderAsync(failingPipe, ct)
+                .GetAsyncEnumerator(ct);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("as-stream-failed", ex.Message);
+            Assert.Equal(1, failingPipe.CompleteCalls);
+        }
+    }
+
+    private sealed class ThrowingAsStreamPipeReader : PipeReader
+    {
+        private int completeCalls;
+
+        public int CompleteCalls => Volatile.Read(ref completeCalls);
+
+        public override Stream AsStream(bool leaveOpen = false)
+            => throw new InvalidOperationException("as-stream-failed");
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) => Interlocked.Increment(ref completeCalls);
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            Interlocked.Increment(ref completeCalls);
+            return ValueTask.CompletedTask;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
     }
 
     private sealed class DecoderOnlyUtf8Encoding : UTF8Encoding

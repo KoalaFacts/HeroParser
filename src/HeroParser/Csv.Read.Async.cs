@@ -233,25 +233,31 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
 
         public async ValueTask DisposeAsync()
         {
-            if (pipeReader is not null)
+            try
             {
-                pipeCompleted = true;
-                await pipeReader.DisposeAsync().ConfigureAwait(false);
-                pipeReader = null;
+                if (pipeReader is not null)
+                {
+                    pipeCompleted = true;
+                    await pipeReader.DisposeAsync().ConfigureAwait(false);
+                    pipeReader = null;
+                }
+                else if (!pipeCompleted)
+                {
+                    pipeCompleted = true;
+                    await reader.CompleteAsync().ConfigureAwait(false);
+                }
             }
-            else if (!pipeCompleted)
+            finally
             {
-                pipeCompleted = true;
-                await reader.CompleteAsync().ConfigureAwait(false);
-            }
+                if (scratchBuffer is not null)
+                {
+                    byte[] toReturn = scratchBuffer;
+                    scratchBuffer = null;
+                    ArrayPool<byte>.Shared.Return(toReturn);
+                }
 
-            if (scratchBuffer is not null)
-            {
-                ArrayPool<byte>.Shared.Return(scratchBuffer);
-                scratchBuffer = null;
+                linkedCancellationSource?.Dispose();
             }
-
-            linkedCancellationSource?.Dispose();
         }
     }
 }

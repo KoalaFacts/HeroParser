@@ -4760,4 +4760,47 @@ public class PipeReaderRegistrationAbortTests
             }
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CsvTypedPipeReader_DisposeWhenCompleteThrows_StillDisposesLinkedCancellationSource()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var cts1 = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var cts2 = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+        var pipe = new CompleteThrowsPipeReader();
+        var enumerator = Csv.DeserializeRecordsAsync<CoveragePerson>(pipe, cancellationToken: cts1.Token)
+            .GetAsyncEnumerator(cts2.Token);
+
+        FieldInfo? linkedCtsField = enumerator.GetType()
+            .GetField("linkedCancellationSource", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(linkedCtsField);
+        var linked = Assert.IsAssignableFrom<CancellationTokenSource>(linkedCtsField.GetValue(enumerator));
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("complete-failed", ex.Message);
+        Assert.Throws<ObjectDisposedException>(() => { _ = linked.Token; });
+    }
+
+    private sealed class CompleteThrowsPipeReader : PipeReader
+    {
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) => throw new InvalidOperationException("complete-failed");
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+            => ValueTask.FromException(new InvalidOperationException("complete-failed"));
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+    }
 }

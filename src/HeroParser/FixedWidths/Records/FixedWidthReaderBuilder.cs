@@ -772,13 +772,16 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             var options = GetOptions();
             if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
             {
+                Stream pipeStream = reader.AsStream(leaveOpen: true);
                 readerOwnershipTransferred = true;
-                await using var pipeStream = reader.AsStream(leaveOpen: true);
                 try
                 {
-                    await foreach (var record in FromStreamAsync(pipeStream, cancellationToken).ConfigureAwait(false))
+                    await using (pipeStream.ConfigureAwait(false))
                     {
-                        yield return record;
+                        await foreach (var record in FromStreamAsync(pipeStream, cancellationToken).ConfigureAwait(false))
+                        {
+                            yield return record;
+                        }
                     }
                 }
                 finally

@@ -3108,6 +3108,8 @@ public class PipeReaderRegistrationAbortTests
                 if (throwInAdvance)
                 {
                     pipe.CompleteSecondReadWithResult();
+                    await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                        await moveNext(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
                     Assert.False(await moveNext(token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
                 }
                 else
@@ -3307,6 +3309,7 @@ public class PipeReaderRegistrationAbortTests
     {
         private int reads;
         private int getResultCalls;
+        private bool readingActive;
         private bool throwAdvanceArmed;
         private ManualResetValueTaskSourceCore<ReadResult> core;
 
@@ -3321,6 +3324,8 @@ public class PipeReaderRegistrationAbortTests
                 throwAdvanceArmed = false;
                 throw new InvalidOperationException("advance-boom");
             }
+
+            Volatile.Write(ref readingActive, false);
         }
 
         public override void CancelPendingRead() { }
@@ -3328,6 +3333,12 @@ public class PipeReaderRegistrationAbortTests
 
         public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
         {
+            if (Volatile.Read(ref readingActive))
+            {
+                throw new InvalidOperationException("Reading is already in progress.");
+            }
+
+            Volatile.Write(ref readingActive, true);
             int read = Interlocked.Increment(ref reads);
             if (read == 1)
             {
@@ -3345,6 +3356,11 @@ public class PipeReaderRegistrationAbortTests
 
         public override bool TryRead(out ReadResult result)
         {
+            if (Volatile.Read(ref readingActive))
+            {
+                throw new InvalidOperationException("Reading is already in progress.");
+            }
+
             result = default;
             return false;
         }

@@ -314,20 +314,26 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             CancellationToken token)
             where TException : Exception
         {
-            var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
-            ValueTask<FlushResult> pausedFlush;
-            ValueTask<bool> pendingMove;
             if (firstChunk is not null)
             {
+                var readerScheduler = new DeferredPipeScheduler();
+                var pipe = new Pipe(new PipeOptions(
+                    pauseWriterThreshold: 16,
+                    resumeWriterThreshold: 8,
+                    readerScheduler: readerScheduler,
+                    useSynchronizationContext: false));
                 await pipe.Writer.WriteAsync(firstChunk, token);
                 await using var enumerator = createEnumerator(pipe.Reader);
-                pendingMove = enumerator.MoveNextAsync();
+                ValueTask<bool> pendingMove = enumerator.MoveNextAsync();
                 Assert.False(pendingMove.IsCompleted);
-                pausedFlush = pipe.Writer.WriteAsync(new byte[32], token);
+                ValueTask<FlushResult> pausedFlush = pipe.Writer.WriteAsync(new byte[32], token);
+                Assert.False(pendingMove.IsCompleted);
                 Assert.False(pausedFlush.IsCompleted);
 
                 try
                 {
+                    readerScheduler.ReleaseAndDrain();
+
                     await Assert.ThrowsAsync<TException>(async () =>
                         await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
 
@@ -337,29 +343,31 @@ public class FixedWidthAndJsonlPipeLifecycleTests
                 }
                 finally
                 {
+                    readerScheduler.ReleaseAndDrain();
                     await pipe.Writer.CompleteAsync();
                 }
 
                 return;
             }
 
-            await using var syncEnumerator = createEnumerator(pipe.Reader);
-            pausedFlush = pipe.Writer.WriteAsync(new byte[32], token);
-            Assert.False(pausedFlush.IsCompleted);
-            pendingMove = syncEnumerator.MoveNextAsync();
+            var syncPipe = new Pipe(new PipeOptions(pauseWriterThreshold: 16, resumeWriterThreshold: 8));
+            await using var syncEnumerator = createEnumerator(syncPipe.Reader);
+            ValueTask<FlushResult> syncPausedFlush = syncPipe.Writer.WriteAsync(new byte[32], token);
+            Assert.False(syncPausedFlush.IsCompleted);
+            ValueTask<bool> syncPendingMove = syncEnumerator.MoveNextAsync();
 
             try
             {
                 await Assert.ThrowsAsync<TException>(async () =>
-                    await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+                    await syncPendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
 
                 // Writer must already be unblocked BEFORE DisposeAsync() runs.
-                FlushResult flush = await pausedFlush.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
+                FlushResult flush = await syncPausedFlush.AsTask().WaitAsync(TimeSpan.FromSeconds(5), token);
                 Assert.False(flush.IsCanceled);
             }
             finally
             {
-                await pipe.Writer.CompleteAsync();
+                await syncPipe.Writer.CompleteAsync();
             }
         }
     }
@@ -1668,5 +1676,56 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
         public override void CancelPendingRead() { }
         public override void Complete(Exception? exception = null) { }
+    }
+
+    private sealed class DeferredPipeScheduler : PipeScheduler
+    {
+#if NET9_0_OR_GREATER
+        private readonly Lock sync = new();
+#else
+        private readonly object sync = new();
+#endif
+        private readonly Queue<(Action<object?> Action, object? State)> pending = new();
+        private bool released;
+
+        public override void Schedule(Action<object?> action, object? state)
+        {
+            bool runImmediately;
+            lock (sync)
+            {
+                if (released)
+                {
+                    runImmediately = true;
+                }
+                else
+                {
+                    pending.Enqueue((action, state));
+                    runImmediately = false;
+                }
+            }
+
+            if (runImmediately)
+            {
+                action(state);
+            }
+        }
+
+        public void ReleaseAndDrain()
+        {
+            while (true)
+            {
+                (Action<object?> Action, object? State) next;
+                lock (sync)
+                {
+                    released = true;
+                    if (!pending.TryDequeue(out next))
+                    {
+                        return;
+                    }
+                }
+
+                next.Action(next.State);
+            }
+        }
     }
 }

@@ -456,7 +456,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (keepForDeferredDrain)
             {
                 ColdAsyncState cold = asyncState ??= new ColdAsyncState();
-                cold.AbandonedPendingRead = cold.PendingRead;
+                cold.AbandonedPendingRead = cold.PendingRead ?? cold.AbandonedPendingRead;
                 cold.PendingRead = null;
             }
             else if (asyncState is not null)
@@ -473,7 +473,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 cold.AbandonedPendingRead = null;
             }
 
-            PipeAbandonedReadRegistry.DrainCompleted(reader);
+            PipeAbandonedReadRegistry.DrainCompleted(reader, asyncState?.AbandonedPendingRead);
         }
 
         void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
@@ -638,37 +638,40 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             unadvanced.UnadvancedConsumed = default;
             unadvanced.UnadvancedExamined = default;
 
-            Exception? replayAdvanceError = null;
+            // Probe ReadAsync first so we never replay stale SequencePositions onto a recycled Pipe
+            // segment when a wrapper forwarded the prior AdvanceTo before throwing.
             try
             {
-                reader.AdvanceTo(consumed, examined);
-            }
-            catch (Exception ex) when (ex is not StackOverflowException)
-            {
-                replayAdvanceError = ex;
-            }
-
-            if (replayAdvanceError is null)
-            {
-                return reader.ReadAsync(cancellationToken);
-            }
-
-            try
-            {
-                ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
-                if (readTask.IsFaulted)
+                ValueTask<ReadResult> probeTask = reader.ReadAsync(cancellationToken);
+                if (probeTask.IsCompleted && !probeTask.IsCompletedSuccessfully)
                 {
-                    _ = readTask.GetAwaiter().GetResult();
+                    _ = probeTask.GetAwaiter().GetResult();
                 }
 
-                return readTask;
+                return probeTask;
             }
             catch (InvalidOperationException)
+            {
+                // Inner PipeReader still has an active unadvanced read (AdvanceTo threw before forwarding).
+                try
+                {
+                    reader.AdvanceTo(consumed, examined);
+                }
+                catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+                {
+                    unadvanced.HasUnadvancedRead = true;
+                    unadvanced.UnadvancedConsumed = consumed;
+                    unadvanced.UnadvancedExamined = examined;
+                    throw;
+                }
+
+                return reader.ReadAsync(cancellationToken);
+            }
+            catch (Exception)
             {
                 unadvanced.HasUnadvancedRead = true;
                 unadvanced.UnadvancedConsumed = consumed;
                 unadvanced.UnadvancedExamined = examined;
-                ExceptionDispatchInfo.Capture(replayAdvanceError).Throw();
                 throw;
             }
         }
@@ -773,11 +776,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     repeatUnadvanced.HasUnadvancedRead = false;
                     repeatUnadvanced.UnadvancedConsumed = default;
                     repeatUnadvanced.UnadvancedExamined = default;
-                    try
-                    {
-                        reader.AdvanceTo(consumed, consumed);
-                    }
-                    catch (Exception ex) when (ex is not StackOverflowException)
+                    if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, out _))
                     {
                         repeatUnadvanced.HasUnadvancedRead = true;
                         repeatUnadvanced.UnadvancedConsumed = consumed;
@@ -834,11 +833,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     unadvanced.HasUnadvancedRead = false;
                     unadvanced.UnadvancedConsumed = default;
                     unadvanced.UnadvancedExamined = default;
-                    try
-                    {
-                        reader.AdvanceTo(consumed, consumed);
-                    }
-                    catch (Exception ex) when (ex is not StackOverflowException)
+                    if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, out _))
                     {
                         unadvanced.HasUnadvancedRead = true;
                         unadvanced.UnadvancedConsumed = consumed;

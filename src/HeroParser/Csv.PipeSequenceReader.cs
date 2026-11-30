@@ -837,14 +837,15 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                             }
 
                             Csv.EnsureRowSize(unconsumedLength, options.MaxRowSize);
-                            ReleaseBufferedRead(buffer.GetPosition(windowConsumed));
+                            SequencePosition consumedPosition = buffer.GetPosition(windowConsumed);
                             windowConsumed = 0;
+                            ReleaseBufferedRead(consumedPosition);
                             hasRow = false;
                             return false;
 
                         case CsvBatchStep.EndOfInput:
-                            ReleaseBufferedRead(buffer.End);
                             windowConsumed = 0;
+                            ReleaseBufferedRead(buffer.End);
                             hasRow = false;
                             return true;
 
@@ -1124,7 +1125,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         if (keepForDeferredDrain)
         {
             AuxState cold = auxState ??= new AuxState();
-            cold.AbandonedPendingRead = cold.PendingRead;
+            cold.AbandonedPendingRead = cold.PendingRead ?? cold.AbandonedPendingRead;
             cold.PendingRead = null;
         }
         else if (auxState is not null)
@@ -1141,7 +1142,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             cold.AbandonedPendingRead = null;
         }
 
-        PipeAbandonedReadRegistry.DrainCompleted(reader);
+        PipeAbandonedReadRegistry.DrainCompleted(reader, auxState?.AbandonedPendingRead);
     }
 
     void IPipePendingReadHost.OnPendingReadAborted(bool preserveRowResult, bool pendingResult)
@@ -1574,11 +1575,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 unadvanced.HasUnadvancedRead = false;
                 unadvanced.UnadvancedConsumed = default;
                 unadvanced.UnadvancedExamined = default;
-                try
-                {
-                    reader.AdvanceTo(consumed, consumed);
-                }
-                catch (Exception ex) when (ex is not StackOverflowException)
+                if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, out _))
                 {
                     unadvanced.HasUnadvancedRead = true;
                     unadvanced.UnadvancedConsumed = consumed;
@@ -1815,11 +1812,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             repeatUnadvanced.HasUnadvancedRead = false;
             repeatUnadvanced.UnadvancedConsumed = default;
             repeatUnadvanced.UnadvancedExamined = default;
-            try
-            {
-                reader.AdvanceTo(consumed, consumed);
-            }
-            catch (Exception ex) when (ex is not StackOverflowException)
+            if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, out _))
             {
                 repeatUnadvanced.HasUnadvancedRead = true;
                 repeatUnadvanced.UnadvancedConsumed = consumed;
@@ -1879,37 +1872,40 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         unadvanced.UnadvancedConsumed = default;
         unadvanced.UnadvancedExamined = default;
 
-        Exception? replayAdvanceError = null;
+        // Probe ReadAsync first so we never replay stale SequencePositions onto a recycled Pipe
+        // segment when a wrapper forwarded the prior AdvanceTo before throwing.
         try
         {
-            reader.AdvanceTo(consumed, examined);
-        }
-        catch (Exception ex) when (ex is not StackOverflowException)
-        {
-            replayAdvanceError = ex;
-        }
-
-        if (replayAdvanceError is null)
-        {
-            return reader.ReadAsync(cancellationToken);
-        }
-
-        try
-        {
-            ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
-            if (readTask.IsFaulted)
+            ValueTask<ReadResult> probeTask = reader.ReadAsync(cancellationToken);
+            if (probeTask.IsCompleted && !probeTask.IsCompletedSuccessfully)
             {
-                _ = readTask.GetAwaiter().GetResult();
+                _ = probeTask.GetAwaiter().GetResult();
             }
 
-            return readTask;
+            return probeTask;
         }
         catch (InvalidOperationException)
+        {
+            // Inner PipeReader still has an active unadvanced read (AdvanceTo threw before forwarding).
+            try
+            {
+                reader.AdvanceTo(consumed, examined);
+            }
+            catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+            {
+                unadvanced.HasUnadvancedRead = true;
+                unadvanced.UnadvancedConsumed = consumed;
+                unadvanced.UnadvancedExamined = examined;
+                throw;
+            }
+
+            return reader.ReadAsync(cancellationToken);
+        }
+        catch (Exception)
         {
             unadvanced.HasUnadvancedRead = true;
             unadvanced.UnadvancedConsumed = consumed;
             unadvanced.UnadvancedExamined = examined;
-            ExceptionDispatchInfo.Capture(replayAdvanceError).Throw();
             throw;
         }
     }
@@ -1966,6 +1962,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             : default;
         bool retainTrusted = nextRetained.Start.GetObject() is not null;
 
+        windowConsumed = 0;
         HasBufferedRead = false;
         BufferedIsTrustedMemory = false;
         BufferedIsCompleted = false;

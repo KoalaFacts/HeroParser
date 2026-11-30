@@ -429,6 +429,62 @@ internal static class PipeAbandonedReadRegistry
         return true;
     }
 
+    public static bool TryReleaseUnadvancedRead(PipeReader reader, ref SequencePosition consumed, out Exception? error)
+    {
+        bool gotProbe;
+        ReadResult probeResult;
+        try
+        {
+            gotProbe = reader.TryRead(out probeResult);
+        }
+        catch (Exception probeEx) when (probeEx is InvalidOperationException or NotSupportedException)
+        {
+            // Either an unadvanced ReadResult is still active on the inner PipeReader (prior AdvanceTo threw
+            // before forwarding) or a custom PipeReader does not implement TryRead.
+            try
+            {
+                reader.AdvanceTo(consumed, consumed);
+                consumed = default;
+                error = null;
+                return true;
+            }
+            catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+            {
+                error = advanceEx;
+                return false;
+            }
+        }
+        catch (Exception otherProbeEx) when (otherProbeEx is not StackOverflowException)
+        {
+            error = otherProbeEx;
+            return false;
+        }
+
+        if (!gotProbe)
+        {
+            // The prior AdvanceTo already forwarded to the inner PipeReader and no new read is active;
+            // do not replay stale SequencePositions that might target recycled Pipe segments.
+            consumed = default;
+            error = null;
+            return true;
+        }
+
+        SequencePosition freshStart = probeResult.Buffer.Start;
+        try
+        {
+            reader.AdvanceTo(freshStart, freshStart);
+            consumed = default;
+            error = null;
+            return true;
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            consumed = freshStart;
+            error = ex;
+            return false;
+        }
+    }
+
     public static void Register(PipeReader reader, IPipeAbandonedRead read)
     {
         List<IPipeAbandonedRead> bucket = table.GetOrCreateValue(reader);
@@ -492,6 +548,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
     private const int HANDOFF_ABORT_DELAYED_DRAIN = 9;
     private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 10;
     private const int HANDOFF_ABORT_PROBING = 11;
+    private const int HANDOFF_ABORT_UNADVANCED_DRAIN = 12;
 
     private const int GATE_OPEN = 0;
     private const int GATE_ADVANCING = 1;
@@ -520,6 +577,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
     private bool pendingResult;
     private Exception? pendingException;
     private Exception? abortedException;
+    private SequencePosition unadvancedDrainedStart;
     private TaskCompletionSource? drainCompletedTcs;
     private int pipeCompletionGate;
     private int inFlight;
@@ -557,6 +615,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
         callbackExecutionContext = null;
         registeringThreadId = 0;
         abortedException = null;
+        unadvancedDrainedStart = default;
         drainCompletedTcs = null;
         Volatile.Write(ref pipeCompletionGate, GATE_OPEN);
         Volatile.Write(ref handoffState, HANDOFF_NONE);
@@ -716,38 +775,51 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
         builder.Start(ref scope);
     }
 
-    private Exception ConsumeAbortException(bool preserveRowResult = false)
+    private Exception ConsumeAbortException(bool preserveRowResult = false, bool hasUnadvancedDrain = false)
     {
-        owner.DetachPendingRead(keepForDeferredDrain: false);
+        owner.DetachPendingRead(keepForDeferredDrain: hasUnadvancedDrain);
         owner.OnPendingReadAborted(preserveRowResult, pendingResult);
         readAwaiter = default;
         cancellationToken = default;
         callbackExecutionContext = null;
         Exception abortEx = abortedException!;
         abortedException = null;
-        _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORTED);
+        if (hasUnadvancedDrain)
+        {
+            PipeAbandonedReadRegistry.Register(owner.PipeReader, this);
+            _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORT_UNADVANCED_DRAIN);
+        }
+        else
+        {
+            _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORTED);
+        }
+
         Volatile.Read(ref drainCompletedTcs)?.TrySetResult();
         return abortEx;
     }
 
-    private void DrainAndMarkAborted()
+    private bool DrainAndMarkAborted()
     {
         var scope = new DrainScope(this);
         var builder = AsyncValueTaskMethodBuilder.Create();
         builder.Start(ref scope);
+        return scope.FullyAborted;
     }
 
-    private readonly struct DrainScope(PipePendingRead<TOwner> pending) : IAsyncStateMachine
+    private struct DrainScope(PipePendingRead<TOwner> pending) : IAsyncStateMachine
     {
+        public bool FullyAborted;
+
         public void MoveNext()
         {
             var awaiter = pending.readAwaiter;
             pending.readAwaiter = default;
             pending.callbackExecutionContext = null;
+            bool unadvancedDrain = false;
             try
             {
                 ReadResult drained = awaiter.GetResult();
-                pending.AdvanceDrainedBufferIfOpen(drained);
+                unadvancedDrain = !pending.TryAdvanceDrainedBufferIfOpen(drained.Buffer.Start);
             }
             catch (Exception drainEx) when (drainEx is not StackOverflowException)
             {
@@ -755,26 +827,44 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
             }
             finally
             {
-                PipeAbandonedReadRegistry.Unregister(pending.owner.PipeReader, pending);
-                _ = Interlocked.Exchange(ref pending.handoffState, HANDOFF_ABORTED);
-                Volatile.Read(ref pending.drainCompletedTcs)?.TrySetResult();
+                if (unadvancedDrain)
+                {
+                    FullyAborted = false;
+                    pending.owner.DetachPendingRead(keepForDeferredDrain: true);
+                    PipeAbandonedReadRegistry.Register(pending.owner.PipeReader, pending);
+                    _ = Interlocked.Exchange(ref pending.handoffState, HANDOFF_ABORT_UNADVANCED_DRAIN);
+                    Interlocked.Exchange(ref pending.drainCompletedTcs, null)?.TrySetResult();
+                }
+                else
+                {
+                    FullyAborted = true;
+                    PipeAbandonedReadRegistry.Unregister(pending.owner.PipeReader, pending);
+                    _ = Interlocked.Exchange(ref pending.handoffState, HANDOFF_ABORTED);
+                    Volatile.Read(ref pending.drainCompletedTcs)?.TrySetResult();
+                }
             }
         }
 
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
-    private void AdvanceDrainedBufferIfOpen(ReadResult drained)
+    private bool TryAdvanceDrainedBufferIfOpen(SequencePosition start)
     {
         if (owner.HasCompletedPipeReader ||
             Interlocked.CompareExchange(ref pipeCompletionGate, GATE_ADVANCING, GATE_OPEN) != GATE_OPEN)
         {
-            return;
+            return true;
         }
 
         try
         {
-            owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+            owner.PipeReader.AdvanceTo(start, start);
+            return true;
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            unadvancedDrainedStart = start;
+            return false;
         }
         finally
         {
@@ -860,6 +950,60 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
                 return true;
             }
 
+            if (state == HANDOFF_ABORT_UNADVANCED_DRAIN)
+            {
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_UNADVANCED_DRAIN) != HANDOFF_ABORT_UNADVANCED_DRAIN)
+                {
+                    continue;
+                }
+
+                if (owner.HasCompletedPipeReader || Volatile.Read(ref pipeCompletionGate) == GATE_DISPOSING)
+                {
+                    unadvancedDrainedStart = default;
+                    PipeAbandonedReadRegistry.Unregister(owner.PipeReader, this);
+                    _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORTED);
+                    Volatile.Read(ref drainCompletedTcs)?.TrySetResult();
+                    return true;
+                }
+
+                if (Interlocked.CompareExchange(ref pipeCompletionGate, GATE_ADVANCING, GATE_OPEN) != GATE_OPEN)
+                {
+                    if (Volatile.Read(ref pipeCompletionGate) == GATE_DISPOSING)
+                    {
+                        unadvancedDrainedStart = default;
+                        PipeAbandonedReadRegistry.Unregister(owner.PipeReader, this);
+                        _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORTED);
+                        Volatile.Read(ref drainCompletedTcs)?.TrySetResult();
+                        return true;
+                    }
+
+                    _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORT_UNADVANCED_DRAIN);
+                    return false;
+                }
+
+                bool released;
+                try
+                {
+                    released = PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(owner.PipeReader, ref unadvancedDrainedStart, out _);
+                }
+                finally
+                {
+                    _ = Interlocked.CompareExchange(ref pipeCompletionGate, GATE_OPEN, GATE_ADVANCING);
+                }
+
+                if (released)
+                {
+                    PipeAbandonedReadRegistry.Unregister(owner.PipeReader, this);
+                    _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORTED);
+                    Volatile.Read(ref drainCompletedTcs)?.TrySetResult();
+                    return true;
+                }
+
+                _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORT_UNADVANCED_DRAIN);
+                Interlocked.Exchange(ref drainCompletedTcs, null)?.TrySetResult();
+                return false;
+            }
+
             if (state != HANDOFF_ABORT_DELAYED_DRAIN)
             {
                 return false;
@@ -884,8 +1028,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
             }
 
             Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
-            DrainAndMarkAborted();
-            return true;
+            return DrainAndMarkAborted();
         }
     }
 
@@ -952,8 +1095,11 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
 
         if (readAwaiter.IsCompleted)
         {
-            DrainAndMarkAborted();
-            owner.DetachPendingRead(keepForDeferredDrain: false);
+            if (DrainAndMarkAborted())
+            {
+                owner.DetachPendingRead(keepForDeferredDrain: false);
+            }
+
             return;
         }
 
@@ -981,8 +1127,11 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
 
         if (readAwaiter.IsCompleted)
         {
-            DrainAndMarkAborted();
-            owner.DetachPendingRead(keepForDeferredDrain: false);
+            if (DrainAndMarkAborted())
+            {
+                owner.DetachPendingRead(keepForDeferredDrain: false);
+            }
+
             return;
         }
 
@@ -993,8 +1142,11 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
             Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
             if (readAwaiter.IsCompleted)
             {
-                DrainAndMarkAborted();
-                owner.DetachPendingRead(keepForDeferredDrain: false);
+                if (DrainAndMarkAborted())
+                {
+                    owner.DetachPendingRead(keepForDeferredDrain: false);
+                }
+
                 return;
             }
 
@@ -1006,6 +1158,11 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
         if (TryDrainCompleted())
         {
             owner.DetachPendingRead(keepForDeferredDrain: false);
+            return;
+        }
+
+        if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_UNADVANCED_DRAIN)
+        {
             return;
         }
 
@@ -1106,10 +1263,11 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
             var awaiter = readAwaiter;
             readAwaiter = default;
             Exception abortEx;
+            bool unadvancedDrain = false;
             try
             {
                 ReadResult drained = awaiter.GetResult();
-                AdvanceDrainedBufferIfOpen(drained);
+                unadvancedDrain = !TryAdvanceDrainedBufferIfOpen(drained.Buffer.Start);
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
@@ -1117,7 +1275,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
             }
             finally
             {
-                abortEx = ConsumeAbortException();
+                abortEx = ConsumeAbortException(hasUnadvancedDrain: unadvancedDrain);
             }
 
             CompleteException(abortEx);
@@ -1135,8 +1293,8 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
             readAwaiter = default;
             if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
             {
-                owner.PipeReader.AdvanceTo(result.Buffer.Start, result.Buffer.Start);
-                abortFailure = ConsumeAbortException();
+                bool hasUnadvanced = !TryAdvanceDrainedBufferIfOpen(result.Buffer.Start);
+                abortFailure = ConsumeAbortException(hasUnadvancedDrain: hasUnadvanced);
             }
             else
             {
@@ -1211,8 +1369,8 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
                     ReadResult nextResult = nextRead.Result;
                     if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED)
                     {
-                        owner.PipeReader.AdvanceTo(nextResult.Buffer.Start, nextResult.Buffer.Start);
-                        abortFailure = ConsumeAbortException();
+                        bool hasUnadvanced = !TryAdvanceDrainedBufferIfOpen(nextResult.Buffer.Start);
+                        abortFailure = ConsumeAbortException(hasUnadvancedDrain: hasUnadvanced);
                         break;
                     }
 

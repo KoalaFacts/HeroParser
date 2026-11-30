@@ -6,10 +6,12 @@ using HeroParser.FixedWidths;
 using HeroParser.FixedWidths.Streaming;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Streaming;
+using HeroParser.Tests.Memory;
 using Xunit;
 
 namespace HeroParser.Tests.Internal;
 
+[Collection(MemoryRegressionCollection.NAME)]
 [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
 public sealed class CsvAsyncStreamCurrentLifetimeTests
 {

@@ -8,6 +8,7 @@ using HeroParser.JsonLines;
 using HeroParser.JsonLines.Reading;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Rows;
+using HeroParser.Tests.Memory;
 using Xunit;
 
 namespace HeroParser.Tests;
@@ -15,6 +16,7 @@ namespace HeroParser.Tests;
 /// <summary>
 /// <c>Clone()</c>, pre-cancellation cleanup, and true multi-segment tests for zero-copy Fixed-Width and JSONL <see cref="PipeReader"/> streaming.
 /// </summary>
+[Collection(MemoryRegressionCollection.NAME)]
 public class FixedWidthAndJsonlPipeAllocationTests
 {
     [Fact(Timeout = 15_000)]

@@ -4,6 +4,7 @@ using System.Globalization;
 using System.IO.Pipelines;
 using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using HeroParser.FixedWidths.Mapping;
 using HeroParser.FixedWidths.Records.Binding;
@@ -772,13 +773,22 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             var options = GetOptions();
             if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
             {
-                bool streamBodyFaulted = false;
+                await using var cleanupScope = new PipeStreamCleanupScope(reader);
+                Stream pipeStream = cleanupScope.Open();
+                readerOwnershipTransferred = true;
+                IAsyncEnumerator<T> streamEnumerator;
                 try
                 {
-                    await using var pipeStream = reader.AsStream(leaveOpen: true);
-                    readerOwnershipTransferred = true;
-                    await using var streamEnumerator = FromStreamAsync(pipeStream, cancellationToken)
-                        .GetAsyncEnumerator(cancellationToken);
+                    streamEnumerator = FromStreamAsync(pipeStream, cancellationToken).GetAsyncEnumerator(cancellationToken);
+                }
+                catch
+                {
+                    cleanupScope.PrimaryFaulted = true;
+                    throw;
+                }
+
+                await using (streamEnumerator.ConfigureAwait(false))
+                {
                     while (true)
                     {
                         bool hasNext;
@@ -788,7 +798,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
                         }
                         catch
                         {
-                            streamBodyFaulted = true;
+                            cleanupScope.PrimaryFaulted = true;
                             throw;
                         }
 
@@ -800,13 +810,6 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
                         yield return streamEnumerator.Current;
                     }
                 }
-                finally
-                {
-                    if (readerOwnershipTransferred)
-                    {
-                        await CompletePipeOnExitAsync(reader, streamBodyFaulted).ConfigureAwait(false);
-                    }
-                }
 
                 yield break;
             }
@@ -814,52 +817,77 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
             readerOwnershipTransferred = true;
             await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
-
-            if (readMapSource is not null)
+            IAsyncEnumerator<T> recordEnumerator;
+            try
             {
-                FixedWidthRecordDescriptor<T> descriptor = readMapSource is InlineFixedWidthMapWrapper<T> inlineWrapper
-                    && inlineWrapper.HasHeaderNames
-                    && options.HasHeaderRow
-                    && await sequenceReader.TryReadHeaderRowAsync(cancellationToken).ConfigureAwait(false)
-                    ? BuildPipeHeaderDescriptor(
-                        inlineWrapper,
-                        sequenceReader.ConsumeCapturedHeaderRow(),
-                        encoding,
-                        sequenceReader.Utf8BomDetected,
-                        sequenceReader.ConfiguredHasUtf8Preamble,
-                        options.CaseSensitiveHeaders)
-                    : readMapSource.BuildReadDescriptor();
-
-                var binder = new FixedWidthDescriptorBinder<T>(descriptor, culture, nullValues);
-
-                await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
-                    sequenceReader,
-                    binder,
-                    options,
-                    encoding,
-                    progress,
-                    progressIntervalRows,
-                    cancellationToken).ConfigureAwait(false))
+                if (readMapSource is not null)
                 {
-                    yield return record;
-                }
+                    FixedWidthRecordDescriptor<T> descriptor = readMapSource is InlineFixedWidthMapWrapper<T> inlineWrapper
+                        && inlineWrapper.HasHeaderNames
+                        && options.HasHeaderRow
+                        && await sequenceReader.TryReadHeaderRowAsync(cancellationToken).ConfigureAwait(false)
+                        ? BuildPipeHeaderDescriptor(
+                            inlineWrapper,
+                            sequenceReader.ConsumeCapturedHeaderRow(),
+                            encoding,
+                            sequenceReader.Utf8BomDetected,
+                            sequenceReader.ConfiguredHasUtf8Preamble,
+                            options.CaseSensitiveHeaders)
+                        : readMapSource.BuildReadDescriptor();
 
-                yield break;
+                    var binder = new FixedWidthDescriptorBinder<T>(descriptor, culture, nullValues);
+                    recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
+                        sequenceReader,
+                        binder,
+                        options,
+                        encoding,
+                        progress,
+                        progressIntervalRows,
+                        cancellationToken).GetAsyncEnumerator(cancellationToken);
+                }
+                else
+                {
+                    recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
+                        sequenceReader,
+                        options,
+                        encoding,
+                        culture,
+                        onDeserializeError,
+                        nullValues,
+                        customConverters,
+                        progress,
+                        progressIntervalRows,
+                        cancellationToken).GetAsyncEnumerator(cancellationToken);
+                }
+            }
+            catch
+            {
+                sequenceReader.SuppressCleanupFailureOnDispose();
+                throw;
             }
 
-            await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
-                sequenceReader,
-                options,
-                encoding,
-                culture,
-                onDeserializeError,
-                nullValues,
-                customConverters,
-                progress,
-                progressIntervalRows,
-                cancellationToken).ConfigureAwait(false))
+            await using (recordEnumerator.ConfigureAwait(false))
             {
-                yield return record;
+                while (true)
+                {
+                    bool hasNext;
+                    try
+                    {
+                        hasNext = await recordEnumerator.MoveNextAsync().ConfigureAwait(false);
+                    }
+                    catch
+                    {
+                        sequenceReader.SuppressCleanupFailureOnDispose();
+                        throw;
+                    }
+
+                    if (!hasNext)
+                    {
+                        break;
+                    }
+
+                    yield return recordEnumerator.Current;
+                }
             }
         }
         finally
@@ -867,6 +895,53 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             if (!readerOwnershipTransferred)
             {
                 await CompletePipeOnExitAsync(reader, suppressCleanupFailure: true).ConfigureAwait(false);
+            }
+        }
+    }
+
+    private sealed class PipeStreamCleanupScope(PipeReader reader) : IAsyncDisposable
+    {
+        private Stream? pipeStream;
+        public bool OwnershipTransferred { get; private set; }
+        public bool PrimaryFaulted { get; set; }
+
+        public Stream Open()
+        {
+            Stream stream = reader.AsStream(leaveOpen: true);
+            pipeStream = stream;
+            OwnershipTransferred = true;
+            return stream;
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Exception? streamDisposeError = null;
+            if (pipeStream is { } stream)
+            {
+                pipeStream = null;
+                try
+                {
+                    await stream.DisposeAsync().ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    if (!PrimaryFaulted)
+                    {
+                        streamDisposeError = ex;
+                    }
+                }
+            }
+
+            if (OwnershipTransferred)
+            {
+                await CompletePipeOnExitAsync(
+                    reader,
+                    suppressCleanupFailure: PrimaryFaulted || streamDisposeError is not null).ConfigureAwait(false);
+            }
+
+            if (streamDisposeError is not null)
+            {
+                ExceptionDispatchInfo.Capture(streamDisposeError).Throw();
             }
         }
     }

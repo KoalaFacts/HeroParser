@@ -501,15 +501,32 @@ public static partial class FixedWidth
             var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
             readerOwnershipTransferred = true;
             await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
-            await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
+            await using var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
                 sequenceReader,
                 options,
                 encoding,
                 culture,
                 onError,
-                cancellationToken: cancellationToken).ConfigureAwait(false))
+                cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+            while (true)
             {
-                yield return record;
+                bool hasNext;
+                try
+                {
+                    hasNext = await recordEnumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    sequenceReader.SuppressCleanupFailureOnDispose();
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                yield return recordEnumerator.Current;
             }
         }
         finally

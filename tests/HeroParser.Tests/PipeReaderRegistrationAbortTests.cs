@@ -4721,11 +4721,6 @@ public class PipeReaderRegistrationAbortTests
             int state = Volatile.Read(ref probeState);
             if (state == 1 && Interlocked.CompareExchange(ref probeState, 2, 1) == 1)
             {
-                return ValueTaskSourceStatus.Succeeded;
-            }
-
-            if (state == 2 && Interlocked.CompareExchange(ref probeState, 3, 2) == 2)
-            {
                 EnteredProbeRecheck.Set();
                 _ = allowProbeRecheck.Wait(TimeSpan.FromSeconds(5));
                 return ValueTaskSourceStatus.Pending;
@@ -4945,12 +4940,6 @@ public class PipeReaderRegistrationAbortTests
                 Volatile.Read(ref probeState) == 1 &&
                 Interlocked.CompareExchange(ref probeState, 2, 1) == 1)
             {
-                return status;
-            }
-
-            if (Volatile.Read(ref probeState) == 2 &&
-                Interlocked.CompareExchange(ref probeState, 3, 2) == 2)
-            {
                 EnteredProbeWindow.Set();
                 _ = allowProbeAdvance.Wait(TimeSpan.FromSeconds(5));
             }
@@ -4971,6 +4960,459 @@ public class PipeReaderRegistrationAbortTests
             }
 
             base.Dispose(disposing);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CsvTypedPipeReader_OverlappingDisposeRejected_PreservesLinkedCancellationAndScratchBuffer()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        foreach (bool cancelMethodToken in new[] { true, false })
+        {
+            using var cts1 = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var cts2 = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var pipe = new MultiSegmentThenAsyncPendingPipeReader(
+                Encoding.UTF8.GetBytes("Name,Age\n" + new string('a', 600)),
+                Encoding.UTF8.GetBytes(new string('b', 600) + ",30\n"),
+                Encoding.UTF8.GetBytes("Bob,40\n"));
+
+            await using var enumerator = Csv.DeserializeRecordsAsync<CoveragePerson>(pipe, cancellationToken: cts1.Token)
+                .GetAsyncEnumerator(cts2.Token);
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(30, enumerator.Current.Age);
+
+            Type enumeratorType = enumerator.GetType();
+            var linked = Assert.IsAssignableFrom<CancellationTokenSource>(
+                enumeratorType.GetField("linkedCancellationSource", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(enumerator));
+            FieldInfo scratchField = enumeratorType.GetField("scratchBuffer", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Assert.NotNull(scratchField.GetValue(enumerator));
+
+            ValueTask<bool> pendingMove = enumerator.MoveNextAsync();
+            await pipe.EnteredSecondRead.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.False(pendingMove.IsCompleted);
+
+            await Assert.ThrowsAsync<NotSupportedException>(async () =>
+                await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            Assert.False(linked.Token.IsCancellationRequested);
+            Assert.NotNull(scratchField.GetValue(enumerator));
+
+            if (cancelMethodToken)
+            {
+                cts1.Cancel();
+            }
+            else
+            {
+                cts2.Cancel();
+            }
+
+            // Even if data becomes ready after cancellation, the preserved linked token must fail with OperationCanceledException.
+            pipe.ReleaseSecondReadIfNotCanceled();
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+                await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await enumerator.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Null(scratchField.GetValue(enumerator));
+            Assert.Throws<ObjectDisposedException>(() => { _ = linked.Token; });
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_PausedReadDisposedLeaveOpen_NeverConsumesSecondRead()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        foreach (bool syncBlockingMode in new[] { true, false })
+        {
+            // 1. CsvAsyncStreamReader with leaveOpen: true
+            {
+                using var stream = new PausedPartialRowStream(
+                    Encoding.UTF8.GetBytes("a,b"),
+                    Encoding.UTF8.GetBytes("c,d\n"),
+                    syncBlockingMode);
+                await using var reader = Csv.CreateAsyncStreamReader(stream, leaveOpen: true);
+
+                ValueTask<bool> pendingMove = reader.MoveNextAsync(ct);
+                await stream.EnteredFirstRead.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                await reader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.False(stream.IsDisposed);
+
+                stream.ReleaseFirstRead();
+
+                await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
+                    await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal(1, stream.ReadCalls);
+
+                byte[] remaining = new byte[4];
+                int rest = stream.Read(remaining, 0, remaining.Length);
+                Assert.Equal("c,d\n", Encoding.UTF8.GetString(remaining, 0, rest));
+            }
+
+            // 2. FixedWidthAsyncStreamReader (steady-state line-based path) with leaveOpen: true
+            {
+                using var stream = new PausedPartialRowStream(
+                    Encoding.UTF8.GetBytes("ab"),
+                    Encoding.UTF8.GetBytes("cd\n"),
+                    syncBlockingMode);
+                var options = new FixedWidthReadOptions { HasHeaderRow = false };
+                await using var reader = FixedWidth.CreateAsyncStreamReader(stream, options, Encoding.UTF8, leaveOpen: true);
+
+                ValueTask<bool> pendingMove = reader.MoveNextAsync(ct);
+                await stream.EnteredFirstRead.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                await reader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.False(stream.IsDisposed);
+
+                stream.ReleaseFirstRead();
+
+                await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
+                    await pendingMove.AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal(1, stream.ReadCalls);
+
+                byte[] remaining = new byte[3];
+                int rest = stream.Read(remaining, 0, remaining.Length);
+                Assert.Equal("cd\n", Encoding.UTF8.GetString(remaining, 0, rest));
+            }
+        }
+    }
+
+    private sealed class MultiSegmentThenAsyncPendingPipeReader(byte[] seg1, byte[] seg2, byte[] delayedRow) : PipeReader
+    {
+        private readonly TaskCompletionSource enteredSecondRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource<ReadResult> secondReadTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private CancellationTokenRegistration secondReadReg;
+        private SequencePosition consumedPosition;
+        private int readCalls;
+
+        public Task EnteredSecondRead => enteredSecondRead.Task;
+
+        public void ReleaseSecondReadIfNotCanceled()
+            => _ = secondReadTcs.TrySetResult(new ReadResult(new ReadOnlySequence<byte>(delayedRow), isCanceled: false, isCompleted: true));
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref readCalls);
+            if (call == 1)
+            {
+                var firstSegment = new LinkedBufferSegment(seg1, 0);
+                var secondSegment = firstSegment.Append(seg2);
+                var seq = new ReadOnlySequence<byte>(firstSegment, 0, secondSegment, seg2.Length);
+                return ValueTask.FromResult(new ReadResult(seq, isCanceled: false, isCompleted: false));
+            }
+
+            if (call == 2)
+            {
+                enteredSecondRead.TrySetResult();
+                secondReadReg = cancellationToken.Register(static state =>
+                {
+                    var tcs = (TaskCompletionSource<ReadResult>)state!;
+                    _ = tcs.TrySetCanceled();
+                }, secondReadTcs);
+                return new ValueTask<ReadResult>(secondReadTcs.Task);
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) => consumedPosition = consumed;
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => consumedPosition = consumed;
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) => secondReadReg.Dispose();
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            secondReadReg.Dispose();
+            return ValueTask.CompletedTask;
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            _ = consumedPosition;
+            result = default;
+            return false;
+        }
+
+        private sealed class LinkedBufferSegment : ReadOnlySequenceSegment<byte>
+        {
+            public LinkedBufferSegment(ReadOnlyMemory<byte> memory, long runningIndex)
+            {
+                Memory = memory;
+                RunningIndex = runningIndex;
+            }
+
+            public LinkedBufferSegment Append(ReadOnlyMemory<byte> memory)
+            {
+                var next = new LinkedBufferSegment(memory, RunningIndex + Memory.Length);
+                Next = next;
+                return next;
+            }
+        }
+    }
+
+    private sealed class PausedPartialRowStream(byte[] firstChunk, byte[] remainingChunk, bool syncBlockingMode) : Stream
+    {
+        private readonly TaskCompletionSource enteredFirstRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim releaseFirstSync = new(initialState: false);
+        private readonly TaskCompletionSource<int> releaseFirstAsync = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int readCalls;
+        private int remainingOffset;
+        private bool disposed;
+        private Memory<byte> pendingAsyncDestination;
+
+        public Task EnteredFirstRead => enteredFirstRead.Task;
+        public int ReadCalls => Volatile.Read(ref readCalls);
+        public bool IsDisposed => Volatile.Read(ref disposed);
+
+        public override bool CanRead => !disposed;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public void ReleaseFirstRead()
+        {
+            if (syncBlockingMode)
+            {
+                releaseFirstSync.Set();
+            }
+            else
+            {
+                firstChunk.CopyTo(pendingAsyncDestination);
+                _ = releaseFirstAsync.TrySetResult(firstChunk.Length);
+            }
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            int toCopy = Math.Min(count, remainingChunk.Length - remainingOffset);
+            remainingChunk.AsSpan(remainingOffset, toCopy).CopyTo(buffer.AsSpan(offset, toCopy));
+            remainingOffset += toCopy;
+            return toCopy;
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            int call = Interlocked.Increment(ref readCalls);
+            if (call == 1)
+            {
+                if (syncBlockingMode)
+                {
+                    return new ValueTask<int>(Task.Run(() =>
+                    {
+                        enteredFirstRead.TrySetResult();
+                        _ = releaseFirstSync.Wait(TimeSpan.FromSeconds(5), cancellationToken);
+                        firstChunk.CopyTo(buffer);
+                        return firstChunk.Length;
+                    }, cancellationToken));
+                }
+
+                pendingAsyncDestination = buffer;
+                enteredFirstRead.TrySetResult();
+                return new ValueTask<int>(releaseFirstAsync.Task);
+            }
+
+            int toCopy = Math.Min(buffer.Length, remainingChunk.Length - remainingOffset);
+            remainingChunk.AsSpan(remainingOffset, toCopy).CopyTo(buffer.Span);
+            remainingOffset += toCopy;
+            return ValueTask.FromResult(toCopy);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                Volatile.Write(ref disposed, true);
+                releaseFirstSync.Set();
+                releaseFirstSync.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override ValueTask DisposeAsync()
+        {
+            Volatile.Write(ref disposed, true);
+            releaseFirstSync.Set();
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeSequenceReaders_CompleteAsyncWakesPollerIntoProbeWindow_WaitsForGetResultBeforeReturningOrThrowing()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        foreach (int completeMode in new[] { 0, 1, 2 }) // 0 = succeed, 1 = throw sync, 2 = throw async
+        {
+            // 1. CsvPipeSequenceReader
+            {
+                using var pipe = new ProbeOnCompletePendingPipeReader("a,b\n"u8.ToArray(), completeMode);
+                var reader = Csv.CreatePipeSequenceReader(pipe, new CsvReadOptions());
+                Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                var regEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("reg-fault", regEx.Message);
+
+                Task disposeTask = reader.DisposeAsync().AsTask();
+                await pipe.EnteredProbeWindow.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.False(disposeTask.IsCompleted);
+                Assert.Equal(0, pipe.GetResultCalls);
+
+                pipe.ReleaseProbeAdvance();
+                if (completeMode == 0)
+                {
+                    await disposeTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                }
+                else
+                {
+                    var closeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+                    Assert.Equal("complete-fault", closeEx.Message);
+                }
+
+                Assert.Equal(1, pipe.GetResultCalls);
+            }
+
+            // 2. FixedWidthPipeSequenceReader via FixedWidth.ReadFromPipeReaderAsync
+            {
+                using var pipe = new ProbeOnCompletePendingPipeReader("ROW1\n"u8.ToArray(), completeMode);
+                var enumerator = FixedWidth.ReadFromPipeReaderAsync(
+                    pipe,
+                    new FixedWidthReadOptions { HasHeaderRow = false },
+                    ct).GetAsyncEnumerator(ct);
+                Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                var regEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("reg-fault", regEx.Message);
+
+                Task disposeTask = enumerator.DisposeAsync().AsTask();
+                await pipe.EnteredProbeWindow.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.False(disposeTask.IsCompleted);
+                Assert.Equal(0, pipe.GetResultCalls);
+
+                pipe.ReleaseProbeAdvance();
+                if (completeMode == 0)
+                {
+                    await disposeTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                }
+                else
+                {
+                    var closeEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                        await disposeTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+                    Assert.Equal("complete-fault", closeEx.Message);
+                }
+
+                Assert.Equal(1, pipe.GetResultCalls);
+            }
+        }
+    }
+
+    private sealed class ProbeOnCompletePendingPipeReader(byte[] firstChunk, int completeMode) : PipeReader, IValueTaskSource<ReadResult>, IDisposable
+    {
+        private readonly TaskCompletionSource enteredProbeWindow = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim allowProbeAdvance = new(initialState: false);
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+        private int reads;
+        private int completed;
+        private int probeState;
+        private int getResultCalls;
+
+        public Task EnteredProbeWindow => enteredProbeWindow.Task;
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+        public void ReleaseProbeAdvance() => allowProbeAdvance.Set();
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: false, isCompleted: false));
+            }
+
+            core.Reset();
+            return new ValueTask<ReadResult>(this, core.Version);
+        }
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+
+        public override void Complete(Exception? exception = null)
+        {
+            if (Interlocked.Exchange(ref completed, 1) == 0)
+            {
+                Volatile.Write(ref probeState, 1);
+                core.SetResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+                _ = enteredProbeWindow.Task.Wait(TimeSpan.FromSeconds(5));
+            }
+        }
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            Complete(exception);
+            return completeMode switch
+            {
+                1 => throw new InvalidOperationException("complete-fault"),
+                2 => ValueTask.FromException(new InvalidOperationException("complete-fault")),
+                _ => ValueTask.CompletedTask
+            };
+        }
+
+        public ReadResult GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token)
+        {
+            ValueTaskSourceStatus status = core.GetStatus(token);
+            if (status != ValueTaskSourceStatus.Pending &&
+                Volatile.Read(ref probeState) == 1 &&
+                Interlocked.CompareExchange(ref probeState, 2, 1) == 1)
+            {
+                enteredProbeWindow.TrySetResult();
+                _ = allowProbeAdvance.Wait(TimeSpan.FromSeconds(5));
+            }
+
+            return status;
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("reg-fault");
+
+        public void Dispose()
+        {
+            allowProbeAdvance.Set();
+            allowProbeAdvance.Dispose();
         }
     }
 }

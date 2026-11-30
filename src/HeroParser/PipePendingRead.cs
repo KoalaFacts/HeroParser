@@ -493,7 +493,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 return true;
             }
 
-            if (state != HANDOFF_ABORT_DELAYED_DRAIN || !readAwaiter.IsCompleted)
+            if (state != HANDOFF_ABORT_DELAYED_DRAIN)
             {
                 return false;
             }

@@ -1519,9 +1519,19 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             {
                 completeTask = reader.CompleteAsync();
             }
-            catch
+            catch (Exception completeEx) when (completeEx is not StackOverflowException)
             {
                 DrainAbandonedPendingReadIfCompleted();
+                if (auxState is { AbandonedPendingRead: { } faultedAbandoned } &&
+                    !faultedAbandoned.TryWaitForInFlightAdvance(out Task? faultedDrainTask))
+                {
+                    return WaitPostCompleteDrainAndRethrowAsync(
+                        this,
+                        faultedAbandoned,
+                        faultedDrainTask!,
+                        ExceptionDispatchInfo.Capture(completeEx));
+                }
+
                 throw;
             }
 
@@ -1534,6 +1544,12 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 finally
                 {
                     DrainAbandonedPendingReadIfCompleted();
+                }
+
+                if (auxState is { AbandonedPendingRead: { } syncAbandoned } &&
+                    !syncAbandoned.TryWaitForInFlightAdvance(out Task? syncDrainTask))
+                {
+                    return WaitPostCompleteDrainAndRethrowAsync(this, syncAbandoned, syncDrainTask!, releaseFailure);
                 }
 
                 releaseFailure?.Throw();
@@ -1605,7 +1621,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             }
             finally
             {
-                owner.DrainAbandonedPendingReadIfCompleted();
+                await WaitForPostCompleteAbandonedDrainAsync(owner).ConfigureAwait(false);
             }
         }
 
@@ -1623,10 +1639,60 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
         finally
         {
-            owner.DrainAbandonedPendingReadIfCompleted();
+            await WaitForPostCompleteAbandonedDrainAsync(owner).ConfigureAwait(false);
         }
 
         releaseFailure?.Throw();
+    }
+
+    private static async ValueTask WaitForPostCompleteAbandonedDrainAsync(CsvPipeSequenceReader owner)
+    {
+        try
+        {
+            owner.DrainAbandonedPendingReadIfCompleted();
+            if (owner.auxState is { AbandonedPendingRead: { } abandoned } &&
+                !abandoned.TryWaitForInFlightAdvance(out Task? pendingDrain))
+            {
+                while (pendingDrain is not null)
+                {
+                    await pendingDrain.ConfigureAwait(false);
+                    if (abandoned.TryWaitForInFlightAdvance(out pendingDrain))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            owner.DrainAbandonedPendingReadIfCompleted();
+        }
+    }
+
+    private static async ValueTask WaitPostCompleteDrainAndRethrowAsync(
+        CsvPipeSequenceReader owner,
+        PipePendingRead<CsvPipeSequenceReader> abandoned,
+        Task activeDrainTask,
+        ExceptionDispatchInfo? capturedFailure)
+    {
+        try
+        {
+            Task? pendingDrain = activeDrainTask;
+            while (pendingDrain is not null)
+            {
+                await pendingDrain.ConfigureAwait(false);
+                if (abandoned.TryWaitForInFlightAdvance(out pendingDrain))
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            owner.DrainAbandonedPendingReadIfCompleted();
+        }
+
+        capturedFailure?.Throw();
     }
 
     private void AcquireActiveLifecycleOrThrow()

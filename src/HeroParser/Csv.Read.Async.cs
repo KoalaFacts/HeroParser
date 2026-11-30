@@ -135,6 +135,10 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
 
     private sealed class Enumerator : IAsyncEnumerator<T>
     {
+        private const int STATE_IDLE = 0;
+        private const int STATE_ACTIVE = 1;
+        private const int STATE_DISPOSED = 2;
+
         private readonly PipeReader reader;
         private readonly CsvRecordOptions recordOptions;
         private readonly CsvReadOptions parserOptions;
@@ -145,9 +149,10 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
         private CsvPipeSequenceReader? pipeReader;
         private ICsvSourceBinder<byte, T>? binder;
         private byte[]? scratchBuffer;
+        private int lifecycleState;
         private bool completed;
         private bool pipeCompleted;
-        private bool setupFaulted;
+        private bool bodyFaulted;
         private int dataRowCount;
 
         public Enumerator(
@@ -187,80 +192,145 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
 
         public async ValueTask<bool> MoveNextAsync()
         {
-            if (completed)
+            int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_ACTIVE, STATE_IDLE);
+            if (prevLifecycle == STATE_DISPOSED)
             {
                 return false;
             }
 
-            if (pipeReader is null)
+            if (prevLifecycle != STATE_IDLE)
             {
-                try
+                throw new NotSupportedException("Concurrent MoveNextAsync calls are not supported.");
+            }
+
+            try
+            {
+                bodyFaulted = false;
+                if (completed)
+                {
+                    return false;
+                }
+
+                if (pipeReader is null)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     binder ??= CsvRecordBinderFactory.GetByteBinder<T>(recordOptions);
                     pipeReader = new CsvPipeSequenceReader(reader, parserOptions, recordOptions.SkipRows);
                 }
-                catch
+                else
                 {
-                    setupFaulted = true;
-                    throw;
-                }
-            }
-            else
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-            }
-
-            ICsvSourceBinder<byte, T> activeBinder = binder!;
-            while (await pipeReader.MoveNextAsync(cancellationToken).ConfigureAwait(false))
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var row = pipeReader.Current;
-
-                if (activeBinder.NeedsHeaderResolution)
-                {
-                    Csv.BindPipeSequenceHeader(row, activeBinder, ref scratchBuffer);
-                    continue;
+                    cancellationToken.ThrowIfCancellationRequested();
                 }
 
-                if (!Csv.TryBindPipeSequenceRow(row, activeBinder, ref scratchBuffer, out var result))
+                ICsvSourceBinder<byte, T> activeBinder = binder!;
+                while (await pipeReader.MoveNextAsync(cancellationToken).ConfigureAwait(false))
                 {
-                    continue;
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var row = pipeReader.Current;
+
+                    if (activeBinder.NeedsHeaderResolution)
+                    {
+                        Csv.BindPipeSequenceHeader(row, activeBinder, ref scratchBuffer);
+                        continue;
+                    }
+
+                    if (!Csv.TryBindPipeSequenceRow(row, activeBinder, ref scratchBuffer, out var result))
+                    {
+                        continue;
+                    }
+
+                    dataRowCount++;
+                    if (recordOptions.Progress is not null && dataRowCount % progressInterval == 0)
+                    {
+                        Csv.ReportProgress(recordOptions.Progress, dataRowCount);
+                    }
+
+                    Current = result;
+                    return true;
                 }
 
-                dataRowCount++;
-                if (recordOptions.Progress is not null && dataRowCount % progressInterval == 0)
+                completed = true;
+                if (recordOptions.Progress is not null && dataRowCount > 0)
                 {
                     Csv.ReportProgress(recordOptions.Progress, dataRowCount);
                 }
 
-                Current = result;
-                return true;
+                return false;
             }
-
-            completed = true;
-            if (recordOptions.Progress is not null && dataRowCount > 0)
+            catch
             {
-                Csv.ReportProgress(recordOptions.Progress, dataRowCount);
+                bodyFaulted = true;
+                throw;
             }
+            finally
+            {
+                _ = Interlocked.CompareExchange(ref lifecycleState, STATE_IDLE, STATE_ACTIVE);
+            }
+        }
 
-            return false;
+        private static int TryTransitionToDisposed(ref int lifecycleState)
+        {
+            while (true)
+            {
+                int state = Volatile.Read(ref lifecycleState);
+                if (state != STATE_IDLE)
+                {
+                    return state;
+                }
+
+                if (Interlocked.CompareExchange(ref lifecycleState, STATE_DISPOSED, STATE_IDLE) == STATE_IDLE)
+                {
+                    return STATE_IDLE;
+                }
+            }
         }
 
         public async ValueTask DisposeAsync()
         {
+            int prevLifecycle = TryTransitionToDisposed(ref lifecycleState);
+            if (prevLifecycle == STATE_ACTIVE)
+            {
+                throw new NotSupportedException("Cannot dispose an async enumerator while MoveNextAsync is still in progress.");
+            }
+
+            if (prevLifecycle == STATE_DISPOSED)
+            {
+                if (pipeReader is { } alreadyDisposingReader)
+                {
+                    await alreadyDisposingReader.DisposeAsync().ConfigureAwait(false);
+                }
+
+                return;
+            }
+
+            completed = true;
             try
             {
-                if (pipeReader is not null)
+                if (pipeReader is { } activePipeReader)
                 {
                     pipeCompleted = true;
-                    await pipeReader.DisposeAsync().ConfigureAwait(false);
+                    if (bodyFaulted)
+                    {
+                        try
+                        {
+                            await activePipeReader.DisposeAsync().ConfigureAwait(false);
+                        }
+                        catch (Exception ex) when (ex is not StackOverflowException)
+                        {
+                            // Preserve the primary read or setup failure when cleanup also faults.
+                        }
+                    }
+                    else
+                    {
+                        await activePipeReader.DisposeAsync().ConfigureAwait(false);
+                    }
+
                     pipeReader = null;
                 }
                 else if (!pipeCompleted)
                 {
                     pipeCompleted = true;
-                    if (setupFaulted)
+                    if (bodyFaulted)
                     {
                         try
                         {
@@ -279,6 +349,7 @@ internal sealed class CsvPipeRecordAsyncEnumerable<T> : IAsyncEnumerable<T>
             }
             finally
             {
+                pipeReader = null;
                 if (scratchBuffer is not null)
                 {
                     byte[] toReturn = scratchBuffer;

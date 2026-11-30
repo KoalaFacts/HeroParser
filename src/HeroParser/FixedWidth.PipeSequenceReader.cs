@@ -31,6 +31,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private const ushort FLAG_RETAINED_TRUSTED_TAIL = 1 << 12;
     private const ushort FLAG_PIPE_COMPLETED = 1 << 13;
     private const ushort FLAG_UTF8_REPLACEMENT_FALLBACK = 1 << 14;
+    private const ushort FLAG_SUPPRESS_CLEANUP_FAILURE = 1 << 15;
 
     private sealed class AuxState
     {
@@ -165,6 +166,15 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         get => (stateFlags & FLAG_PIPE_COMPLETED) != 0;
         set => SetStateFlag(FLAG_PIPE_COMPLETED, value);
     }
+
+    private bool SuppressCleanupFailure
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (stateFlags & FLAG_SUPPRESS_CLEANUP_FAILURE) != 0;
+        set => SetStateFlag(FLAG_SUPPRESS_CLEANUP_FAILURE, value);
+    }
+
+    internal void SuppressCleanupFailureOnDispose() => SuppressCleanupFailure = true;
 
     internal long NonUtf8BomSegmentsVisited => auxState?.BomSegmentsVisited ?? 0;
 
@@ -1534,9 +1544,27 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 completeTask = reader.CompleteAsync();
             }
-            catch
+            catch (Exception completeEx) when (completeEx is not StackOverflowException)
             {
                 DrainAbandonedPendingReadIfCompleted();
+                ExceptionDispatchInfo? failureToRethrow = SuppressCleanupFailure
+                    ? null
+                    : ExceptionDispatchInfo.Capture(completeEx);
+                if (auxState is { AbandonedPendingRead: { } faultedAbandoned } &&
+                    !faultedAbandoned.TryWaitForInFlightAdvance(out Task? faultedDrainTask))
+                {
+                    return WaitPostCompleteDrainAndRethrowAsync(
+                        this,
+                        faultedAbandoned,
+                        faultedDrainTask!,
+                        failureToRethrow);
+                }
+
+                if (SuppressCleanupFailure)
+                {
+                    return default;
+                }
+
                 throw;
             }
 
@@ -1551,7 +1579,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                     DrainAbandonedPendingReadIfCompleted();
                 }
 
-                releaseFailure?.Throw();
+                ExceptionDispatchInfo? releaseFailureToThrow = SuppressCleanupFailure ? null : releaseFailure;
+                if (auxState is { AbandonedPendingRead: { } syncAbandoned } &&
+                    !syncAbandoned.TryWaitForInFlightAdvance(out Task? syncDrainTask))
+                {
+                    return WaitPostCompleteDrainAndRethrowAsync(this, syncAbandoned, syncDrainTask!, releaseFailureToThrow);
+                }
+
+                releaseFailureToThrow?.Throw();
                 return default;
             }
 
@@ -1559,12 +1594,22 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
         catch (OperationCanceledException oce)
         {
+            if (SuppressCleanupFailure)
+            {
+                return default;
+            }
+
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.SetException(oce);
             return builder.Task;
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
+            if (SuppressCleanupFailure)
+            {
+                return default;
+            }
+
             return ValueTask.FromException(ex);
         }
         finally
@@ -1600,13 +1645,20 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 await owner.reader.CompleteAsync().ConfigureAwait(false);
             }
+            catch (Exception ex) when (ex is not StackOverflowException && owner.SuppressCleanupFailure)
+            {
+                // Preserve the primary read or setup failure when cleanup also faults.
+            }
             finally
             {
-                owner.DrainAbandonedPendingReadIfCompleted();
+                await WaitForPostCompleteAbandonedDrainAsync(owner).ConfigureAwait(false);
             }
         }
 
-        releaseFailure?.Throw();
+        if (!owner.SuppressCleanupFailure)
+        {
+            releaseFailure?.Throw();
+        }
     }
 
     private static async ValueTask DisposeSlowAsync(
@@ -1618,12 +1670,69 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         {
             await completeTask.ConfigureAwait(false);
         }
+        catch (Exception ex) when (ex is not StackOverflowException && owner.SuppressCleanupFailure)
+        {
+            // Preserve the primary read or setup failure when cleanup also faults.
+        }
+        finally
+        {
+            await WaitForPostCompleteAbandonedDrainAsync(owner).ConfigureAwait(false);
+        }
+
+        if (!owner.SuppressCleanupFailure)
+        {
+            releaseFailure?.Throw();
+        }
+    }
+
+    private static async ValueTask WaitForPostCompleteAbandonedDrainAsync(FixedWidthPipeSequenceReader owner)
+    {
+        try
+        {
+            owner.DrainAbandonedPendingReadIfCompleted();
+            if (owner.auxState is { AbandonedPendingRead: { } abandoned } &&
+                !abandoned.TryWaitForInFlightAdvance(out Task? pendingDrain))
+            {
+                while (pendingDrain is not null)
+                {
+                    await pendingDrain.ConfigureAwait(false);
+                    if (abandoned.TryWaitForInFlightAdvance(out pendingDrain))
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            owner.DrainAbandonedPendingReadIfCompleted();
+        }
+    }
+
+    private static async ValueTask WaitPostCompleteDrainAndRethrowAsync(
+        FixedWidthPipeSequenceReader owner,
+        PipePendingRead<FixedWidthPipeSequenceReader> abandoned,
+        Task activeDrainTask,
+        ExceptionDispatchInfo? capturedFailure)
+    {
+        try
+        {
+            Task? pendingDrain = activeDrainTask;
+            while (pendingDrain is not null)
+            {
+                await pendingDrain.ConfigureAwait(false);
+                if (abandoned.TryWaitForInFlightAdvance(out pendingDrain))
+                {
+                    break;
+                }
+            }
+        }
         finally
         {
             owner.DrainAbandonedPendingReadIfCompleted();
         }
 
-        releaseFailure?.Throw();
+        capturedFailure?.Throw();
     }
 
     private ValueTask RedrainOnRepeatDisposeCore()

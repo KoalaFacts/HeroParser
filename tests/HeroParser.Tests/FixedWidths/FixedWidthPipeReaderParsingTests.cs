@@ -2578,6 +2578,215 @@ public class FixedWidthPipeReaderParsingTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task TypedPipeReaders_AdapterDisposeAndSequenceDualFailures_PreservePrimaryFailure()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var utf16 = new UnicodeEncoding(bigEndian: false, byteOrderMark: false);
+
+        // 1. UTF-16 stream adapter throws IOException on read AND throws InvalidOperationException on DisposeAsync (with or without CompleteAsync failing): IOException must win.
+        foreach (bool failComplete in new[] { false, true })
+        {
+            var failingPipe = new FaultInjectingAdapterPipeReader(
+                payload: null,
+                failRead: true,
+                failAdapterDispose: true,
+                failComplete: failComplete);
+
+            await using var enumerator = FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(utf16)
+                .FromPipeReaderAsync(failingPipe, ct)
+                .GetAsyncEnumerator(ct);
+
+            var ex = await Assert.ThrowsAsync<IOException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("read-failed", ex.Message);
+            Assert.Equal(1, failingPipe.CompleteCalls);
+        }
+
+        // 2. UTF-16 adapter read succeeds and only adapter DisposeAsync throws (with or without CompleteAsync failing): adapter-dispose-failed must surface.
+        foreach (bool failComplete in new[] { false, true })
+        {
+            var cleanupFailPipe = new FaultInjectingAdapterPipeReader(
+                payload: utf16.GetBytes("Al\n"),
+                failRead: false,
+                failAdapterDispose: true,
+                failComplete: failComplete);
+
+            await using var enumerator = FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(utf16)
+                .FromPipeReaderAsync(cleanupFailPipe, ct)
+                .GetAsyncEnumerator(ct);
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("Al", enumerator.Current.Name);
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("adapter-dispose-failed", ex.Message);
+            Assert.Equal(1, cleanupFailPipe.CompleteCalls);
+        }
+
+        // 3. UTF-8 sequence dual failure: ReadAsync throws IOException AND CompleteAsync throws InvalidOperationException -> IOException must surface once.
+        {
+            var fwStaticPipe = new SequenceDualFailurePipeReader();
+            await using var fwStaticEnum = FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(fwStaticPipe, cancellationToken: ct)
+                .GetAsyncEnumerator(ct);
+            var fwStaticEx = await Assert.ThrowsAsync<IOException>(async () =>
+                await fwStaticEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("pipe-read-failed", fwStaticEx.Message);
+            await fwStaticEnum.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(1, fwStaticPipe.CompleteCalls);
+
+            var fwFluentPipe = new SequenceDualFailurePipeReader();
+            await using var fwFluentEnum = FixedWidth.Read<GeneratedPipeNameRecord>()
+                .FromPipeReaderAsync(fwFluentPipe, ct)
+                .GetAsyncEnumerator(ct);
+            var fwFluentEx = await Assert.ThrowsAsync<IOException>(async () =>
+                await fwFluentEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("pipe-read-failed", fwFluentEx.Message);
+            await fwFluentEnum.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(1, fwFluentPipe.CompleteCalls);
+
+            var csvPipe = new SequenceDualFailurePipeReader();
+            await using var csvEnum = Csv.DeserializeRecordsAsync<CoveragePerson>(csvPipe, cancellationToken: ct)
+                .GetAsyncEnumerator(ct);
+            var csvEx = await Assert.ThrowsAsync<IOException>(async () =>
+                await csvEnum.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("pipe-read-failed", csvEx.Message);
+            await csvEnum.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(1, csvPipe.CompleteCalls);
+        }
+    }
+
+    private sealed class FaultInjectingAdapterPipeReader(
+        byte[]? payload,
+        bool failRead,
+        bool failAdapterDispose,
+        bool failComplete) : PipeReader
+    {
+        private int completeCalls;
+
+        public int CompleteCalls => Volatile.Read(ref completeCalls);
+
+        public override Stream AsStream(bool leaveOpen = false)
+            => new FaultInjectingStream(payload ?? [], failRead, failAdapterDispose);
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+
+        public override void Complete(Exception? exception = null)
+        {
+            Interlocked.Increment(ref completeCalls);
+            if (failComplete)
+            {
+                throw new InvalidOperationException("complete-failed");
+            }
+        }
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            Interlocked.Increment(ref completeCalls);
+            return failComplete
+                ? ValueTask.FromException(new InvalidOperationException("complete-failed"))
+                : ValueTask.CompletedTask;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        private sealed class FaultInjectingStream(byte[] payload, bool failRead, bool failAdapterDispose) : Stream
+        {
+            private int offset;
+
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position
+            {
+                get => offset;
+                set => throw new NotSupportedException();
+            }
+
+            public override void Flush() => throw new NotSupportedException();
+
+            public override int Read(byte[] buffer, int offset, int count)
+                => throw new NotSupportedException();
+
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            {
+                if (failRead)
+                {
+                    return ValueTask.FromException<int>(new IOException("read-failed"));
+                }
+
+                int remaining = payload.Length - offset;
+                if (remaining <= 0)
+                {
+                    return ValueTask.FromResult(0);
+                }
+
+                int toCopy = Math.Min(remaining, buffer.Length);
+                payload.AsSpan(offset, toCopy).CopyTo(buffer.Span);
+                offset += toCopy;
+                return ValueTask.FromResult(toCopy);
+            }
+
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+                => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+            public override ValueTask DisposeAsync()
+                => failAdapterDispose
+                    ? ValueTask.FromException(new InvalidOperationException("adapter-dispose-failed"))
+                    : ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class SequenceDualFailurePipeReader : PipeReader
+    {
+        private int completeCalls;
+
+        public int CompleteCalls => Volatile.Read(ref completeCalls);
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+
+        public override void Complete(Exception? exception = null)
+        {
+            Interlocked.Increment(ref completeCalls);
+            throw new InvalidOperationException("complete-failed");
+        }
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            Interlocked.Increment(ref completeCalls);
+            return ValueTask.FromException(new InvalidOperationException("complete-failed"));
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+            => ValueTask.FromException<ReadResult>(new IOException("pipe-read-failed"));
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+    }
+
     private sealed class DecoderOnlyUtf8Encoding : UTF8Encoding
     {
         public override ReadOnlySpan<byte> Preamble => throw new NotSupportedException("decoder-only");

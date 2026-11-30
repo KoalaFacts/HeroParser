@@ -120,7 +120,7 @@ public sealed partial class FixedWidthAsyncStreamReader
             while (true)
             {
                 int state = Volatile.Read(ref handoffState);
-                if (state != HANDOFF_ABORT_DELAYED_DRAIN || !readAwaiter.IsCompleted)
+                if (state != HANDOFF_ABORT_DELAYED_DRAIN)
                 {
                     return false;
                 }
@@ -601,7 +601,14 @@ public sealed partial class FixedWidthAsyncStreamReader
             {
                 Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetResult(result);
+                if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) != 0)
+                {
+                    core.SetException(new ObjectDisposedException(nameof(FixedWidthAsyncStreamReader)));
+                }
+                else
+                {
+                    core.SetResult(result);
+                }
             }
             finally
             {

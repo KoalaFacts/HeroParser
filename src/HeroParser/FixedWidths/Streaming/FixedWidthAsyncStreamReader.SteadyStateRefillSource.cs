@@ -130,7 +130,7 @@ public sealed partial class FixedWidthAsyncStreamReader
             while (true)
             {
                 int state = Volatile.Read(ref handoffState);
-                if (state != HANDOFF_ABORT_DELAYED_DRAIN || !readAwaiter.IsCompleted)
+                if (state != HANDOFF_ABORT_DELAYED_DRAIN)
                 {
                     return false;
                 }
@@ -445,6 +445,7 @@ public sealed partial class FixedWidthAsyncStreamReader
 
                     if (owner.TryMoveNextSteadyState(cancellationToken, allowStreamRead: true, out bool hasRow, out ValueTask<int> nextRead, out bool useCapFallback))
                     {
+                        owner.ThrowIfDisposed();
                         cancellationToken = default;
                         pendingResult = hasRow;
                         int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_CALLBACK_ACTIVE);
@@ -792,18 +793,35 @@ public sealed partial class FixedWidthAsyncStreamReader
             Volatile.Write(ref publishingState, publishToken);
             try
             {
+                bool disposed;
                 if (releaseLease)
                 {
                     Volatile.Write(ref awaitingLeaseRelease, 1);
-                    owner.CompleteActiveOperationAwaitingGetResult();
+                    if (!owner.TryCompleteActiveOperationAwaitingGetResult())
+                    {
+                        Volatile.Write(ref awaitingLeaseRelease, 0);
+                        disposed = true;
+                    }
+                    else
+                    {
+                        disposed = false;
+                    }
                 }
                 else
                 {
                     Volatile.Write(ref awaitingLeaseRelease, 0);
+                    disposed = (Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) != 0;
                 }
 
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetResult(result);
+                if (disposed)
+                {
+                    core.SetException(new ObjectDisposedException(nameof(FixedWidthAsyncStreamReader)));
+                }
+                else
+                {
+                    core.SetResult(result);
+                }
             }
             finally
             {
@@ -820,7 +838,10 @@ public sealed partial class FixedWidthAsyncStreamReader
                 if (releaseLease)
                 {
                     Volatile.Write(ref awaitingLeaseRelease, 1);
-                    owner.CompleteActiveOperationAwaitingGetResult();
+                    if (!owner.TryCompleteActiveOperationAwaitingGetResult())
+                    {
+                        Volatile.Write(ref awaitingLeaseRelease, 0);
+                    }
                 }
                 else
                 {
@@ -842,7 +863,9 @@ public sealed partial class FixedWidthAsyncStreamReader
                 Interlocked.CompareExchange(ref awaitingLeaseRelease, 0, 1) == 1;
             try
             {
-                return core.GetResult(token);
+                bool result = core.GetResult(token);
+                owner.ThrowIfDisposed();
+                return result;
             }
             finally
             {

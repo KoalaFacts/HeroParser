@@ -593,6 +593,7 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
     private bool TryFillBufferSteadySyncOrStartRead(bool allowStreamRead, CancellationToken cancellationToken, out ValueTask<int> pendingRead)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        ThrowIfDisposed();
 
         if (offset > 0)
         {
@@ -2066,22 +2067,26 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private void IncrementActiveLease() => Interlocked.Increment(ref leaseState);
 
-    private void CompleteActiveOperationAwaitingGetResult()
+    private bool TryCompleteActiveOperationAwaitingGetResult()
     {
         while (true)
         {
             int state = Volatile.Read(ref leaseState);
-            int next = (state & LEASE_DISPOSED_BIT) != 0
+            bool disposed = (state & LEASE_DISPOSED_BIT) != 0;
+            int next = disposed
                 ? state - 1
                 : ((state - 1) | LEASE_AWAITING_GET_RESULT_BIT);
             if (Interlocked.CompareExchange(ref leaseState, next, state) == state)
             {
                 if ((next & (LEASE_DISPOSED_BIT | LEASE_ACTIVE_MASK)) == LEASE_DISPOSED_BIT)
                 {
+                    hasCurrent = false;
+                    hasDeferredResult = false;
+                    deferredResult = false;
                     ReturnAllPooledBuffers();
                 }
 
-                return;
+                return !disposed;
             }
         }
     }
@@ -2094,6 +2099,9 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
         int remaining = Interlocked.Decrement(ref leaseState);
         if ((remaining & (LEASE_DISPOSED_BIT | LEASE_ACTIVE_MASK)) == LEASE_DISPOSED_BIT)
         {
+            hasCurrent = false;
+            hasDeferredResult = false;
+            deferredResult = false;
             ReturnAllPooledBuffers();
         }
     }

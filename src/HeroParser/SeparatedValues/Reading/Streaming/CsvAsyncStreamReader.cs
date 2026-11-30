@@ -220,7 +220,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                             return ValueTask.FromResult(true);
                     }
                 }
-                catch (CsvException ex)
+                catch (Exception ex) when (ex is CsvException or ObjectDisposedException)
                 {
                     return ValueTask.FromException<bool>(ex);
                 }
@@ -273,6 +273,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             if ((Volatile.Read(ref leaseState) & LEASE_DEFERRED_BIT) != 0)
             {
                 _ = Interlocked.And(ref leaseState, ~LEASE_DEFERRED_BIT);
+                ThrowIfDisposed();
                 if (DeferredResult)
                 {
                     HasCurrent = true;
@@ -300,7 +301,9 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
                 if (pendingRead.IsCompleted)
                 {
-                    CompleteStreamRead(pendingRead.GetAwaiter().GetResult());
+                    int completedRead = pendingRead.GetAwaiter().GetResult();
+                    ThrowIfDisposed();
+                    CompleteStreamRead(completedRead);
                     continue;
                 }
 
@@ -408,6 +411,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                         continue;
 
                     case CsvBatchStep.EndOfInput:
+                        ThrowIfDisposed();
                         hasRow = false;
                         pendingRead = default;
                         return true;
@@ -456,6 +460,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
             if (result.CharsConsumed == 0)
             {
+                ThrowIfDisposed();
                 hasRow = false;
                 pendingRead = default;
                 return true;
@@ -517,6 +522,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             currentRowNumber = rowCount;
             currentSourceLineNumber = TrackLineNumbers ? rowStartLine : rowCount;
             CurrentHadLineEnding = result.CharsConsumed > result.RowLength;
+            ThrowIfDisposed();
             HasCurrent = true;
             hasRow = true;
             pendingRead = default;
@@ -581,6 +587,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         currentSourceLineNumber = TrackLineNumbers ? row.SourceLine : rowCount;
         int rowEnd = cursor!.WindowBase + row.RowEnd;
         CurrentHadLineEnding = rowEnd < length && buffer[rowEnd] is ((byte)'\r' or (byte)'\n');
+        ThrowIfDisposed();
         HasCurrent = true;
         return true;
     }
@@ -627,6 +634,8 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
     private bool TryFillBufferSyncOrStartRead(CancellationToken cancellationToken, out ValueTask<int> pendingRead)
     {
+        ThrowIfDisposed();
+
         if (offset > 0)
         {
             var remaining = buffer.AsSpan(offset, length - offset);
@@ -655,14 +664,18 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         ValueTask<int> readTask = stream.ReadAsync(buffer.AsMemory(length, capacity - length), cancellationToken);
         if (readTask.IsCompletedSuccessfully)
         {
-            CompleteStreamRead(readTask.Result);
+            int syncRead = readTask.Result;
+            ThrowIfDisposed();
+            CompleteStreamRead(syncRead);
             pendingRead = default;
             return true;
         }
 
         if (readTask.IsCompleted)
         {
-            CompleteStreamRead(readTask.GetAwaiter().GetResult());
+            int completedRead = readTask.GetAwaiter().GetResult();
+            ThrowIfDisposed();
+            CompleteStreamRead(completedRead);
             pendingRead = default;
             return true;
         }
@@ -812,7 +825,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             while (true)
             {
                 int state = Volatile.Read(ref handoffState);
-                if (state != HANDOFF_ABORT_DELAYED_DRAIN || !readAwaiter.IsCompleted)
+                if (state != HANDOFF_ABORT_DELAYED_DRAIN)
                 {
                     return false;
                 }
@@ -1108,6 +1121,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
                     if (owner.TryMoveNextOrStartRead(cancellationToken, out bool hasRow, out ValueTask<int> nextRead))
                     {
+                        owner.ThrowIfDisposed();
                         cancellationToken = default;
                         pendingResult = hasRow;
                         int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_CALLBACK_ACTIVE);
@@ -1394,18 +1408,35 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             Volatile.Write(ref publishingState, publishToken);
             try
             {
+                bool disposed;
                 if (releaseLease)
                 {
                     Volatile.Write(ref awaitingLeaseRelease, 1);
-                    owner.CompleteActiveOperationAwaitingGetResult();
+                    if (!owner.TryCompleteActiveOperationAwaitingGetResult())
+                    {
+                        Volatile.Write(ref awaitingLeaseRelease, 0);
+                        disposed = true;
+                    }
+                    else
+                    {
+                        disposed = false;
+                    }
                 }
                 else
                 {
                     Volatile.Write(ref awaitingLeaseRelease, 0);
+                    disposed = (Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) != 0;
                 }
 
                 core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetResult(result);
+                if (disposed)
+                {
+                    core.SetException(new ObjectDisposedException(nameof(CsvAsyncStreamReader)));
+                }
+                else
+                {
+                    core.SetResult(result);
+                }
             }
             finally
             {
@@ -1422,7 +1453,10 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 if (releaseLease)
                 {
                     Volatile.Write(ref awaitingLeaseRelease, 1);
-                    owner.CompleteActiveOperationAwaitingGetResult();
+                    if (!owner.TryCompleteActiveOperationAwaitingGetResult())
+                    {
+                        Volatile.Write(ref awaitingLeaseRelease, 0);
+                    }
                 }
                 else
                 {
@@ -1444,7 +1478,9 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 Interlocked.CompareExchange(ref awaitingLeaseRelease, 0, 1) == 1;
             try
             {
-                return core.GetResult(token);
+                bool result = core.GetResult(token);
+                owner.ThrowIfDisposed();
+                return result;
             }
             finally
             {
@@ -1543,12 +1579,13 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         }
     }
 
-    private void CompleteActiveOperationAwaitingGetResult()
+    private bool TryCompleteActiveOperationAwaitingGetResult()
     {
         while (true)
         {
             int state = Volatile.Read(ref leaseState);
-            int next = (state & LEASE_DISPOSED_BIT) != 0
+            bool disposed = (state & LEASE_DISPOSED_BIT) != 0;
+            int next = disposed
                 ? state - 1
                 : ((state - 1) | LEASE_AWAITING_GET_RESULT_BIT);
             if (Interlocked.CompareExchange(ref leaseState, next, state) == state)
@@ -1560,7 +1597,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                     ReturnOwnedBuffers();
                 }
 
-                return;
+                return !disposed;
             }
         }
     }

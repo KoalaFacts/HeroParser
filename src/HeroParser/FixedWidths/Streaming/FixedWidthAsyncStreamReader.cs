@@ -258,7 +258,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     continue;
                 }
 
-                SteadyStateRefillSource source = steadyRefillSource is { IsRetired: false, IsAwaitingGetResult: false } reusable
+                SteadyStateRefillSource source = steadyRefillSource is { CanReuse: true } reusable
                     ? reusable
                     : (steadyRefillSource = new SteadyStateRefillSource(this));
                 handedOff = true;
@@ -729,7 +729,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 continue;
             }
 
-            pendingRead = readTask;
+            pendingRead = countingStream.IsWindowsFileStream
+                ? CountingReadStream.BridgePendingFileStreamReadAsync(readTask)
+                : readTask;
             return false;
         }
     }
@@ -1600,7 +1602,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             return completedRead;
         }
 
-        RawByteReadSource source = rawReadSource is { IsRetired: false, IsAwaitingGetResult: false } reusable
+        if (countingStream.IsWindowsFileStream)
+        {
+            readTask = CountingReadStream.BridgePendingFileStreamReadAsync(readTask);
+        }
+
+        RawByteReadSource source = rawReadSource is { CanReuse: true } reusable
             ? reusable
             : (rawReadSource = new RawByteReadSource(this));
         int asyncRead = await source.Start(readTask, destinationOffset).ConfigureAwait(false);
@@ -1791,14 +1798,20 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         };
     }
 
-    private static bool IsAmbiguousTwoByteBomPrefix(byte b0, byte b1)
-        => (b0 == 0xEF && b1 == 0xBB)
-            || (b0 == 0xFF && b1 == 0xFE)
-            || (b0 == 0x00 && b1 == 0x00);
+    private static bool IsAmbiguousTwoByteBomPrefix(byte b0, byte b1) => (b0, b1) switch
+    {
+        (0xEF, 0xBB) => true,
+        (0xFF, 0xFE) => true,
+        (0x00, 0x00) => true,
+        _ => false
+    };
 
-    private static bool IsAmbiguousThreeByteBomPrefix(byte b0, byte b1, byte b2)
-        => (b0 == 0xFF && b1 == 0xFE && b2 == 0x00)
-            || (b0 == 0x00 && b1 == 0x00 && b2 == 0xFE);
+    private static bool IsAmbiguousThreeByteBomPrefix(byte b0, byte b1, byte b2) => (b0, b1, b2) switch
+    {
+        (0xFF, 0xFE, 0x00) => true,
+        (0x00, 0x00, 0xFE) => true,
+        _ => false
+    };
 
     private void DetectStandardBom(bool isEof)
     {
@@ -1900,6 +1913,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     internal void Dispose()
     {
+        var scope = new DisposeSyncScope(this);
+        var builder = AsyncValueTaskMethodBuilder.Create();
+        builder.Start(ref scope);
+    }
+
+    private void DisposeCore()
+    {
         if (!TryBeginDispose())
             return;
 
@@ -1915,10 +1935,32 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     /// </remarks>
     public ValueTask DisposeAsync()
     {
+        var scope = new DisposeAsyncScope(this);
+        var builder = AsyncValueTaskMethodBuilder.Create();
+        builder.Start(ref scope);
+        return scope.Result;
+    }
+
+    private ValueTask DisposeAsyncCore()
+    {
         if (!TryBeginDispose())
             return ValueTask.CompletedTask;
 
         return countingStream.DisposeAsync();
+    }
+
+    private readonly struct DisposeSyncScope(FixedWidthAsyncStreamReader owner) : IAsyncStateMachine
+    {
+        public void MoveNext() => owner.DisposeCore();
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+
+    private struct DisposeAsyncScope(FixedWidthAsyncStreamReader owner) : IAsyncStateMachine
+    {
+        public ValueTask Result;
+
+        public void MoveNext() => Result = owner.DisposeAsyncCore();
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
     private void EnterActiveOperation()
@@ -2072,6 +2114,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private Exception? abortedException;
         private bool retired;
         private int awaitingLeaseRelease;
+        private long publishingState;
+        private int publishEpoch;
 
         public RawByteReadSource(FixedWidthAsyncStreamReader owner)
         {
@@ -2081,6 +2125,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         public bool IsRetired => Volatile.Read(ref retired);
         public bool IsAwaitingGetResult => Volatile.Read(ref awaitingLeaseRelease) != 0;
+        public bool CanReuse => !IsRetired && !IsAwaitingGetResult && IsPublishCompleteForCurrentThread();
+
+        private bool IsPublishCompleteForCurrentThread()
+        {
+            long pub = Volatile.Read(ref publishingState);
+            return pub == 0 || (int)(uint)pub == Environment.CurrentManagedThreadId;
+        }
 
         public ValueTask<int> Start(ValueTask<int> pendingRead, int destinationOffset)
         {
@@ -2352,25 +2403,38 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void DrainCompletedAwaiter()
         {
-            try
+            var scope = new DrainScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+        }
+
+        private readonly struct DrainScope(RawByteReadSource source) : IAsyncStateMachine
+        {
+            public void MoveNext()
             {
-                int read = readAwaiter.GetResult();
-                if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                var awaiter = source.readAwaiter;
+                source.readAwaiter = default;
+                source.callbackExecutionContext = null;
+                try
                 {
-                    owner.CommitAbortedRawRead(destinationOffset, read);
+                    int read = awaiter.GetResult();
+                    if ((Volatile.Read(ref source.owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                    {
+                        source.owner.CommitAbortedRawRead(source.destinationOffset, read);
+                    }
+                }
+                catch (Exception drainEx) when (drainEx is not StackOverflowException)
+                {
+                    // Ignore drain failure; the registration fault was already surfaced.
+                }
+                finally
+                {
+                    Volatile.Write(ref source.handoffState, HANDOFF_ABORTED);
+                    source.owner.ExitActiveOperation();
                 }
             }
-            catch (Exception drainEx) when (drainEx is not StackOverflowException)
-            {
-                // Ignore drain failure; the registration fault was already surfaced.
-            }
-            finally
-            {
-                readAwaiter = default;
-                callbackExecutionContext = null;
-                Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-                owner.ExitActiveOperation();
-            }
+
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
         private void DrainOrDeferPendingAwaiter()
@@ -2412,16 +2476,34 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void CompleteResult(int result, bool releaseLease)
         {
-            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
-            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            core.SetResult(result);
+            long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+            Volatile.Write(ref publishingState, publishToken);
+            try
+            {
+                Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetResult(result);
+            }
+            finally
+            {
+                _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+            }
         }
 
         private void CompleteException(Exception exception, bool releaseLease)
         {
-            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
-            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            core.SetException(exception);
+            long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+            Volatile.Write(ref publishingState, publishToken);
+            try
+            {
+                Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetException(exception);
+            }
+            finally
+            {
+                _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+            }
         }
 
         public int GetResult(short token)
@@ -2549,6 +2631,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private Exception? abortedException;
         private bool retired;
         private int awaitingLeaseRelease;
+        private long publishingState;
+        private int publishEpoch;
 
         public SteadyStateRefillSource(FixedWidthAsyncStreamReader owner)
         {
@@ -2558,6 +2642,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         public bool IsRetired => Volatile.Read(ref retired);
         public bool IsAwaitingGetResult => Volatile.Read(ref awaitingLeaseRelease) != 0;
+        public bool CanReuse => !IsRetired && !IsAwaitingGetResult && IsPublishCompleteForCurrentThread();
+
+        private bool IsPublishCompleteForCurrentThread()
+        {
+            long pub = Volatile.Read(ref publishingState);
+            return pub == 0 || (int)(uint)pub == Environment.CurrentManagedThreadId;
+        }
 
         public ValueTask<bool> Start(ValueTask<int> pendingRead, CancellationToken cancellationToken)
         {
@@ -2979,25 +3070,38 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void DrainCompletedAwaiter()
         {
-            try
+            var scope = new DrainScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+        }
+
+        private readonly struct DrainScope(SteadyStateRefillSource source) : IAsyncStateMachine
+        {
+            public void MoveNext()
             {
-                int read = readAwaiter.GetResult();
-                if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                var awaiter = source.readAwaiter;
+                source.readAwaiter = default;
+                source.callbackExecutionContext = null;
+                try
                 {
-                    owner.CompleteSteadyByteRead(read, CancellationToken.None);
+                    int read = awaiter.GetResult();
+                    if ((Volatile.Read(ref source.owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                    {
+                        source.owner.CompleteSteadyByteRead(read, CancellationToken.None);
+                    }
+                }
+                catch (Exception drainEx) when (drainEx is not StackOverflowException)
+                {
+                    // Ignore drain failure; the registration fault was already surfaced.
+                }
+                finally
+                {
+                    Volatile.Write(ref source.handoffState, HANDOFF_ABORTED);
+                    source.owner.ExitActiveOperation();
                 }
             }
-            catch (Exception drainEx) when (drainEx is not StackOverflowException)
-            {
-                // Ignore drain failure; the registration fault was already surfaced.
-            }
-            finally
-            {
-                readAwaiter = default;
-                callbackExecutionContext = null;
-                Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-                owner.ExitActiveOperation();
-            }
+
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
         private void DrainOrDeferPendingAwaiter()
@@ -3079,16 +3183,34 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void CompleteResult(bool result, bool releaseLease)
         {
-            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
-            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            core.SetResult(result);
+            long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+            Volatile.Write(ref publishingState, publishToken);
+            try
+            {
+                Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetResult(result);
+            }
+            finally
+            {
+                _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+            }
         }
 
         private void CompleteException(Exception exception, bool releaseLease)
         {
-            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
-            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            core.SetException(exception);
+            long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+            Volatile.Write(ref publishingState, publishToken);
+            try
+            {
+                Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetException(exception);
+            }
+            finally
+            {
+                _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+            }
         }
 
         public bool GetResult(short token)

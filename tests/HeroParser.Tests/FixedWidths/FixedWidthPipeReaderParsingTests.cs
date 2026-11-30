@@ -2021,4 +2021,44 @@ public class FixedWidthPipeReaderParsingTests
         public override int GetMaxByteCount(int charCount) => charCount;
         public override int GetMaxCharCount(int byteCount) => byteCount;
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthPipeReader_CommentMarkerProducedByDecoderFallback_SkipsCommentLine()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var encoding = Encoding.GetEncoding(
+            Encoding.ASCII.CodePage,
+            EncoderFallback.ExceptionFallback,
+            new DecoderReplacementFallback("中"));
+        var options = new FixedWidthReadOptions
+        {
+            HasHeaderRow = false,
+            CommentCharacter = '中'
+        };
+
+        // First byte 0x80 decodes via replacement fallback to '中' (comment marker); ASCII encoding cannot encode '中' as a raw byte prefix.
+        byte[] payload =
+        [
+            0x80, (byte)'c', (byte)'o', (byte)'m', (byte)'m', (byte)'e', (byte)'n', (byte)'t', (byte)'\n',
+            (byte)'D', (byte)'A', (byte)'\n'
+        ];
+
+        var pipe = new Pipe();
+        await pipe.Writer.WriteAsync(payload, ct);
+        await pipe.Writer.CompleteAsync();
+
+        var rows = new List<string?>();
+        await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+            pipe.Reader,
+            options,
+            encoding,
+            cancellationToken: ct).WithCancellation(ct))
+        {
+            rows.Add(record.Name);
+        }
+
+        Assert.Single(rows);
+        Assert.Equal("DA", rows[0]);
+    }
 }

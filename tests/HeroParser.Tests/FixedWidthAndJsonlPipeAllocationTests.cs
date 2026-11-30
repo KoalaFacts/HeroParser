@@ -163,18 +163,29 @@ public class FixedWidthAndJsonlPipeAllocationTests
             "AL"u8.ToArray(),
             "IC\n"u8.ToArray(),
             (r, token) => FixedWidth.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            row =>
+            {
+                Assert.Equal(2, row.RecordNumber);
+                Assert.Equal("head" + new string('x', 400), row.ToDecodedString());
+            },
             ct);
 
         await AssertFailedCopyUpdatesBufferAsync(
             "a,"u8.ToArray(),
             "b\n"u8.ToArray(),
             (r, token) => Csv.ReadFromPipeReaderAsync(r, cancellationToken: token).GetAsyncEnumerator(token),
+            row =>
+            {
+                Assert.Equal(2, row.RowNumber);
+                Assert.Equal("head" + new string('x', 400), row[0].ToString());
+            },
             ct);
 
         static async Task AssertFailedCopyUpdatesBufferAsync<T>(
             byte[] row1Seg1,
             byte[] row1Seg2,
             Func<PipeReader, CancellationToken, IAsyncEnumerator<T>> createEnumerator,
+            Action<T> assertRetryRow,
             CancellationToken token)
         {
             using var throwingManager = new ThrowOnNthSpanMemoryManager(400);
@@ -204,6 +215,10 @@ public class FixedWidthAndJsonlPipeAllocationTests
             var updatedBuffer = field.GetValue(enumerator) as byte[];
             Assert.NotNull(updatedBuffer);
             Assert.NotSame(firstBuffer, updatedBuffer);
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            assertRetryRow(enumerator.Current);
+            Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
         }
     }
 

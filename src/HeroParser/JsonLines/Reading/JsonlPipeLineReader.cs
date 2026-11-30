@@ -159,8 +159,6 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ValueTask<bool> MoveNextAsync()
         {
-            Current = default;
-
             int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_ACTIVE, STATE_IDLE);
             if (prevLifecycle == STATE_DISPOSED)
             {
@@ -176,6 +174,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             bool handedOffToSlow = false;
             try
             {
+                Current = default;
+
                 if (Completed)
                 {
                     return ValueTask.FromResult(false);
@@ -286,12 +286,31 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     {
                         if (!hasBufferedRead)
                         {
-                            DrainAbandonedPendingReadIfCompleted();
+                            if (asyncState is { AbandonedPendingRead: { } abandoned } abCold)
+                            {
+                                if (abandoned.TryDrainOrGetActiveDrainTask(out Task? activeDrainTask))
+                                {
+                                    abCold.AbandonedPendingRead = null;
+                                }
+                                else if (activeDrainTask is not null)
+                                {
+                                    Volatile.Write(ref lifecycleState, STATE_PENDING);
+                                    handedOffToPending = true;
+                                    return WaitForAbandonedDrainAndMoveNextAsync(activeDrainTask);
+                                }
+                                else
+                                {
+                                    throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
+                                }
+                            }
+
                             ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                             if (!readTask.IsCompleted)
                             {
                                 ColdAsyncState cold = asyncState ??= new ColdAsyncState();
-                                PipePendingRead<LineEnumerator> pending = cold.PendingRead ??= new PipePendingRead<LineEnumerator>(this);
+                                PipePendingRead<LineEnumerator> pending = cold.PendingRead is { CanReuse: true } reusable
+                                    ? reusable
+                                    : (cold.PendingRead = new PipePendingRead<LineEnumerator>(this));
                                 Volatile.Write(ref lifecycleState, STATE_PENDING);
                                 handedOffToPending = true;
                                 try
@@ -340,6 +359,26 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     Volatile.Write(ref lifecycleState, STATE_IDLE);
                 }
             }
+        }
+
+        private async ValueTask<bool> WaitForAbandonedDrainAndMoveNextAsync(Task activeDrainTask)
+        {
+            try
+            {
+                await activeDrainTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+                if (asyncState is { AbandonedPendingRead: { } abandoned } cold && abandoned.TryDrainCompleted())
+                {
+                    cold.AbandonedPendingRead = null;
+                }
+            }
+            catch
+            {
+                Volatile.Write(ref lifecycleState, STATE_IDLE);
+                throw;
+            }
+
+            Volatile.Write(ref lifecycleState, STATE_ACTIVE);
+            return await MoveNextSlow().ConfigureAwait(false);
         }
 
         private struct MoveNextSlowScope(

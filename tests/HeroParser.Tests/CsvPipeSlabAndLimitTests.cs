@@ -190,6 +190,122 @@ public class CsvPipeSlabAndLimitTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CsvPipeReaders_ExactMaxRowSizeWithSplitCrLf_SucceedsAcrossSingleAndMultiSegment()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int maxRowSize = 16;
+        string row1Payload = new('a', maxRowSize);
+        string row2Payload = new('b', maxRowSize);
+
+        var options = new CsvReadOptions
+        {
+            MaxRowSize = maxRowSize
+        };
+
+        // Single-segment ReadFromPipeReaderAsync with \r at end of chunk 1 and \n at start of chunk 2.
+        await AssertSplitCrLfReadFromPipeReaderAsync(
+            Encoding.UTF8.GetBytes(row1Payload + "\r\n" + row2Payload + "\n"),
+            maxRowSize + 1,
+            options,
+            ct);
+
+        // Exact maxRowSize row where '\r' arrives at the end of a separate segment and '\n' in the next segment.
+        {
+            byte[] singleSeg1 = Encoding.UTF8.GetBytes(row1Payload);
+            byte[] singleSeg2 = "\r"u8.ToArray();
+            byte[] singleSeg3 = Encoding.UTF8.GetBytes("\n" + row2Payload + "\n");
+            var s1 = new SeqSegment(singleSeg1, 0);
+            var s2 = s1.Append(singleSeg2);
+            var s3 = s2.Append(singleSeg3);
+            var seq = new ReadOnlySequence<byte>(s1, 0, s3, singleSeg3.Length);
+            var seqPipe = new FixedReadSequencePipeReader(seq);
+
+            await using var seqReader = Csv.CreatePipeSequenceReader(seqPipe, options);
+            Assert.True(await seqReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(row1Payload, seqReader.Current[0].ToString());
+            Assert.True(await seqReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(row2Payload, seqReader.Current[0].ToString());
+            Assert.False(await seqReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        // Exact maxRowSize row terminating cleanly with split CRLF on PipeSequenceReader chunks.
+        {
+            var chunkPipe = new ScriptedChunkPipeReader(
+                Encoding.UTF8.GetBytes(row1Payload + "\r\n" + row2Payload + "\n"),
+                chunkSize: maxRowSize + 1);
+            await using var chunkReader = Csv.CreatePipeSequenceReader(chunkPipe, options);
+            Assert.True(await chunkReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(row1Payload, chunkReader.Current[0].ToString());
+            Assert.True(await chunkReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(row2Payload, chunkReader.Current[0].ToString());
+            Assert.False(await chunkReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        static async Task AssertSplitCrLfReadFromPipeReaderAsync(byte[] payload, int chunkSize, CsvReadOptions opts, CancellationToken token)
+        {
+            var chunkPipe = new ScriptedChunkPipeReader(payload, chunkSize);
+            await using var enumerator = Csv.ReadFromPipeReaderAsync(chunkPipe, opts, token).GetAsyncEnumerator(token);
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal(new string('a', maxRowSize), enumerator.Current[0].ToString());
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+            Assert.Equal(new string('b', maxRowSize), enumerator.Current[0].ToString());
+            Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), token));
+        }
+    }
+
+    private sealed class SeqSegment : ReadOnlySequenceSegment<byte>
+    {
+        public SeqSegment(ReadOnlyMemory<byte> memory, long runningIndex)
+        {
+            Memory = memory;
+            RunningIndex = runningIndex;
+        }
+
+        public SeqSegment Append(ReadOnlyMemory<byte> memory)
+        {
+            var next = new SeqSegment(memory, RunningIndex + Memory.Length);
+            Next = next;
+            return next;
+        }
+    }
+
+    private sealed class FixedReadSequencePipeReader(ReadOnlySequence<byte> sequence) : PipeReader
+    {
+        private bool delivered;
+
+        public override void AdvanceTo(SequencePosition consumed) { }
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            if (delivered)
+            {
+                return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+            }
+
+            delivered = true;
+            return ValueTask.FromResult(new ReadResult(sequence, isCanceled: false, isCompleted: true));
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            if (delivered)
+            {
+                result = new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true);
+                return true;
+            }
+
+            delivered = true;
+            result = new ReadResult(sequence, isCanceled: false, isCompleted: true);
+            return true;
+        }
+    }
+
     private static Pipe CreateChunkedPipe(byte[] data, int chunkSize, CancellationToken ct)
     {
         var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 0, resumeWriterThreshold: 0));

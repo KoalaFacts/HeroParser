@@ -93,6 +93,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
 
         private int lifecycleState;
         private bool completed;
+        private bool pendingCurrentMaterialization;
 
         public Enumerator(
             PipeReader reader,
@@ -125,13 +126,6 @@ internal sealed class CsvPipeRowAsyncEnumerable(
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ValueTask<bool> MoveNextAsync()
         {
-            Current = default;
-
-            if (completed)
-            {
-                return ValueTask.FromResult(false);
-            }
-
             int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_ACTIVE, STATE_IDLE);
             if (prevLifecycle == STATE_DISPOSED)
             {
@@ -147,12 +141,19 @@ internal sealed class CsvPipeRowAsyncEnumerable(
             bool handedOff = false;
             try
             {
+                Current = default;
+
+                if (completed)
+                {
+                    return ValueTask.FromResult(false);
+                }
+
                 if (cancellationToken.IsCancellationRequested)
                 {
                     return ValueTask.FromCanceled<bool>(cancellationToken);
                 }
 
-                if (sequenceReader is { } sr)
+                if (!pendingCurrentMaterialization && sequenceReader is { } sr)
                 {
                     try
                     {
@@ -188,11 +189,15 @@ internal sealed class CsvPipeRowAsyncEnumerable(
             try
             {
                 CsvPipeSequenceReader sr = sequenceReader ??= new CsvPipeSequenceReader(reader, options);
-                ValueTask<bool> moveNextTask = sr.MoveNextAsync(cancellationToken);
+                ValueTask<bool> moveNextTask = pendingCurrentMaterialization
+                    ? ValueTask.FromResult(true)
+                    : sr.MoveNextAsync(cancellationToken);
                 if (!moveNextTask.IsCompleted)
                 {
                     AsyncState state = asyncState ??= new AsyncState();
-                    PendingMoveNext pending = state.PendingMoveNext ??= new PendingMoveNext(this);
+                    PendingMoveNext pending = state.PendingMoveNext is { CanReuse: true } reusable
+                        ? reusable
+                        : (state.PendingMoveNext = new PendingMoveNext(this));
                     Volatile.Write(ref lifecycleState, STATE_PENDING);
                     handedOff = true;
                     try
@@ -214,6 +219,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
                         return ValueTask.FromResult(false);
                     }
 
+                    pendingCurrentMaterialization = true;
                     if (cancellationToken.IsCancellationRequested)
                     {
                         return ValueTask.FromCanceled<bool>(cancellationToken);
@@ -222,6 +228,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
                     try
                     {
                         Current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
+                        pendingCurrentMaterialization = false;
                         return ValueTask.FromResult(true);
                     }
                     catch (OperationCanceledException oce)
@@ -266,6 +273,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
         private ValueTask CompleteSequenceReaderOnTerminalFailure()
         {
             completed = true;
+            pendingCurrentMaterialization = false;
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {
@@ -340,11 +348,21 @@ internal sealed class CsvPipeRowAsyncEnumerable(
             private PipeSynchronizationContextContinuation? syncContextContinuation;
             private int inFlight;
             private int awaitingGetResult;
+            private long publishingState;
+            private int publishEpoch;
 
             public PendingMoveNext(Enumerator owner)
             {
                 this.owner = owner;
                 onMoveNextCompleted = OnMoveNextCompleted;
+            }
+
+            public bool CanReuse => Volatile.Read(ref inFlight) == 0 && Volatile.Read(ref awaitingGetResult) == 0 && IsPublishCompleteForCurrentThread();
+
+            private bool IsPublishCompleteForCurrentThread()
+            {
+                long pub = Volatile.Read(ref publishingState);
+                return pub == 0 || (int)(uint)pub == Environment.CurrentManagedThreadId;
             }
 
             public ValueTask<bool> Start(ValueTask<bool> pending)
@@ -389,8 +407,10 @@ internal sealed class CsvPipeRowAsyncEnumerable(
                     }
                     else
                     {
+                        owner.pendingCurrentMaterialization = true;
                         owner.cancellationToken.ThrowIfCancellationRequested();
                         owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
+                        owner.pendingCurrentMaterialization = false;
                         result = true;
                     }
                 }
@@ -450,16 +470,34 @@ internal sealed class CsvPipeRowAsyncEnumerable(
 
             private void CompleteResult(bool result)
             {
-                Volatile.Write(ref awaitingGetResult, 1);
-                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetResult(result);
+                long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+                Volatile.Write(ref publishingState, publishToken);
+                try
+                {
+                    Volatile.Write(ref awaitingGetResult, 1);
+                    core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                    core.SetResult(result);
+                }
+                finally
+                {
+                    _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+                }
             }
 
             private void CompleteException(Exception exception)
             {
-                Volatile.Write(ref awaitingGetResult, 1);
-                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetException(exception);
+                long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+                Volatile.Write(ref publishingState, publishToken);
+                try
+                {
+                    Volatile.Write(ref awaitingGetResult, 1);
+                    core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                    core.SetException(exception);
+                }
+                finally
+                {
+                    _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+                }
             }
 
             public bool GetResult(short token)
@@ -513,6 +551,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
             }
 
             completed = true;
+            pendingCurrentMaterialization = false;
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {

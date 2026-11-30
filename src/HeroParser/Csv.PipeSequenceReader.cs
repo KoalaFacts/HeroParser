@@ -588,12 +588,31 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             {
                 if (!HasBufferedRead)
                 {
-                    DrainAbandonedPendingReadIfCompleted();
+                    if (auxState is { AbandonedPendingRead: { } abandoned } cold)
+                    {
+                        if (abandoned.TryDrainOrGetActiveDrainTask(out Task? activeDrainTask))
+                        {
+                            cold.AbandonedPendingRead = null;
+                        }
+                        else if (activeDrainTask is not null)
+                        {
+                            Volatile.Write(ref lifecycleState, STATE_PENDING);
+                            handedOffToPending = true;
+                            return WaitForAbandonedDrainAndMoveNextAsync(activeDrainTask, cancellationToken);
+                        }
+                        else
+                        {
+                            throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
+                        }
+                    }
+
                     ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
                         AuxState state = auxState ??= new AuxState();
-                        PipePendingRead<CsvPipeSequenceReader> pending = state.PendingRead ??= new PipePendingRead<CsvPipeSequenceReader>(this);
+                        PipePendingRead<CsvPipeSequenceReader> pending = state.PendingRead is { CanReuse: true } reusable
+                            ? reusable
+                            : (state.PendingRead = new PipePendingRead<CsvPipeSequenceReader>(this));
                         Volatile.Write(ref lifecycleState, STATE_PENDING);
                         handedOffToPending = true;
                         try
@@ -637,6 +656,26 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 Volatile.Write(ref lifecycleState, STATE_IDLE);
             }
         }
+    }
+
+    private async ValueTask<bool> WaitForAbandonedDrainAndMoveNextAsync(Task activeDrainTask, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await activeDrainTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (auxState is { AbandonedPendingRead: { } abandoned } cold && abandoned.TryDrainCompleted())
+            {
+                cold.AbandonedPendingRead = null;
+            }
+        }
+        catch
+        {
+            Volatile.Write(ref lifecycleState, STATE_IDLE);
+            throw;
+        }
+
+        Volatile.Write(ref lifecycleState, STATE_ACTIVE);
+        return await MoveNextSlow(cancellationToken).ConfigureAwait(false);
     }
 
     private struct MoveNextSlowScope(CsvPipeSequenceReader owner, CancellationToken cancellationToken) : IAsyncStateMachine
@@ -742,7 +781,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                         case CsvBatchStep.RefillNeeded:
                             // A partial row (or nothing) remains: give the consumed prefix back to the pipe and
                             // read more; the partial row is re-scanned from its start with the next buffer.
-                            Csv.EnsureRowSize(window.Length - windowConsumed, options.MaxRowSize);
+                            int unconsumedLength = window.Length - windowConsumed;
+                            if (unconsumedLength > 0 && window[^1] == (byte)'\r')
+                            {
+                                unconsumedLength--;
+                            }
+
+                            Csv.EnsureRowSize(unconsumedLength, options.MaxRowSize);
                             ReleaseBufferedRead(buffer.GetPosition(windowConsumed));
                             windowConsumed = 0;
                             hasRow = false;
@@ -838,7 +883,6 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 // read, and closing now would turn that LF into a phantom blank line. Read more first.
                 if (!BufferedIsCompleted && parseResult.CharsConsumed == span.Length && parseResult.CharsConsumed > parseResult.RowLength && span[^1] == (byte)'\r')
                 {
-                    Csv.EnsureRowSize(buffer.Length, options.MaxRowSize);
                     ReleaseBufferedRead(buffer.Start);
                     hasRow = false;
                     return false;
@@ -965,7 +1009,14 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
 
             if (!BufferedIsCompleted)
             {
-                Csv.EnsureRowSize(buffer.Length, options.MaxRowSize);
+                bool pendingCrLf = options.MaxRowSize is { } maxRowSize &&
+                    buffer.Length == (long)maxRowSize + 1 &&
+                    EndsWithCr(buffer);
+                if (!pendingCrLf)
+                {
+                    Csv.EnsureRowSize(buffer.Length, options.MaxRowSize);
+                }
+
                 ReleaseBufferedRead(buffer.Start);
                 hasRow = false;
                 return false;
@@ -1466,6 +1517,21 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             bufferedData = default;
             throw;
         }
+    }
+
+    private static bool EndsWithCr(ReadOnlySequence<byte> seq)
+    {
+        if (seq.IsEmpty)
+        {
+            return false;
+        }
+
+        if (seq.IsSingleSegment)
+        {
+            return seq.FirstSpan[^1] == (byte)'\r';
+        }
+
+        return seq.Slice(seq.Length - 1).FirstSpan[0] == (byte)'\r';
     }
 
     private void ThrowIfDisposed()

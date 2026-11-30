@@ -146,8 +146,11 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     private bool pendingResult;
     private Exception? pendingException;
     private Exception? abortedException;
+    private TaskCompletionSource? drainCompletedTcs;
     private int inFlight;
     private int awaitingGetResult;
+    private long publishingState;
+    private int publishEpoch;
 
     public PipePendingRead(TOwner owner)
     {
@@ -156,6 +159,13 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
     }
 
     internal bool IsInFlight => Volatile.Read(ref inFlight) != 0;
+    internal bool CanReuse => Volatile.Read(ref inFlight) == 0 && Volatile.Read(ref awaitingGetResult) == 0 && IsPublishCompleteForCurrentThread();
+
+    private bool IsPublishCompleteForCurrentThread()
+    {
+        long pub = Volatile.Read(ref publishingState);
+        return pub == 0 || (int)(uint)pub == Environment.CurrentManagedThreadId;
+    }
 
     public ValueTask<bool> Start(
         ConfiguredValueTaskAwaitable<ReadResult>.ConfiguredValueTaskAwaiter awaiter,
@@ -171,6 +181,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         callbackExecutionContext = null;
         registeringThreadId = 0;
         abortedException = null;
+        drainCompletedTcs = null;
         Volatile.Write(ref handoffState, HANDOFF_NONE);
         Volatile.Write(ref inFlight, 1);
         short token = core.Version;
@@ -337,30 +348,45 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         callbackExecutionContext = null;
         Exception abortEx = abortedException!;
         abortedException = null;
-        Volatile.Write(ref handoffState, HANDOFF_ABORTED);
+        _ = Interlocked.Exchange(ref handoffState, HANDOFF_ABORTED);
+        Volatile.Read(ref drainCompletedTcs)?.TrySetResult();
         return abortEx;
     }
 
     private void DrainAndMarkAborted()
     {
-        try
+        var scope = new DrainScope(this);
+        var builder = AsyncValueTaskMethodBuilder.Create();
+        builder.Start(ref scope);
+    }
+
+    private readonly struct DrainScope(PipePendingRead<TOwner> pending) : IAsyncStateMachine
+    {
+        public void MoveNext()
         {
-            ReadResult drained = readAwaiter.GetResult();
-            if (!owner.HasCompletedPipeReader)
+            var awaiter = pending.readAwaiter;
+            pending.readAwaiter = default;
+            pending.callbackExecutionContext = null;
+            try
             {
-                owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                ReadResult drained = awaiter.GetResult();
+                if (!pending.owner.HasCompletedPipeReader)
+                {
+                    pending.owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                }
+            }
+            catch (Exception drainEx) when (drainEx is not StackOverflowException)
+            {
+                // Ignore drain failure; the original OnCompleted fault has already been surfaced.
+            }
+            finally
+            {
+                _ = Interlocked.Exchange(ref pending.handoffState, HANDOFF_ABORTED);
+                Volatile.Read(ref pending.drainCompletedTcs)?.TrySetResult();
             }
         }
-        catch (Exception drainEx) when (drainEx is not StackOverflowException)
-        {
-            // Ignore drain failure; the original OnCompleted fault has already been surfaced.
-        }
-        finally
-        {
-            readAwaiter = default;
-            callbackExecutionContext = null;
-            Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-        }
+
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
     public bool TryDrainCompleted()
@@ -400,106 +426,88 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
         }
     }
 
-    private bool TryBeginAbortDrain(out Exception? abortFailure)
+    public bool TryDrainOrGetActiveDrainTask(out Task? activeDrainTask)
     {
-        try
+        while (true)
         {
-            if (!readAwaiter.IsCompleted)
+            if (TryDrainCompleted())
             {
-                try
-                {
-                    owner.PipeReader.CancelPendingRead();
-                }
-                catch (Exception cancelEx) when (cancelEx is not StackOverflowException)
-                {
-                    // CancelPendingRead may have signaled cancellation before throwing; still check/register drain.
-                }
-            }
-
-            if (readAwaiter.IsCompleted)
-            {
-                ReadResult drained = readAwaiter.GetResult();
-                owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                abortFailure = ConsumeAbortException();
+                activeDrainTask = null;
                 return true;
             }
 
-            callbackExecutionContext = null;
-            readAwaiter.UnsafeOnCompleted(onReadCompleted);
-            abortFailure = null;
-            return false;
-        }
-        catch (Exception ex) when (ex is not StackOverflowException)
-        {
-            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_REQUESTED) == HANDOFF_ABORT_REQUESTED)
+            int state = Volatile.Read(ref handoffState);
+            if (state == HANDOFF_ABORTED)
             {
-                owner.OnPendingReadAborted(preserveRowResult: false, pendingResult: false);
-                cancellationToken = default;
-                Exception abortEx = abortedException!;
-                abortedException = null;
-                DrainOrDeferPendingAwaiter();
-                abortFailure = abortEx;
+                activeDrainTask = null;
                 return true;
             }
 
-            abortFailure = null;
+            if (state is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DRAINING_NOTIFIED)
+            {
+                if (Volatile.Read(ref drainCompletedTcs) is not { } tcs)
+                {
+                    var created = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    tcs = Interlocked.CompareExchange(ref drainCompletedTcs, created, null) ?? created;
+                }
+
+                int recheckState = Volatile.Read(ref handoffState);
+                if (recheckState == HANDOFF_ABORTED)
+                {
+                    tcs.TrySetResult();
+                    activeDrainTask = null;
+                    return true;
+                }
+
+                if (recheckState == HANDOFF_ABORT_DELAYED_DRAIN)
+                {
+                    continue;
+                }
+
+                activeDrainTask = tcs.Task;
+                return false;
+            }
+
+            activeDrainTask = null;
             return false;
         }
     }
 
     private void DrainOrDeferPendingAwaiter()
     {
-        bool drainedSynchronously = false;
+        if (!readAwaiter.IsCompleted)
+        {
+            try
+            {
+                owner.PipeReader.CancelPendingRead();
+            }
+            catch (Exception cancelEx) when (cancelEx is not StackOverflowException)
+            {
+                // CancelPendingRead may have signaled cancellation before throwing; still check/register drain.
+            }
+        }
+
+        if (readAwaiter.IsCompleted)
+        {
+            DrainAndMarkAborted();
+            owner.DetachPendingRead(keepForDeferredDrain: false);
+            return;
+        }
+
+        // If the initial OnCompleted threw before registering, try direct unsafe registration
+        // while holding HANDOFF_ABORT_DRAINING so delayed completion drains immediately.
         try
         {
-            if (!readAwaiter.IsCompleted)
-            {
-                try
-                {
-                    owner.PipeReader.CancelPendingRead();
-                }
-                catch (Exception cancelEx) when (cancelEx is not StackOverflowException)
-                {
-                    // CancelPendingRead may have signaled cancellation before throwing; still check/register drain.
-                }
-            }
-
-            if (readAwaiter.IsCompleted)
-            {
-                ReadResult drained = readAwaiter.GetResult();
-                owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                drainedSynchronously = true;
-            }
-            else
-            {
-                // If the initial OnCompleted threw before registering, try direct unsafe registration
-                // while holding HANDOFF_ABORT_DRAINING so delayed completion drains immediately.
-                try
-                {
-                    readAwaiter.UnsafeOnCompleted(onReadCompleted);
-                }
-                catch (Exception reregisterEx) when (reregisterEx is not StackOverflowException)
-                {
-                    // Initial OnCompleted may have already registered a single-shot continuation.
-                }
-
-                if (readAwaiter.IsCompleted)
-                {
-                    ReadResult drained = readAwaiter.GetResult();
-                    owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
-                    drainedSynchronously = true;
-                }
-            }
+            readAwaiter.UnsafeOnCompleted(onReadCompleted);
         }
-        catch (Exception drainEx) when (drainEx is not StackOverflowException)
+        catch (Exception reregisterEx) when (reregisterEx is not StackOverflowException)
         {
-            drainedSynchronously = true;
+            // Initial OnCompleted may have already registered a single-shot continuation.
         }
 
-        if (drainedSynchronously)
+        if (readAwaiter.IsCompleted)
         {
-            readAwaiter = default;
-            Volatile.Write(ref handoffState, HANDOFF_ABORTED);
+            DrainAndMarkAborted();
             owner.DetachPendingRead(keepForDeferredDrain: false);
             return;
         }
@@ -566,11 +574,16 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                 return;
             }
 
+            var awaiter = readAwaiter;
+            readAwaiter = default;
             Exception abortEx;
             try
             {
-                ReadResult drained = readAwaiter.GetResult();
-                owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                ReadResult drained = awaiter.GetResult();
+                if (!owner.HasCompletedPipeReader)
+                {
+                    owner.PipeReader.AdvanceTo(drained.Buffer.Start, drained.Buffer.Start);
+                }
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
@@ -654,12 +667,15 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
                         pendingFlowSuppressed = false;
                         if (previousState == HANDOFF_ABORT_REQUESTED)
                         {
-                            if (TryBeginAbortDrain(out abortFailure))
-                            {
-                                break;
-                            }
-
-                            return;
+                            owner.OnPendingReadAborted(preserveRowResult: false, pendingResult: false);
+                            cancellationToken = default;
+                            callbackExecutionContext = null;
+                            Exception abortEx = abortedException!;
+                            abortedException = null;
+                            Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
+                            DrainOrDeferPendingAwaiter();
+                            abortFailure = abortEx;
+                            break;
                         }
 
                         continueLoop = true;
@@ -727,16 +743,34 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>
 
     private void CompleteResult(bool result)
     {
-        Volatile.Write(ref awaitingGetResult, 1);
-        core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-        core.SetResult(result);
+        long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+        Volatile.Write(ref publishingState, publishToken);
+        try
+        {
+            Volatile.Write(ref awaitingGetResult, 1);
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetResult(result);
+        }
+        finally
+        {
+            _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+        }
     }
 
     private void CompleteException(Exception exception)
     {
-        Volatile.Write(ref awaitingGetResult, 1);
-        core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-        core.SetException(exception);
+        long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+        Volatile.Write(ref publishingState, publishToken);
+        try
+        {
+            Volatile.Write(ref awaitingGetResult, 1);
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetException(exception);
+        }
+        finally
+        {
+            _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+        }
     }
 
     public bool GetResult(short token)

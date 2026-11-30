@@ -281,6 +281,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
         private int lifecycleState;
         private bool completed;
         private bool readerCompleted;
+        private bool pendingCurrentMaterialization;
 
         public Enumerator(
             PipeReader reader,
@@ -313,13 +314,6 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ValueTask<bool> MoveNextAsync()
         {
-            Current = default;
-
-            if (completed)
-            {
-                return ValueTask.FromResult(false);
-            }
-
             int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_ACTIVE, STATE_IDLE);
             if (prevLifecycle == STATE_DISPOSED)
             {
@@ -330,6 +324,14 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             {
                 return ValueTask.FromException<bool>(
                     new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
+            }
+
+            Current = default;
+
+            if (completed)
+            {
+                Volatile.Write(ref lifecycleState, STATE_IDLE);
+                return ValueTask.FromResult(false);
             }
 
             return MoveNextActive();
@@ -349,11 +351,15 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
                 FixedWidthPipeSequenceReader sr = sequenceReader ??= new FixedWidthPipeSequenceReader(reader, options);
 
-                ValueTask<bool> moveNextTask = sr.MoveNextAsync(cancellationToken);
+                ValueTask<bool> moveNextTask = pendingCurrentMaterialization
+                    ? ValueTask.FromResult(true)
+                    : sr.MoveNextAsync(cancellationToken);
                 if (!moveNextTask.IsCompleted)
                 {
                     AsyncState state = asyncState ??= new AsyncState();
-                    PendingMoveNext pending = state.PendingMoveNext ??= new PendingMoveNext(this);
+                    PendingMoveNext pending = state.PendingMoveNext is { CanReuse: true } reusable
+                        ? reusable
+                        : (state.PendingMoveNext = new PendingMoveNext(this));
                     Volatile.Write(ref lifecycleState, STATE_PENDING);
                     handedOff = true;
                     try
@@ -375,6 +381,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                         return CompleteReaderInIsolatedScope(CancellationToken.None);
                     }
 
+                    pendingCurrentMaterialization = true;
                     if (cancellationToken.IsCancellationRequested)
                     {
                         handedOff = true;
@@ -384,6 +391,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     try
                     {
                         Current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
+                        pendingCurrentMaterialization = false;
                         return ValueTask.FromResult(true);
                     }
                     catch (OperationCanceledException oce)
@@ -444,6 +452,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
         private ValueTask CompleteReaderOnTerminal()
         {
             completed = true;
+            pendingCurrentMaterialization = false;
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {
@@ -560,11 +569,21 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             private PipeSynchronizationContextContinuation? syncContextContinuation;
             private int inFlight;
             private int awaitingGetResult;
+            private long publishingState;
+            private int publishEpoch;
 
             public PendingMoveNext(Enumerator owner)
             {
                 this.owner = owner;
                 onMoveNextCompleted = OnMoveNextCompleted;
+            }
+
+            public bool CanReuse => Volatile.Read(ref inFlight) == 0 && Volatile.Read(ref awaitingGetResult) == 0 && IsPublishCompleteForCurrentThread();
+
+            private bool IsPublishCompleteForCurrentThread()
+            {
+                long pub = Volatile.Read(ref publishingState);
+                return pub == 0 || (int)(uint)pub == Environment.CurrentManagedThreadId;
             }
 
             public ValueTask<bool> Start(ValueTask<bool> pending)
@@ -610,9 +629,11 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
                     }
                     else
                     {
+                        owner.pendingCurrentMaterialization = true;
                         owner.cancellationToken.ThrowIfCancellationRequested();
                         failedDuringRowCopy = true;
                         owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
+                        owner.pendingCurrentMaterialization = false;
                         failedDuringRowCopy = false;
                         result = true;
                     }
@@ -710,16 +731,34 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
 
             private void CompleteResult(bool result)
             {
-                Volatile.Write(ref awaitingGetResult, 1);
-                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetResult(result);
+                long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+                Volatile.Write(ref publishingState, publishToken);
+                try
+                {
+                    Volatile.Write(ref awaitingGetResult, 1);
+                    core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                    core.SetResult(result);
+                }
+                finally
+                {
+                    _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+                }
             }
 
             private void CompleteException(Exception exception)
             {
-                Volatile.Write(ref awaitingGetResult, 1);
-                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-                core.SetException(exception);
+                long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+                Volatile.Write(ref publishingState, publishToken);
+                try
+                {
+                    Volatile.Write(ref awaitingGetResult, 1);
+                    core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                    core.SetException(exception);
+                }
+                finally
+                {
+                    _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+                }
             }
 
             public bool GetResult(short token)
@@ -773,6 +812,7 @@ internal sealed class FixedWidthPipeRowAsyncEnumerable(
             }
 
             completed = true;
+            pendingCurrentMaterialization = false;
             Current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {

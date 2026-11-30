@@ -2072,4 +2072,154 @@ public class PipeReaderContextAndSchedulingTests
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
             => core.OnCompleted(continuation, state, token, flags);
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_SynchronousAbandonedReadDrain_IsolatesCallerExecutionAndSyncContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?>();
+        var callerSync = new SynchronizationContext();
+        SynchronizationContext? previousSync = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(callerSync);
+        try
+        {
+            ambient.Value = "caller";
+
+            // CSV synchronous drain during DisposeAsync and during retry MoveNextAsync.
+            foreach (bool drainViaRetryMoveNext in new[] { false, true })
+            {
+                await using var stream = new SyncMutatingDrainStream("a,b\n"u8.ToArray(), ambient);
+                await using var csv = new HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader(
+                    stream,
+                    new CsvReadOptions(),
+                    leaveOpen: true,
+                    initialBufferSize: 4096);
+                Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                stream.CompleteForSynchronousDrain();
+                if (drainViaRetryMoveNext)
+                {
+                    Assert.False(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                }
+
+                await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                Assert.True(stream.GetResultInvokedDuringDrain);
+                Assert.Equal("caller", ambient.Value);
+                Assert.Same(callerSync, SynchronizationContext.Current);
+            }
+
+            // Fixed-width synchronous drain during Dispose, DisposeAsync, and retry MoveNextAsync.
+            foreach (int mode in new[] { 0, 1, 2 })
+            {
+                await using var stream = new SyncMutatingDrainStream("ROW1\n"u8.ToArray(), ambient);
+                await using var fw = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(
+                    stream,
+                    new FixedWidthReadOptions { HasHeaderRow = false },
+                    Encoding.UTF8,
+                    leaveOpen: true,
+                    initialBufferSize: 4096);
+                Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                stream.CompleteForSynchronousDrain();
+                if (mode == 2)
+                {
+                    Assert.False(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                }
+
+                if (mode == 0)
+                {
+                    fw.Dispose();
+                }
+                else
+                {
+                    await fw.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                }
+
+                Assert.True(stream.GetResultInvokedDuringDrain);
+                Assert.Equal("caller", ambient.Value);
+                Assert.Same(callerSync, SynchronizationContext.Current);
+            }
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(previousSync);
+        }
+    }
+
+    private sealed class SyncMutatingDrainStream(byte[] firstChunk, AsyncLocal<string?> ambient) : Stream, IValueTaskSource<int>
+    {
+        private int calls;
+        private ManualResetValueTaskSourceCore<int> core;
+        private bool mutateInGetResult;
+
+        public bool GetResultInvokedDuringDrain { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref calls);
+            if (call == 1)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            if (call == 2)
+            {
+                core.Reset();
+                return new ValueTask<int>(this, core.Version);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public void CompleteForSynchronousDrain()
+        {
+            Volatile.Write(ref mutateInGetResult, true);
+            core.SetResult(0);
+        }
+
+        public int GetResult(short token)
+        {
+            if (Volatile.Read(ref mutateInGetResult))
+            {
+                GetResultInvokedDuringDrain = true;
+                ambient.Value = "mutated-in-drain";
+                SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+            }
+
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("register-fault");
+    }
 }

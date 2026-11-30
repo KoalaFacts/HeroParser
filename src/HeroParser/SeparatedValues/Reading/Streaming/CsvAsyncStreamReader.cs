@@ -303,7 +303,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                     continue;
                 }
 
-                AsyncRefillDriver driver = refillDriver is { IsRetired: false, IsAwaitingGetResult: false } reusable
+                AsyncRefillDriver driver = refillDriver is { CanReuse: true } reusable
                     ? reusable
                     : (refillDriver = new AsyncRefillDriver(this));
                 handedOff = true;
@@ -368,21 +368,15 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                 continue;
             }
 
-            if (!BomProcessed)
+            if (!BomProcessed && !TryProcessBom() && !EndOfStream)
             {
-                if (!TryProcessBom())
+                if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
                 {
-                    if (!EndOfStream)
-                    {
-                        if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
-                        {
-                            hasRow = false;
-                            return false;
-                        }
-
-                        continue;
-                    }
+                    hasRow = false;
+                    return false;
                 }
+
+                continue;
             }
 
             // A short read can contain only the BOM; it is not the end of the stream.
@@ -665,9 +659,15 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             return true;
         }
 
-        pendingRead = readTask;
+        pendingRead = OperatingSystem.IsWindows() && stream is FileStream
+            ? BridgePendingFileStreamReadAsync(readTask)
+            : readTask;
         return false;
     }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    private static async ValueTask<int> BridgePendingFileStreamReadAsync(ValueTask<int> pendingRead)
+        => await pendingRead.ConfigureAwait(false);
 
     private void CompleteStreamRead(int read)
     {
@@ -738,6 +738,8 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         private Exception? abortedException;
         private bool retired;
         private int awaitingLeaseRelease;
+        private long publishingState;
+        private int publishEpoch;
 
         public AsyncRefillDriver(CsvAsyncStreamReader owner)
         {
@@ -747,6 +749,13 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
         public bool IsRetired => Volatile.Read(ref retired);
         public bool IsAwaitingGetResult => Volatile.Read(ref awaitingLeaseRelease) != 0;
+        public bool CanReuse => !IsRetired && !IsAwaitingGetResult && IsPublishCompleteForCurrentThread();
+
+        private bool IsPublishCompleteForCurrentThread()
+        {
+            long pub = Volatile.Read(ref publishingState);
+            return pub == 0 || (int)(uint)pub == Environment.CurrentManagedThreadId;
+        }
 
         public ValueTask<bool> Start(ValueTask<int> pendingRead, CancellationToken cancellationToken)
         {
@@ -1026,9 +1035,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
                         if (previousState == HANDOFF_ABORT_REQUESTED)
                         {
-                            owner.DeferredResult = hasRow;
-                            owner.HasCurrent = false;
-                            _ = Interlocked.Or(ref owner.leaseState, LEASE_DEFERRED_BIT);
+                            owner.PublishDeferredResultIfLive(hasRow);
                             Volatile.Write(ref handoffState, HANDOFF_ABORTED);
                             outcome = new CallbackOutcome(CompletionKind.Exception, false, ConsumeAbortException(), ReleaseLease: true);
                             return;
@@ -1125,25 +1132,38 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
         private void DrainCompletedAwaiter()
         {
-            try
+            var scope = new DrainScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+        }
+
+        private readonly struct DrainScope(AsyncRefillDriver driver) : IAsyncStateMachine
+        {
+            public void MoveNext()
             {
-                int read = readAwaiter.GetResult();
-                if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                var awaiter = driver.readAwaiter;
+                driver.readAwaiter = default;
+                driver.callbackExecutionContext = null;
+                try
                 {
-                    owner.CompleteStreamRead(read);
+                    int read = awaiter.GetResult();
+                    if ((Volatile.Read(ref driver.owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                    {
+                        driver.owner.CompleteStreamRead(read);
+                    }
+                }
+                catch (Exception drainEx) when (drainEx is not StackOverflowException)
+                {
+                    // Ignore drain failure; the registration fault was already surfaced.
+                }
+                finally
+                {
+                    Volatile.Write(ref driver.handoffState, HANDOFF_ABORTED);
+                    driver.owner.ExitActiveOperation();
                 }
             }
-            catch (Exception drainEx) when (drainEx is not StackOverflowException)
-            {
-                // Ignore drain failure; the registration fault was already surfaced.
-            }
-            finally
-            {
-                readAwaiter = default;
-                callbackExecutionContext = null;
-                Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-                owner.ExitActiveOperation();
-            }
+
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
         private void DrainOrDeferPendingAwaiter()
@@ -1185,16 +1205,34 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
         private void CompleteResult(bool result, bool releaseLease)
         {
-            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
-            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            core.SetResult(result);
+            long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+            Volatile.Write(ref publishingState, publishToken);
+            try
+            {
+                Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetResult(result);
+            }
+            finally
+            {
+                _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+            }
         }
 
         private void CompleteException(Exception exception, bool releaseLease)
         {
-            Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
-            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
-            core.SetException(exception);
+            long publishToken = ((long)(uint)Interlocked.Increment(ref publishEpoch) << 32) | (uint)Environment.CurrentManagedThreadId;
+            Volatile.Write(ref publishingState, publishToken);
+            try
+            {
+                Volatile.Write(ref awaitingLeaseRelease, releaseLease ? 1 : 0);
+                core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+                core.SetException(exception);
+            }
+            finally
+            {
+                _ = Interlocked.CompareExchange(ref publishingState, 0L, publishToken);
+            }
         }
 
         public bool GetResult(short token)
@@ -1264,6 +1302,27 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         }
     }
 
+    private void PublishDeferredResultIfLive(bool hasRow)
+    {
+        while (true)
+        {
+            int state = Volatile.Read(ref leaseState);
+            if ((state & LEASE_DISPOSED_BIT) != 0)
+            {
+                HasCurrent = false;
+                DeferredResult = false;
+                return;
+            }
+
+            DeferredResult = hasRow;
+            HasCurrent = false;
+            if (Interlocked.CompareExchange(ref leaseState, state | LEASE_DEFERRED_BIT, state) == state)
+            {
+                return;
+            }
+        }
+    }
+
     private void EnterActiveOperation()
     {
         refillDriver?.TryDrainAbandonedRead();
@@ -1283,8 +1342,11 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
 
     private void ExitActiveOperation()
     {
-        if (Interlocked.Decrement(ref leaseState) == LEASE_DISPOSED_BIT)
+        int remaining = Interlocked.Decrement(ref leaseState);
+        if ((remaining & (LEASE_DISPOSED_BIT | LEASE_ACTIVE_MASK)) == LEASE_DISPOSED_BIT)
         {
+            HasCurrent = false;
+            DeferredResult = false;
             ReturnOwnedBuffers();
         }
     }
@@ -1337,6 +1399,14 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
     /// </summary>
     public ValueTask DisposeAsync()
     {
+        var scope = new DisposeScope(this);
+        var builder = AsyncValueTaskMethodBuilder.Create();
+        builder.Start(ref scope);
+        return scope.Result;
+    }
+
+    private ValueTask DisposeCore()
+    {
         if (!TryBeginDispose())
             return ValueTask.CompletedTask;
 
@@ -1346,6 +1416,14 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         }
 
         return ValueTask.CompletedTask;
+    }
+
+    private struct DisposeScope(CsvAsyncStreamReader owner) : IAsyncStateMachine
+    {
+        public ValueTask Result;
+
+        public void MoveNext() => Result = owner.DisposeCore();
+        public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
     private byte[] RentBuffer(int minimumLength)

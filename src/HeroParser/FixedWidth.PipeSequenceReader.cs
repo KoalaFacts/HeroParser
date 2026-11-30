@@ -229,6 +229,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
     }
 
+    private static bool CanDecoderFallbackProduceComment(Encoding encoding, char commentChar)
+        => encoding.DecoderFallback switch
+        {
+            DecoderExceptionFallback => false,
+            DecoderReplacementFallback { DefaultString: { Length: > 0 } replacement } => replacement[0] == commentChar,
+            _ => true
+        };
+
     private static byte[] ResolveCommentPrefix(Encoding encoding, char commentChar, out bool decodeFallback)
     {
         decodeFallback = false;
@@ -236,6 +244,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         {
             return [];
         }
+
+        decodeFallback = CanDecoderFallbackProduceComment(encoding, commentChar);
 
         int maxByteCount;
         try
@@ -640,12 +650,32 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 if (!HasBufferedRead)
                 {
-                    DrainAbandonedPendingReadIfCompleted();
+                    if (auxState is { AbandonedPendingRead: { } abandoned } cold)
+                    {
+                        if (abandoned.TryDrainOrGetActiveDrainTask(out Task? activeDrainTask))
+                        {
+                            cold.AbandonedPendingRead = null;
+                        }
+                        else if (activeDrainTask is not null)
+                        {
+                            Volatile.Write(ref lifecycleState, STATE_PENDING);
+                            handedOffToPending = true;
+                            return WaitForAbandonedDrainAndMoveNextAsync(activeDrainTask, cancellationToken);
+                        }
+                        else
+                        {
+                            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
+                            throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
+                        }
+                    }
+
                     ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
                         AuxState state = auxState ??= new AuxState();
-                        PipePendingRead<FixedWidthPipeSequenceReader> pending = state.PendingRead ??= new PipePendingRead<FixedWidthPipeSequenceReader>(this);
+                        PipePendingRead<FixedWidthPipeSequenceReader> pending = state.PendingRead is { CanReuse: true } reusable
+                            ? reusable
+                            : (state.PendingRead = new PipePendingRead<FixedWidthPipeSequenceReader>(this));
                         Volatile.Write(ref lifecycleState, STATE_PENDING);
                         handedOffToPending = true;
                         try
@@ -689,6 +719,26 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 Volatile.Write(ref lifecycleState, STATE_IDLE);
             }
         }
+    }
+
+    private async ValueTask<bool> WaitForAbandonedDrainAndMoveNextAsync(Task activeDrainTask, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await activeDrainTask.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (auxState is { AbandonedPendingRead: { } abandoned } cold && abandoned.TryDrainCompleted())
+            {
+                cold.AbandonedPendingRead = null;
+            }
+        }
+        catch
+        {
+            Volatile.Write(ref lifecycleState, STATE_IDLE);
+            throw;
+        }
+
+        Volatile.Write(ref lifecycleState, STATE_ACTIVE);
+        return await MoveNextSlow(cancellationToken).ConfigureAwait(false);
     }
 
     private struct MoveNextSlowScope(
@@ -1168,57 +1218,75 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             return new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
         }
 
-        if (prefix.Length == 0)
+        if (prefix.Length > 0 && rowData.Length >= prefix.Length)
         {
-            if (!state.DecodeCommentFallback || state.Encoding is null || rowData.IsEmpty)
-            {
-                return false;
-            }
-
-            int sampleLength = (int)Math.Min(rowData.Length, 16);
-            Span<byte> sample = stackalloc byte[sampleLength];
-            rowData.Slice(0, sampleLength).CopyTo(sample);
-            int maxChars = state.Encoding.GetMaxCharCount(sampleLength);
-            char[]? rentedChars = maxChars > 64 ? ArrayPool<char>.Shared.Rent(maxChars) : null;
+            int prefixLength = prefix.Length;
+            byte[]? rentedPrefix = prefixLength > 64 ? ArrayPool<byte>.Shared.Rent(prefixLength) : null;
             try
             {
-                Span<char> decoded = rentedChars is not null ? rentedChars.AsSpan() : stackalloc char[64];
-                int charCount = state.Encoding.GetChars(sample, decoded);
-                return charCount > 0 && decoded[0] == commentChar;
-            }
-            catch (DecoderFallbackException)
-            {
-                return false;
+                Span<byte> head = rentedPrefix is not null
+                    ? rentedPrefix.AsSpan(0, prefixLength)
+                    : stackalloc byte[prefixLength];
+                rowData.Slice(0, prefixLength).CopyTo(head);
+                if (head.SequenceEqual(prefix))
+                {
+                    return true;
+                }
             }
             finally
             {
-                if (rentedChars is not null)
+                if (rentedPrefix is not null)
                 {
-                    ArrayPool<char>.Shared.Return(rentedChars);
+                    ArrayPool<byte>.Shared.Return(rentedPrefix);
                 }
             }
         }
 
-        if (rowData.Length < prefix.Length)
+        if (!state.DecodeCommentFallback || state.Encoding is null || rowData.IsEmpty)
         {
             return false;
         }
 
-        int prefixLength = prefix.Length;
-        byte[]? rentedPrefix = prefixLength > 64 ? ArrayPool<byte>.Shared.Rent(prefixLength) : null;
+        return DecodeStartsWithComment(rowData, state.Encoding, commentChar);
+    }
+
+    private static bool DecodeStartsWithComment(ReadOnlySequence<byte> rowData, Encoding encoding, char commentChar)
+    {
+        Decoder decoder = encoding.GetDecoder();
+        int maxChars = encoding.GetMaxCharCount(16);
+        char[]? rentedChars = maxChars > 64 ? ArrayPool<char>.Shared.Rent(maxChars) : null;
         try
         {
-            Span<byte> head = rentedPrefix is not null
-                ? rentedPrefix.AsSpan(0, prefixLength)
-                : stackalloc byte[prefixLength];
-            rowData.Slice(0, prefixLength).CopyTo(head);
-            return head.SequenceEqual(prefix);
+            Span<char> decoded = rentedChars is not null ? rentedChars.AsSpan() : stackalloc char[64];
+            Span<byte> chunk = stackalloc byte[16];
+            long remaining = rowData.Length;
+            SequencePosition position = rowData.Start;
+
+            while (remaining > 0)
+            {
+                int sliceLength = (int)Math.Min(remaining, 16);
+                rowData.Slice(position, sliceLength).CopyTo(chunk);
+                position = rowData.GetPosition(sliceLength, position);
+                remaining -= sliceLength;
+
+                int charCount = decoder.GetChars(chunk[..sliceLength], decoded, flush: remaining == 0);
+                if (charCount > 0)
+                {
+                    return decoded[0] == commentChar;
+                }
+            }
+
+            return false;
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
         }
         finally
         {
-            if (rentedPrefix is not null)
+            if (rentedChars is not null)
             {
-                ArrayPool<byte>.Shared.Return(rentedPrefix);
+                ArrayPool<char>.Shared.Return(rentedChars);
             }
         }
     }

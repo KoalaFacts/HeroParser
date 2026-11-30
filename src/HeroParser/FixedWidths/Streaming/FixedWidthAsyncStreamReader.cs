@@ -59,7 +59,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
     private int currentLineNumber;
     private int currentSourceLineNumber;
     private int lineScanned;
+    private bool hasDeferredResult;
+    private bool deferredResult;
     private SteadyStateRefillSource? steadyRefillSource;
+    private RawByteReadSource? rawReadSource;
 
     private bool IsSteadyState =>
         configuredPreambleSettled
@@ -177,6 +180,13 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return FromCanceledException(new OperationCanceledException(cancellationToken));
             }
 
+            if (hasDeferredResult)
+            {
+                hasDeferredResult = false;
+                hasCurrent = deferredResult;
+                return ValueTask.FromResult(deferredResult);
+            }
+
             if (!IsSteadyState)
             {
                 handedOff = true;
@@ -248,8 +258,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                     continue;
                 }
 
+                SteadyStateRefillSource source = steadyRefillSource is { IsRetired: false } reusable
+                    ? reusable
+                    : (steadyRefillSource = new SteadyStateRefillSource(this));
                 handedOff = true;
-                return (steadyRefillSource ??= new SteadyStateRefillSource(this)).Start(pendingRead, cancellationToken);
+                return source.Start(pendingRead, cancellationToken);
             }
         }
         catch (OperationCanceledException oce)
@@ -584,6 +597,19 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 return true;
             }
 
+            if (streamEof && decoderFlushed)
+            {
+                endOfStream = true;
+                pendingRead = default;
+                return true;
+            }
+
+            if (!allowStreamRead)
+            {
+                pendingRead = default;
+                return false;
+            }
+
             if (byteOffset < byteLength)
             {
                 int availableBytes = byteLength - byteOffset;
@@ -653,13 +679,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
             if (streamEof)
             {
-                if (decoderFlushed)
-                {
-                    endOfStream = true;
-                    pendingRead = default;
-                    return true;
-                }
-
                 int maxFlushChars = Math.Max(activeEncoding.GetMaxCharCount(2), activeEncoding.GetMaxCharCount(0) * 2);
                 int charCapacity = Math.Min(buffer.Length, maxBufferSize);
                 if (charCapacity - length >= maxFlushChars)
@@ -691,12 +710,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
                 pendingRead = default;
                 return true;
-            }
-
-            if (!allowStreamRead)
-            {
-                pendingRead = default;
-                return false;
             }
 
             cancellationToken.ThrowIfCancellationRequested();
@@ -1592,11 +1605,25 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             return completedRead;
         }
 
-        _ = await (steadyRefillSource ??= new SteadyStateRefillSource(this)).StartRawRead(readTask).ConfigureAwait(false);
-        int asyncRead = steadyRefillSource.ConsumeRawReadResult();
+        RawByteReadSource source = rawReadSource is { IsRetired: false } reusable
+            ? reusable
+            : (rawReadSource = new RawByteReadSource(this));
+        int asyncRead = await source.Start(readTask, destinationOffset).ConfigureAwait(false);
         ThrowIfDisposed();
         countingStream.TrackBytesRead(asyncRead);
         return asyncRead;
+    }
+
+    private void CommitAbortedRawRead(int destinationOffset, int read)
+    {
+        countingStream.TrackBytesRead(read);
+        if (read == 0)
+        {
+            streamEof = true;
+            return;
+        }
+
+        byteLength = destinationOffset + read;
     }
 
     private bool TryPeekTrailingCrFromStaged(out int stagedCharsToConsume)
@@ -1895,6 +1922,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private void EnterActiveOperation()
     {
+        rawReadSource?.TryDrainAbandonedRead();
         steadyRefillSource?.TryDrainAbandonedRead();
         while (true)
         {
@@ -1928,6 +1956,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
     private bool TryBeginDispose()
     {
+        rawReadSource?.TryDrainAbandonedRead();
         steadyRefillSource?.TryDrainAbandonedRead();
         while (true)
         {
@@ -1940,6 +1969,8 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             if (Interlocked.CompareExchange(ref leaseState, state | LEASE_DISPOSED_BIT, state) == state)
             {
                 hasCurrent = false;
+                hasDeferredResult = false;
+                deferredResult = false;
                 if ((state & LEASE_ACTIVE_MASK) == 0)
                 {
                     ReturnAllPooledBuffers();
@@ -1997,6 +2028,451 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         CapFallback = 3
     }
 
+    private readonly record struct CallbackOutcome(
+        CompletionKind Kind,
+        bool Result,
+        int IntResult,
+        Exception? Error,
+        bool ReleaseLease,
+        CancellationToken CapToken);
+
+    private sealed class RawByteReadSource : IValueTaskSource<int>
+    {
+        private const int HANDOFF_NONE = 0;
+        private const int HANDOFF_REGISTERING = 1;
+        private const int HANDOFF_DONE_RESULT = 2;
+        private const int HANDOFF_DONE_EXCEPTION = 3;
+        private const int HANDOFF_CALLBACK_ACTIVE = 4;
+        private const int HANDOFF_ABORT_REQUESTED = 5;
+        private const int HANDOFF_ABORT_DRAINING = 6;
+        private const int HANDOFF_ABORT_DELAYED_DRAIN = 7;
+        private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 8;
+        private const int HANDOFF_ABORTED = 9;
+
+        [ThreadStatic]
+        private static CallbackOutcome threadCallbackOutcome;
+
+        private static readonly ContextCallback runCallbackInContext = static state =>
+        {
+            ((RawByteReadSource)state!).OnReadCompletedCore(out CallbackOutcome outcome);
+            threadCallbackOutcome = outcome;
+        };
+
+        private readonly FixedWidthAsyncStreamReader owner;
+        private readonly Action onReadCompleted;
+        private ManualResetValueTaskSourceCore<int> core;
+        private ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter readAwaiter;
+        private ExecutionContext? callbackExecutionContext;
+        private int destinationOffset;
+        private int registeringThreadId;
+        private int handoffState;
+        private int pendingResult;
+        private Exception? pendingException;
+        private Exception? abortedException;
+        private bool retired;
+
+        public RawByteReadSource(FixedWidthAsyncStreamReader owner)
+        {
+            this.owner = owner;
+            onReadCompleted = OnReadCompleted;
+        }
+
+        public bool IsRetired => Volatile.Read(ref retired);
+
+        public ValueTask<int> Start(ValueTask<int> pendingRead, int destinationOffset)
+        {
+            owner.IncrementActiveLease();
+            core.Reset();
+            core.RunContinuationsAsynchronously = false;
+            this.destinationOffset = destinationOffset;
+            readAwaiter = pendingRead.ConfigureAwait(false).GetAwaiter();
+            callbackExecutionContext = null;
+            abortedException = null;
+            registeringThreadId = 0;
+            Volatile.Write(ref handoffState, HANDOFF_NONE);
+            short token = core.Version;
+
+            if (TryRegisterAwaiter(out int result, out Exception? exception, out bool releaseLease))
+            {
+                if (exception is not null)
+                {
+                    CompleteException(exception, releaseLease);
+                }
+                else
+                {
+                    CompleteResult(result, releaseLease);
+                }
+            }
+
+            return new ValueTask<int>(this, token);
+        }
+
+        public bool TryDrainAbandonedRead()
+        {
+            while (true)
+            {
+                int state = Volatile.Read(ref handoffState);
+                if (state != HANDOFF_ABORT_DELAYED_DRAIN)
+                {
+                    return false;
+                }
+
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_DELAYED_DRAIN) != HANDOFF_ABORT_DELAYED_DRAIN)
+                {
+                    continue;
+                }
+
+                while (!readAwaiter.IsCompleted)
+                {
+                    int previous = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_DRAINING);
+                    if (previous == HANDOFF_ABORT_DRAINING)
+                    {
+                        return false;
+                    }
+
+                    Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
+                }
+
+                DrainCompletedAwaiter();
+                return true;
+            }
+        }
+
+        private bool TryRegisterAwaiter(out int result, out Exception? exception, out bool releaseLease)
+        {
+            ExecutionContext? context = ExecutionContext.IsFlowSuppressed() ? null : ExecutionContext.Capture();
+            callbackExecutionContext = context;
+            Volatile.Write(ref handoffState, HANDOFF_REGISTERING);
+            Volatile.Write(ref registeringThreadId, Environment.CurrentManagedThreadId);
+            try
+            {
+                readAwaiter.UnsafeOnCompleted(onReadCompleted);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                Volatile.Write(ref retired, true);
+                Volatile.Write(ref registeringThreadId, 0);
+                int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_REGISTERING);
+                if (failedState == HANDOFF_REGISTERING)
+                {
+                    callbackExecutionContext = null;
+                    DrainOrDeferPendingAwaiter();
+                    releaseLease = false;
+                    result = 0;
+                    exception = ex;
+                    return true;
+                }
+
+                if (failedState == HANDOFF_CALLBACK_ACTIVE)
+                {
+                    abortedException = ex;
+                    int activeState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_REQUESTED, HANDOFF_CALLBACK_ACTIVE);
+                    if (activeState == HANDOFF_CALLBACK_ACTIVE)
+                    {
+                        releaseLease = false;
+                        result = 0;
+                        exception = null;
+                        return false;
+                    }
+
+                    abortedException = null;
+                    failedState = activeState;
+                }
+
+                Volatile.Write(ref handoffState, HANDOFF_NONE);
+                readAwaiter = default;
+                callbackExecutionContext = null;
+                releaseLease = true;
+                if (failedState == HANDOFF_DONE_RESULT)
+                {
+                    result = pendingResult;
+                    exception = null;
+                    return true;
+                }
+
+                if (failedState == HANDOFF_DONE_EXCEPTION)
+                {
+                    exception = pendingException;
+                    pendingException = null;
+                    result = 0;
+                    return true;
+                }
+
+                result = 0;
+                exception = ex;
+                return true;
+            }
+
+            Volatile.Write(ref registeringThreadId, 0);
+            int state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_REGISTERING);
+            if (state == HANDOFF_REGISTERING)
+            {
+                releaseLease = false;
+                result = 0;
+                exception = null;
+                return false;
+            }
+
+            if (state == HANDOFF_CALLBACK_ACTIVE)
+            {
+                state = Interlocked.CompareExchange(ref handoffState, HANDOFF_NONE, HANDOFF_CALLBACK_ACTIVE);
+                if (state == HANDOFF_CALLBACK_ACTIVE)
+                {
+                    releaseLease = false;
+                    result = 0;
+                    exception = null;
+                    return false;
+                }
+            }
+
+            Volatile.Write(ref handoffState, HANDOFF_NONE);
+            releaseLease = true;
+            if (state == HANDOFF_DONE_RESULT)
+            {
+                result = pendingResult;
+                exception = null;
+                return true;
+            }
+
+            if (state == HANDOFF_DONE_EXCEPTION)
+            {
+                exception = pendingException;
+                pendingException = null;
+                result = 0;
+                return true;
+            }
+
+            releaseLease = false;
+            result = 0;
+            exception = null;
+            return false;
+        }
+
+        private void OnReadCompleted()
+        {
+            var scope = new CallbackScope(this);
+            var builder = AsyncValueTaskMethodBuilder.Create();
+            builder.Start(ref scope);
+            CallbackOutcome outcome = scope.Outcome;
+            switch (outcome.Kind)
+            {
+                case CompletionKind.Result:
+                    CompleteResult(outcome.IntResult, outcome.ReleaseLease);
+                    break;
+                case CompletionKind.Exception:
+                    CompleteException(outcome.Error!, outcome.ReleaseLease);
+                    break;
+                case CompletionKind.None:
+                case CompletionKind.CapFallback:
+                default:
+                    break;
+            }
+        }
+
+        private void OnReadCompletedCore(out CallbackOutcome outcome)
+        {
+            outcome = default;
+
+            int initialState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
+            if (initialState == HANDOFF_ABORTED)
+            {
+                return;
+            }
+
+            if (initialState == HANDOFF_ABORT_DRAINING)
+            {
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING_NOTIFIED, HANDOFF_ABORT_DRAINING) != HANDOFF_ABORT_DRAINING)
+                {
+                    _ = TryDrainAbandonedRead();
+                }
+
+                return;
+            }
+
+            if (initialState == HANDOFF_ABORT_DELAYED_DRAIN)
+            {
+                _ = TryDrainAbandonedRead();
+                return;
+            }
+
+            try
+            {
+                int read = readAwaiter.GetResult();
+                readAwaiter = default;
+                pendingResult = read;
+                int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_CALLBACK_ACTIVE);
+                if (previousState == HANDOFF_CALLBACK_ACTIVE)
+                {
+                    return;
+                }
+
+                if (previousState == HANDOFF_ABORT_REQUESTED)
+                {
+                    if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                    {
+                        try
+                        {
+                            owner.CommitAbortedRawRead(destinationOffset, read);
+                        }
+                        catch (Exception commitEx) when (commitEx is not StackOverflowException)
+                        {
+                            // Preserve the primary registration fault.
+                        }
+                    }
+
+                    Volatile.Write(ref handoffState, HANDOFF_ABORTED);
+                    outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, ConsumeAbortException(), ReleaseLease: true, CancellationToken.None);
+                    return;
+                }
+
+                outcome = new CallbackOutcome(CompletionKind.Result, false, read, Error: null, ReleaseLease: true, CancellationToken.None);
+                return;
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                readAwaiter = default;
+                pendingException = ex;
+                int previousState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_EXCEPTION, HANDOFF_CALLBACK_ACTIVE);
+                if (previousState == HANDOFF_CALLBACK_ACTIVE)
+                {
+                    return;
+                }
+
+                pendingException = null;
+                if (previousState == HANDOFF_ABORT_REQUESTED)
+                {
+                    Volatile.Write(ref handoffState, HANDOFF_ABORTED);
+                    outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, ConsumeAbortException(), ReleaseLease: true, CancellationToken.None);
+                    return;
+                }
+
+                outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, ex, ReleaseLease: true, CancellationToken.None);
+                return;
+            }
+        }
+
+        private Exception ConsumeAbortException()
+        {
+            Volatile.Write(ref retired, true);
+            callbackExecutionContext = null;
+            Exception abortEx = abortedException!;
+            abortedException = null;
+            return abortEx;
+        }
+
+        private void DrainCompletedAwaiter()
+        {
+            try
+            {
+                int read = readAwaiter.GetResult();
+                if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                {
+                    owner.CommitAbortedRawRead(destinationOffset, read);
+                }
+            }
+            catch (Exception drainEx) when (drainEx is not StackOverflowException)
+            {
+                // Ignore drain failure; the registration fault was already surfaced.
+            }
+            finally
+            {
+                readAwaiter = default;
+                callbackExecutionContext = null;
+                Volatile.Write(ref handoffState, HANDOFF_ABORTED);
+                owner.ExitActiveOperation();
+            }
+        }
+
+        private void DrainOrDeferPendingAwaiter()
+        {
+            Volatile.Write(ref retired, true);
+            if (readAwaiter.IsCompleted)
+            {
+                DrainCompletedAwaiter();
+                return;
+            }
+
+            try
+            {
+                readAwaiter.UnsafeOnCompleted(onReadCompleted);
+            }
+            catch (Exception reregisterEx) when (reregisterEx is not StackOverflowException)
+            {
+                // Initial OnCompleted may have already registered a single-shot continuation.
+            }
+
+            if (readAwaiter.IsCompleted)
+            {
+                DrainCompletedAwaiter();
+                return;
+            }
+
+            if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_DRAINING) != HANDOFF_ABORT_DRAINING)
+            {
+                Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
+                if (readAwaiter.IsCompleted)
+                {
+                    DrainCompletedAwaiter();
+                    return;
+                }
+
+                Volatile.Write(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN);
+            }
+        }
+
+        private void CompleteResult(int result, bool releaseLease)
+        {
+            if (releaseLease)
+            {
+                owner.ExitActiveOperation();
+            }
+
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetResult(result);
+        }
+
+        private void CompleteException(Exception exception, bool releaseLease)
+        {
+            if (releaseLease)
+            {
+                owner.ExitActiveOperation();
+            }
+
+            core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();
+            core.SetException(exception);
+        }
+
+        public int GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => core.OnCompleted(continuation, state, token, flags);
+
+        private struct CallbackScope(RawByteReadSource owner) : IAsyncStateMachine
+        {
+            public CallbackOutcome Outcome;
+
+            public void MoveNext()
+            {
+                ExecutionContext? context = owner.callbackExecutionContext;
+                owner.callbackExecutionContext = null;
+                bool isInlineOnRegisteringThread = Volatile.Read(ref owner.registeringThreadId) == Environment.CurrentManagedThreadId;
+                if (context is not null && !isInlineOnRegisteringThread)
+                {
+                    ExecutionContext.Run(context, runCallbackInContext, owner);
+                    Outcome = threadCallbackOutcome;
+                    threadCallbackOutcome = default;
+                }
+                else
+                {
+                    owner.OnReadCompletedCore(out Outcome);
+                }
+            }
+
+            public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+        }
+    }
+
     private sealed class SteadyStateRefillSource : IValueTaskSource<bool>
     {
         private const int HANDOFF_NONE = 0;
@@ -2011,6 +2487,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private const int HANDOFF_ABORT_DRAINING_NOTIFIED = 9;
         private const int HANDOFF_ABORTED = 10;
 
+        [ThreadStatic]
+        private static CallbackOutcome threadCallbackOutcome;
+
         private static readonly ContextCallback registerInContext = static state =>
         {
             var self = (SteadyStateRefillSource)state!;
@@ -2018,7 +2497,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         };
 
         private static readonly ContextCallback runCallbackInContext = static state =>
-            ((SteadyStateRefillSource)state!).OnReadCompletedCore();
+        {
+            ((SteadyStateRefillSource)state!).OnReadCompletedCore(out CallbackOutcome outcome);
+            threadCallbackOutcome = outcome;
+        };
 
         private readonly FixedWidthAsyncStreamReader owner;
         private readonly Action onReadCompleted;
@@ -2034,13 +2516,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
         private bool pendingResult;
         private Exception? pendingException;
         private Exception? abortedException;
-        private bool rawReadMode;
-        private int rawReadResult;
-        private CompletionKind pendingCallbackOutcome;
-        private bool pendingCallbackResult;
-        private Exception? pendingCallbackError;
-        private bool pendingCallbackReleaseLease;
-        private CancellationToken pendingCallbackCapToken;
+        private bool retired;
 
         public SteadyStateRefillSource(FixedWidthAsyncStreamReader owner)
         {
@@ -2048,22 +2524,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             onReadCompleted = OnReadCompleted;
         }
 
+        public bool IsRetired => Volatile.Read(ref retired);
+
         public ValueTask<bool> Start(ValueTask<int> pendingRead, CancellationToken cancellationToken)
-        {
-            rawReadMode = false;
-            return StartCore(pendingRead, cancellationToken);
-        }
-
-        public ValueTask<bool> StartRawRead(ValueTask<int> pendingRead)
-        {
-            owner.IncrementActiveLease();
-            rawReadMode = true;
-            return StartCore(pendingRead, CancellationToken.None);
-        }
-
-        public int ConsumeRawReadResult() => rawReadResult;
-
-        private ValueTask<bool> StartCore(ValueTask<int> pendingRead, CancellationToken cancellationToken)
         {
             core.Reset();
             core.RunContinuationsAsynchronously = false;
@@ -2154,6 +2617,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
+                    Volatile.Write(ref retired, true);
                     Volatile.Write(ref registeringThreadId, 0);
                     int failedState = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_REGISTERING);
                     if (failedState == HANDOFF_REGISTERING)
@@ -2269,30 +2733,17 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             var scope = new CallbackScope(this);
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.Start(ref scope);
-            CompletionKind outcome = pendingCallbackOutcome;
-            if (outcome == CompletionKind.None)
-            {
-                return;
-            }
-
-            pendingCallbackOutcome = CompletionKind.None;
-            bool result = pendingCallbackResult;
-            Exception? error = pendingCallbackError;
-            bool releaseLease = pendingCallbackReleaseLease;
-            CancellationToken capToken = pendingCallbackCapToken;
-            pendingCallbackError = null;
-            pendingCallbackCapToken = default;
-
-            switch (outcome)
+            CallbackOutcome outcome = scope.Outcome;
+            switch (outcome.Kind)
             {
                 case CompletionKind.Result:
-                    CompleteResult(result, releaseLease);
+                    CompleteResult(outcome.Result, outcome.ReleaseLease);
                     break;
                 case CompletionKind.Exception:
-                    CompleteException(error!, releaseLease);
+                    CompleteException(outcome.Error!, outcome.ReleaseLease);
                     break;
                 case CompletionKind.CapFallback:
-                    _ = CompleteAfterCapFallbackAsync(capToken);
+                    _ = CompleteAfterCapFallbackAsync(outcome.CapToken);
                     break;
                 case CompletionKind.None:
                 default:
@@ -2300,11 +2751,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
         }
 
-        private void OnReadCompletedCore()
+        private void OnReadCompletedCore(out CallbackOutcome outcome)
         {
-            pendingCallbackOutcome = CompletionKind.None;
-            pendingCallbackError = null;
-            pendingCallbackCapToken = default;
+            outcome = default;
 
             int initialState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
             if (initialState == HANDOFF_ABORTED)
@@ -2333,41 +2782,24 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 int read = readAwaiter.GetResult();
                 readAwaiter = default;
 
-                if (rawReadMode)
-                {
-                    rawReadMode = false;
-                    rawReadResult = read;
-                    cancellationToken = default;
-                    pendingResult = true;
-                    int previousRawState = Interlocked.CompareExchange(ref handoffState, HANDOFF_DONE_RESULT, HANDOFF_CALLBACK_ACTIVE);
-                    if (previousRawState == HANDOFF_CALLBACK_ACTIVE)
-                    {
-                        return;
-                    }
-
-                    if (previousRawState == HANDOFF_ABORT_REQUESTED)
-                    {
-                        Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-                        pendingCallbackError = ConsumeAbortException();
-                        pendingCallbackReleaseLease = true;
-                        pendingCallbackOutcome = CompletionKind.Exception;
-                        return;
-                    }
-
-                    pendingCallbackResult = true;
-                    pendingCallbackReleaseLease = true;
-                    pendingCallbackOutcome = CompletionKind.Result;
-                    return;
-                }
-
                 while (true)
                 {
                     if (Volatile.Read(ref handoffState) == HANDOFF_ABORT_REQUESTED &&
                         Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORTED, HANDOFF_ABORT_REQUESTED) == HANDOFF_ABORT_REQUESTED)
                     {
-                        pendingCallbackError = ConsumeAbortException();
-                        pendingCallbackReleaseLease = true;
-                        pendingCallbackOutcome = CompletionKind.Exception;
+                        if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                        {
+                            try
+                            {
+                                owner.CompleteSteadyByteRead(read, CancellationToken.None);
+                            }
+                            catch (Exception commitEx) when (commitEx is not StackOverflowException)
+                            {
+                                // Preserve the primary registration exception.
+                            }
+                        }
+
+                        outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, ConsumeAbortException(), ReleaseLease: true, CancellationToken.None);
                         return;
                     }
 
@@ -2385,16 +2817,15 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
                         if (previousState == HANDOFF_ABORT_REQUESTED)
                         {
+                            owner.hasDeferredResult = true;
+                            owner.deferredResult = hasRow;
+                            owner.hasCurrent = false;
                             Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-                            pendingCallbackError = ConsumeAbortException();
-                            pendingCallbackReleaseLease = true;
-                            pendingCallbackOutcome = CompletionKind.Exception;
+                            outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, ConsumeAbortException(), ReleaseLease: true, CancellationToken.None);
                             return;
                         }
 
-                        pendingCallbackResult = hasRow;
-                        pendingCallbackReleaseLease = true;
-                        pendingCallbackOutcome = CompletionKind.Result;
+                        outcome = new CallbackOutcome(CompletionKind.Result, hasRow, 0, Error: null, ReleaseLease: true, CancellationToken.None);
                         return;
                     }
 
@@ -2407,14 +2838,11 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         if (previousState == HANDOFF_ABORT_REQUESTED)
                         {
                             Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-                            pendingCallbackError = ConsumeAbortException();
-                            pendingCallbackReleaseLease = true;
-                            pendingCallbackOutcome = CompletionKind.Exception;
+                            outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, ConsumeAbortException(), ReleaseLease: true, CancellationToken.None);
                             return;
                         }
 
-                        pendingCallbackCapToken = capToken;
-                        pendingCallbackOutcome = CompletionKind.CapFallback;
+                        outcome = new CallbackOutcome(CompletionKind.CapFallback, false, 0, Error: null, ReleaseLease: false, CapToken: capToken);
                         return;
                     }
 
@@ -2425,11 +2853,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                             readAwaiter = nextRead.ConfigureAwait(false).GetAwaiter();
                             cancellationToken = default;
                             callbackExecutionContext = null;
-                            pendingCallbackError = ConsumeAbortException();
+                            Exception abortFailure = ConsumeAbortException();
                             Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
                             DrainOrDeferPendingAwaiter();
-                            pendingCallbackReleaseLease = false;
-                            pendingCallbackOutcome = CompletionKind.Exception;
+                            outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, abortFailure, ReleaseLease: false, CancellationToken.None);
                             return;
                         }
 
@@ -2448,11 +2875,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                             pendingFlowSuppressed = false;
                             cancellationToken = default;
                             callbackExecutionContext = null;
-                            pendingCallbackError = ConsumeAbortException();
+                            Exception abortFailure = ConsumeAbortException();
                             Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
                             DrainOrDeferPendingAwaiter();
-                            pendingCallbackReleaseLease = false;
-                            pendingCallbackOutcome = CompletionKind.Exception;
+                            outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, abortFailure, ReleaseLease: false, CancellationToken.None);
                             return;
                         }
 
@@ -2460,17 +2886,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                         pendingFlowSuppressed = false;
                         if (TryRegisterAwaiterLoop(out bool loopResult, out Exception? loopFailure, out bool loopReleaseLease))
                         {
-                            pendingCallbackReleaseLease = loopReleaseLease;
-                            if (loopFailure is not null)
-                            {
-                                pendingCallbackError = loopFailure;
-                                pendingCallbackOutcome = CompletionKind.Exception;
-                            }
-                            else
-                            {
-                                pendingCallbackResult = loopResult;
-                                pendingCallbackOutcome = CompletionKind.Result;
-                            }
+                            outcome = loopFailure is not null
+                                ? new CallbackOutcome(CompletionKind.Exception, false, 0, loopFailure, loopReleaseLease, CancellationToken.None)
+                                : new CallbackOutcome(CompletionKind.Result, loopResult, 0, Error: null, loopReleaseLease, CancellationToken.None);
                         }
 
                         return;
@@ -2481,7 +2899,6 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
-                rawReadMode = false;
                 readAwaiter = default;
                 cancellationToken = default;
                 pendingException = ex;
@@ -2495,22 +2912,18 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 if (previousState == HANDOFF_ABORT_REQUESTED)
                 {
                     Volatile.Write(ref handoffState, HANDOFF_ABORTED);
-                    pendingCallbackError = ConsumeAbortException();
-                    pendingCallbackReleaseLease = true;
-                    pendingCallbackOutcome = CompletionKind.Exception;
+                    outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, ConsumeAbortException(), ReleaseLease: true, CancellationToken.None);
                     return;
                 }
 
-                pendingCallbackError = ex;
-                pendingCallbackReleaseLease = true;
-                pendingCallbackOutcome = CompletionKind.Exception;
+                outcome = new CallbackOutcome(CompletionKind.Exception, false, 0, ex, ReleaseLease: true, CancellationToken.None);
                 return;
             }
         }
 
         private Exception ConsumeAbortException()
         {
-            rawReadMode = false;
+            Volatile.Write(ref retired, true);
             cancellationToken = default;
             callbackExecutionContext = null;
             Exception abortEx = abortedException!;
@@ -2520,12 +2933,10 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void DrainCompletedAwaiter()
         {
-            bool wasRawRead = rawReadMode;
-            rawReadMode = false;
             try
             {
                 int read = readAwaiter.GetResult();
-                if (!wasRawRead && (Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
+                if ((Volatile.Read(ref owner.leaseState) & LEASE_DISPOSED_BIT) == 0)
                 {
                     owner.CompleteSteadyByteRead(read, CancellationToken.None);
                 }
@@ -2545,6 +2956,7 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private void DrainOrDeferPendingAwaiter()
         {
+            Volatile.Write(ref retired, true);
             if (readAwaiter.IsCompleted)
             {
                 DrainCompletedAwaiter();
@@ -2624,7 +3036,9 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
 
         private struct CallbackScope(SteadyStateRefillSource owner) : IAsyncStateMachine
         {
-            public readonly void MoveNext()
+            public CallbackOutcome Outcome;
+
+            public void MoveNext()
             {
                 ExecutionContext? context = owner.callbackExecutionContext;
                 owner.callbackExecutionContext = null;
@@ -2632,10 +3046,12 @@ public sealed class FixedWidthAsyncStreamReader : IAsyncDisposable
                 if (context is not null && !isInlineOnRegisteringThread)
                 {
                     ExecutionContext.Run(context, runCallbackInContext, owner);
+                    Outcome = threadCallbackOutcome;
+                    threadCallbackOutcome = default;
                 }
                 else
                 {
-                    owner.OnReadCompletedCore();
+                    owner.OnReadCompletedCore(out Outcome);
                 }
             }
 

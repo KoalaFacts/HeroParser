@@ -1639,4 +1639,209 @@ public class PipeReaderContextAndSchedulingTests
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
             => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_TwoChainedSuspendedReadsRacingCallbackUnwind_NeverDoubleComplete()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        for (int round = 0; round < 30; round++)
+        {
+            await using var csvStream = new TwoChainedRacingReadStream("x\n"u8.ToArray(), "he"u8.ToArray(), "llo\n"u8.ToArray());
+            await using var csvReader = Csv.CreateAsyncStreamReader(csvStream, leaveOpen: true);
+            Assert.True(await csvReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.True(await csvReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("hello", csvReader.Current[0].ToString());
+            Assert.False(await csvReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await using var fwStream = new TwoChainedRacingReadStream("x\n"u8.ToArray(), "he"u8.ToArray(), "llo\n"u8.ToArray());
+            await using var fwReader = FixedWidth.CreateAsyncStreamReader(fwStream, leaveOpen: true);
+            Assert.True(await fwReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("x", fwReader.Current.RawRecord.ToString());
+            Assert.True(await fwReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("hello", fwReader.Current.RawRecord.ToString());
+            Assert.False(await fwReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task FixedWidthAsyncStreamReader_CanceledReadBeforeDecode_IsolatesCustomDecoderFallbackOnRetry()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?> { Value = "caller" };
+        var originalCtx = new SynchronizationContext();
+        SynchronizationContext? priorCtx = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(originalCtx);
+        try
+        {
+            using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            using var stream = new CancelingAfterBytesStream("x\n"u8.ToArray(), [0xFF, (byte)'\n'], readCts);
+            var fallbackEncoding = Encoding.GetEncoding(
+                Encoding.UTF8.CodePage,
+                EncoderFallback.ExceptionFallback,
+                new MutatingFallback(ambient));
+
+            await using var reader = FixedWidth.CreateAsyncStreamReader(stream, encoding: fallbackEncoding, leaveOpen: true);
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("x", reader.Current.RawRecord.ToString());
+
+            // Second read returns [0xFF, '\n'] and cancels token before decoding; retry must isolate decoder fallback mutations.
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => reader.MoveNextAsync(readCts.Token).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("caller", ambient.Value);
+            Assert.Same(originalCtx, SynchronizationContext.Current);
+
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("fallback", reader.Current.RawRecord.ToString());
+            Assert.Equal("caller", ambient.Value);
+            Assert.Same(originalCtx, SynchronizationContext.Current);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(priorCtx);
+        }
+    }
+
+    private sealed class TwoChainedRacingReadStream(byte[] initialChunk, byte[] part1, byte[] part2) : Stream
+    {
+        private int calls;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref calls);
+            if (call == 1)
+            {
+                initialChunk.CopyTo(buffer);
+                return ValueTask.FromResult(initialChunk.Length);
+            }
+
+            if (call == 2)
+            {
+                var tcs = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _ = Task.Run(() =>
+                {
+                    part1.CopyTo(buffer);
+                    tcs.SetResult(part1.Length);
+                }, cancellationToken);
+                return new ValueTask<int>(tcs.Task);
+            }
+
+            if (call == 3)
+            {
+                var source = new RacingCompleteOnRegisterSource(buffer, part2);
+                return new ValueTask<int>(source, source.Version);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        private sealed class RacingCompleteOnRegisterSource(Memory<byte> destination, byte[] payload)
+            : IValueTaskSource<int>
+        {
+            private ManualResetValueTaskSourceCore<int> core;
+
+            public short Version => core.Version;
+            public int GetResult(short token) => core.GetResult(token);
+            public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+            public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            {
+                core.OnCompleted(continuation, state, token, flags);
+                payload.CopyTo(destination);
+                _ = Task.Run(() => core.SetResult(payload.Length));
+            }
+        }
+    }
+
+    private sealed class CancelingAfterBytesStream(byte[] firstChunk, byte[] secondChunk, CancellationTokenSource cancelTarget) : Stream
+    {
+        private int calls;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref calls);
+            if (call == 1)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            if (call == 2)
+            {
+                secondChunk.CopyTo(buffer);
+                cancelTarget.Cancel();
+                return ValueTask.FromResult(secondChunk.Length);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
+
+    private sealed class MutatingFallback(AsyncLocal<string?> ambient) : DecoderFallback
+    {
+        public override int MaxCharCount => 8;
+
+        public override DecoderFallbackBuffer CreateFallbackBuffer() => new Buffer(ambient);
+
+        private sealed class Buffer(AsyncLocal<string?> ambient) : DecoderFallbackBuffer
+        {
+            private const string REPLACEMENT = "fallback";
+            private int index;
+
+            public override int Remaining => REPLACEMENT.Length - index;
+
+            public override bool Fallback(byte[] bytesUnknown, int index)
+            {
+                ambient.Value = "mutated-decoder-fallback";
+                SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+                this.index = 0;
+                return true;
+            }
+
+            public override char GetNextChar() => index < REPLACEMENT.Length ? REPLACEMENT[index++] : '\0';
+            public override bool MovePrevious() { if (index == 0) return false; index--; return true; }
+            public override void Reset() => index = 0;
+        }
+    }
 }

@@ -2006,4 +2006,362 @@ public class PipeReaderRegistrationAbortTests
             base.Dispose(disposing);
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_OnCompletedFaultsAfterCallbackActiveOrStaleDelayedCallback_PreservesBytesAndIsolatesNextRead()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Part A: Registration throws after callback has already entered GetResult (HANDOFF_ABORT_REQUESTED); bytes read must be preserved.
+        using (var csvAbortStream = new RacingAbortReadStream([], "he"u8.ToArray(), "llo\n"u8.ToArray(), abortReadNumber: 1))
+        {
+            await using var reader = Csv.CreateAsyncStreamReader(csvAbortStream, leaveOpen: true);
+            Task<bool> firstAttempt = reader.MoveNextAsync(ct).AsTask();
+            Assert.True(csvAbortStream.CallbackEnteredGetResult.Wait(TimeSpan.FromSeconds(5), ct));
+            csvAbortStream.AllowGetResultReturn();
+
+            var ex = await Assert.ThrowsAsync<IOException>(() => firstAttempt.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("registration failed after entering callback", ex.Message);
+
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("hello", reader.Current[0].ToString());
+            Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        using (var fwInitStream = new RacingAbortReadStream([], "he"u8.ToArray(), "llo\n"u8.ToArray(), abortReadNumber: 1))
+        {
+            await using var reader = FixedWidth.CreateAsyncStreamReader(fwInitStream, leaveOpen: true);
+            Task<bool> firstAttempt = reader.MoveNextAsync(ct).AsTask();
+            Assert.True(fwInitStream.CallbackEnteredGetResult.Wait(TimeSpan.FromSeconds(5), ct));
+            fwInitStream.AllowGetResultReturn();
+
+            var ex = await Assert.ThrowsAsync<IOException>(() => firstAttempt.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("registration failed after entering callback", ex.Message);
+
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("hello", reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        using (var fwSteadyStream = new RacingAbortReadStream("x\n"u8.ToArray(), "he"u8.ToArray(), "llo\n"u8.ToArray(), abortReadNumber: 2))
+        {
+            await using var reader = FixedWidth.CreateAsyncStreamReader(fwSteadyStream, leaveOpen: true);
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("x", reader.Current.RawRecord.ToString());
+
+            Task<bool> secondAttempt = reader.MoveNextAsync(ct).AsTask();
+            Assert.True(fwSteadyStream.CallbackEnteredGetResult.Wait(TimeSpan.FromSeconds(5), ct));
+            fwSteadyStream.AllowGetResultReturn();
+
+            var ex = await Assert.ThrowsAsync<IOException>(() => secondAttempt.WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("registration failed after entering callback", ex.Message);
+
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("hello", reader.Current.RawRecord.ToString());
+            Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        // Part B: Stale delayed callback from abandoned read 1 must never touch read 2's awaiter across retry.
+        await AssertStaleDelayedCallbackDoesNotConsumeRetryReadAsync(
+            warmupPrefix: [],
+            targetReadNumber: 1,
+            stream => Csv.CreateAsyncStreamReader(stream, leaveOpen: true),
+            async r =>
+            {
+                Assert.True(await r.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                return r.Current[0].ToString();
+            },
+            r => r.MoveNextAsync(ct).AsTask(),
+            r => r.DisposeAsync().AsTask(),
+            ct);
+
+        await AssertStaleDelayedCallbackDoesNotConsumeRetryReadAsync(
+            warmupPrefix: [],
+            targetReadNumber: 1,
+            stream => FixedWidth.CreateAsyncStreamReader(stream, leaveOpen: true),
+            async r =>
+            {
+                Assert.True(await r.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                return r.Current.RawRecord.ToString();
+            },
+            r => r.MoveNextAsync(ct).AsTask(),
+            r => r.DisposeAsync().AsTask(),
+            ct);
+
+        await AssertStaleDelayedCallbackDoesNotConsumeRetryReadAsync(
+            warmupPrefix: "x\n"u8.ToArray(),
+            targetReadNumber: 2,
+            stream => FixedWidth.CreateAsyncStreamReader(stream, leaveOpen: true),
+            async r =>
+            {
+                Assert.True(await r.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("x", r.Current.RawRecord.ToString());
+                return null!;
+            },
+            r => r.MoveNextAsync(ct).AsTask(),
+            r => r.DisposeAsync().AsTask(),
+            ct,
+            extractCurrentAfterRetry: r => r.Current.RawRecord.ToString());
+
+        static async Task AssertStaleDelayedCallbackDoesNotConsumeRetryReadAsync<TReader>(
+            byte[] warmupPrefix,
+            int targetReadNumber,
+            Func<Stream, TReader> createReader,
+            Func<TReader, Task<string>> warmupOrReadRow,
+            Func<TReader, Task<bool>> moveNext,
+            Func<TReader, Task> disposeAsync,
+            CancellationToken token,
+            Func<TReader, string>? extractCurrentAfterRetry = null)
+        {
+            using var stream = new TwoManualReadStream(warmupPrefix, "he"u8.ToArray(), "llo\n"u8.ToArray(), targetReadNumber);
+            TReader reader = createReader(stream);
+            try
+            {
+                if (warmupPrefix.Length > 0)
+                {
+                    _ = await warmupOrReadRow(reader);
+                }
+
+                var firstEx = await Assert.ThrowsAsync<IOException>(() => moveNext(reader).WaitAsync(TimeSpan.FromSeconds(5), token));
+                Assert.Equal("first read registered a callback and threw", firstEx.Message);
+
+                // First read finishes without invoking its saved stale callback yet.
+                stream.FirstSource.Complete(invoke: false);
+
+                // Retry drains read 1 ("he") and suspends waiting on pending read 2 ("llo\n").
+                Task<bool> retryTask = moveNext(reader);
+                Assert.True(stream.SecondReadStarted.Wait(TimeSpan.FromSeconds(5), token));
+                Assert.False(retryTask.IsCompleted);
+
+                // Delayed stale callback from read 1 fires now while read 2 is still pending; must be ignored cleanly.
+                stream.FirstSource.InvokeStaleCallback();
+                Assert.False(retryTask.IsCompleted);
+
+                // Now complete read 2; retry must return true with combined "hello".
+                stream.SecondSource.Complete(invoke: true);
+                Assert.True(await retryTask.WaitAsync(TimeSpan.FromSeconds(5), token));
+                if (extractCurrentAfterRetry is not null)
+                {
+                    Assert.Equal("hello", extractCurrentAfterRetry(reader));
+                }
+                else
+                {
+                    string row = reader switch
+                    {
+                        HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader csv => csv.Current[0].ToString(),
+                        HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader fw => fw.Current.RawRecord.ToString(),
+                        _ => throw new InvalidOperationException()
+                    };
+                    Assert.Equal("hello", row);
+                }
+
+                Assert.False(await moveNext(reader).WaitAsync(TimeSpan.FromSeconds(5), token));
+            }
+            finally
+            {
+                await disposeAsync(reader).WaitAsync(TimeSpan.FromSeconds(5), token);
+            }
+        }
+    }
+
+    private sealed class RacingAbortReadStream(byte[] prefix, byte[] part1, byte[] part2, int abortReadNumber)
+        : Stream, IValueTaskSource<int>
+    {
+        private readonly ManualResetEventSlim allowGetResultReturn = new(false);
+        private int calls;
+        private Action<object?>? pendingContinuation;
+        private object? pendingState;
+        private int resultLength;
+
+        public ManualResetEventSlim CallbackEnteredGetResult { get; } = new(false);
+
+        public void AllowGetResultReturn() => allowGetResultReturn.Set();
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref calls);
+            if (call < abortReadNumber)
+            {
+                prefix.CopyTo(buffer);
+                return ValueTask.FromResult(prefix.Length);
+            }
+
+            if (call == abortReadNumber)
+            {
+                part1.CopyTo(buffer);
+                resultLength = part1.Length;
+                return new ValueTask<int>(this, 0);
+            }
+
+            if (call == abortReadNumber + 1)
+            {
+                part2.CopyTo(buffer);
+                return ValueTask.FromResult(part2.Length);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public int GetResult(short token)
+        {
+            CallbackEnteredGetResult.Set();
+            if (!allowGetResultReturn.Wait(TimeSpan.FromSeconds(5)))
+            {
+                throw new TimeoutException("Timed out waiting to release GetResult.");
+            }
+
+            return resultLength;
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token) => ValueTaskSourceStatus.Pending;
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            pendingContinuation = continuation;
+            pendingState = state;
+            _ = Task.Run(() => pendingContinuation(pendingState));
+            if (!CallbackEnteredGetResult.Wait(TimeSpan.FromSeconds(5)))
+            {
+                throw new TimeoutException("Timed out waiting for callback to enter GetResult.");
+            }
+
+            throw new IOException("registration failed after entering callback");
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            CallbackEnteredGetResult.Set();
+            allowGetResultReturn.Set();
+            CallbackEnteredGetResult.Dispose();
+            allowGetResultReturn.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class TwoManualReadStream(byte[] prefix, byte[] part1, byte[] part2, int targetReadNumber) : Stream
+    {
+        private int calls;
+
+        public ManualReadSource FirstSource { get; } = new(part1, throwOnRegister: true);
+        public ManualReadSource SecondSource { get; } = new(part2, throwOnRegister: false);
+        public ManualResetEventSlim SecondReadStarted { get; } = new(false);
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref calls);
+            if (call < targetReadNumber)
+            {
+                prefix.CopyTo(buffer);
+                return ValueTask.FromResult(prefix.Length);
+            }
+
+            if (call == targetReadNumber)
+            {
+                return FirstSource.Start(buffer);
+            }
+
+            if (call == targetReadNumber + 1)
+            {
+                ValueTask<int> second = SecondSource.Start(buffer);
+                SecondReadStarted.Set();
+                return second;
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        protected override void Dispose(bool disposing)
+        {
+            SecondReadStarted.Dispose();
+            base.Dispose(disposing);
+        }
+
+        public sealed class ManualReadSource(byte[] payload, bool throwOnRegister) : IValueTaskSource<int>
+        {
+            private Action<object?>? callback;
+            private object? state;
+            private Memory<byte> destination;
+            private volatile bool completed;
+
+            public ValueTask<int> Start(Memory<byte> dst)
+            {
+                destination = dst;
+                return new ValueTask<int>(this, 0);
+            }
+
+            public void Complete(bool invoke)
+            {
+                payload.CopyTo(destination);
+                completed = true;
+                if (invoke)
+                {
+                    callback!(state);
+                }
+            }
+
+            public void InvokeStaleCallback() => callback!(state);
+
+            public int GetResult(short token)
+                => completed ? payload.Length : throw new InvalidOperationException("GetResult invoked on still-pending second read");
+
+            public ValueTaskSourceStatus GetStatus(short token)
+                => completed ? ValueTaskSourceStatus.Succeeded : ValueTaskSourceStatus.Pending;
+
+            public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            {
+                if (callback is not null)
+                {
+                    throw new InvalidOperationException("already registered");
+                }
+
+                callback = continuation;
+                this.state = state;
+                if (throwOnRegister)
+                {
+                    throw new IOException("first read registered a callback and threw");
+                }
+            }
+        }
+    }
 }

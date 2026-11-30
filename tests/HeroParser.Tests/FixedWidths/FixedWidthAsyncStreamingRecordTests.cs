@@ -1187,4 +1187,81 @@ public sealed class FixedWidthAsyncStreamingRecordTests
             return ValueTask.FromResult(toCopy);
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CreateAsyncStreamReader_SuspendedRefillAtBufferCapFollowedBySuspendedLookahead_CompletesWithoutHanging()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] capLine = new byte[128];
+        Array.Fill(capLine, (byte)'a');
+
+        using var stream = new SuspendedCapLookaheadStream("x\n"u8.ToArray(), capLine, "\n"u8.ToArray());
+        await using var reader = new HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader(
+            stream,
+            new FixedWidthReadOptions(),
+            Encoding.UTF8,
+            leaveOpen: true,
+            initialBufferSize: 128,
+            maxBufferSize: 128);
+
+        Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal("x", reader.Current.RawRecord.ToString());
+
+        Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        Assert.Equal(new string('a', 128), reader.Current.RawRecord.ToString());
+
+        Assert.False(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+    }
+
+    private sealed class SuspendedCapLookaheadStream(byte[] firstChunk, byte[] capChunk, byte[] lookaheadChunk) : Stream
+    {
+        private int calls;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref calls);
+            if (call == 1)
+            {
+                firstChunk.CopyTo(buffer);
+                return firstChunk.Length;
+            }
+
+            await Task.Yield();
+            if (call == 2)
+            {
+                int toCopy = Math.Min(buffer.Length, capChunk.Length);
+                capChunk.AsMemory(0, toCopy).CopyTo(buffer);
+                return toCopy;
+            }
+
+            if (call == 3)
+            {
+                lookaheadChunk.CopyTo(buffer);
+                return lookaheadChunk.Length;
+            }
+
+            return 0;
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
 }

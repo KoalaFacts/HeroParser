@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 using HeroParser.JsonLines;
+using HeroParser.JsonLines.Reading;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Rows;
 using Xunit;
@@ -1351,61 +1352,168 @@ public class FixedWidthAndJsonlPipeLifecycleTests
     public async Task PipeReaders_DisposeDuringBufferedFastPath_NeverReturnsRowFromReleasedBuffer()
     {
         var ct = TestContext.Current.CancellationToken;
-        string bigJsonlRow2 = "{\"id\":\"" + new string('x', 32 * 1024) + "\"}\n";
-        byte[] jsonlPayload = Encoding.UTF8.GetBytes("{\"id\":\"first\"}\n" + bigJsonlRow2);
 
-        string bigCsvRow2 = "2," + new string('y', 32 * 1024) + "\n";
-        byte[] csvPayload = Encoding.UTF8.GetBytes("a,b\n1,ok\n" + bigCsvRow2);
+        // Part A: deterministic mid-fast-path barrier while STATE_ACTIVE is held inside StartsWithComment.
+        var pausingEncoding = new PausingCommentEncoding();
+        var deterministicPayload = Encoding.ASCII.GetBytes("row1\nrow2\n");
+        var deterministicTracker = new TrackingAdvancePipeReader(deterministicPayload, poisonByte: (byte)'!');
+        var fwReader = new FixedWidthPipeSequenceReader(
+            deterministicTracker,
+            new FixedWidthReadOptions { CommentCharacter = '\u00A7' },
+            pausingEncoding);
+
+        Assert.True(await fwReader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        byte[] firstRow = new byte[fwReader.Current.Length];
+        fwReader.Current.CopyTo(firstRow);
+        Assert.Equal("row1", Encoding.ASCII.GetString(firstRow));
+        Assert.Equal(0, deterministicTracker.AdvanceCount);
+
+        pausingEncoding.Arm();
+        Task<bool> parkedMoveTask = Task.Run(() => fwReader.MoveNextAsync(ct).AsTask(), ct);
+        await pausingEncoding.WaitForEnteredFastPathAsync(ct).WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+        await Assert.ThrowsAsync<NotSupportedException>(() => fwReader.DisposeAsync().AsTask());
+        Assert.Equal(0, deterministicTracker.AdvanceCount);
+
+        pausingEncoding.ReleaseFastPath();
+        Assert.True(await parkedMoveTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        byte[] secondRow = new byte[fwReader.Current.Length];
+        fwReader.Current.CopyTo(secondRow);
+        Assert.Equal("row2", Encoding.ASCII.GetString(secondRow));
+        Assert.Equal(0, deterministicTracker.AdvanceCount);
+
+        await fwReader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        Assert.Equal(1, deterministicTracker.AdvanceCount);
+
+        // Part B: concurrent Barrier(2) race with immediate buffer poisoning inside AdvanceTo.
+        string bigJsonlRow2 = "{\"id\":\"" + new string('x', 32 * 1024) + "\"}";
+        byte[] expectedJsonlRow2Bytes = Encoding.UTF8.GetBytes(bigJsonlRow2);
+        byte[] jsonlPayload = Encoding.UTF8.GetBytes("{\"id\":\"first\"}\n" + bigJsonlRow2 + "\n" + new string('z', 16 * 1024));
+
+        string expectedYText = new('y', 32 * 1024);
+        byte[] expectedYBytes = Encoding.UTF8.GetBytes(expectedYText);
+        string bigCsvRow2 = "2," + expectedYText + "\n";
+        byte[] csvPayload = Encoding.UTF8.GetBytes("1,ok\n" + bigCsvRow2);
+
+        string bigFwRow2 = new('w', 32 * 1024);
+        byte[] expectedFwRow2Bytes = Encoding.ASCII.GetBytes(bigFwRow2);
+        byte[] fwPayload = Encoding.ASCII.GetBytes("row1\n" + bigFwRow2 + "\n");
 
         for (int round = 0; round < 30; round++)
         {
             await AssertConcurrentDisposeNeverOverlapsFastPathAsync(
                 async () =>
                 {
-                    var tracking = new TrackingAdvancePipeReader(jsonlPayload);
-                    var e = Jsonl.ReadLinesAsync(tracking, cancellationToken: ct).GetAsyncEnumerator(ct);
+                    var tracking = new TrackingAdvancePipeReader(jsonlPayload, poisonByte: (byte)'!');
+                    var e = Jsonl.ReadLinesAsync(tracking, new JsonlReadOptions { MaxLineSizeBytes = 40 * 1024 }, cancellationToken: ct).GetAsyncEnumerator(ct);
                     Assert.True(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
                     return (
                         () => e.MoveNextAsync().AsTask(),
                         () => e.DisposeAsync().AsTask(),
-                        tracking);
+                        tracking,
+                        () => Assert.True(e.Current.Utf8.Span.SequenceEqual(expectedJsonlRow2Bytes)),
+                        () => Assert.True(e.Current.Utf8.Length == 0 || e.Current.Utf8.Length == expectedJsonlRow2Bytes.Length));
                 },
                 ct);
 
             await AssertConcurrentDisposeNeverOverlapsFastPathAsync(
                 async () =>
                 {
-                    var tracking = new TrackingAdvancePipeReader(csvPayload);
-                    var e = Csv.ReadFromPipeReaderAsync(tracking, new CsvReadOptions { MaxRowSize = 128 * 1024 }, cancellationToken: ct).GetAsyncEnumerator(ct);
+                    var tracking = new TrackingAdvancePipeReader(csvPayload, poisonByte: (byte)',');
+                    var e = Csv.ReadFromPipeReaderAsync(
+                        tracking,
+                        new CsvReadOptions { CommentCharacter = '#', MaxColumnCount = 3, MaxRowSize = 128 * 1024 },
+                        cancellationToken: ct).GetAsyncEnumerator(ct);
                     Assert.True(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
                     return (
                         () => e.MoveNextAsync().AsTask(),
                         () => e.DisposeAsync().AsTask(),
-                        tracking);
+                        tracking,
+                        () =>
+                        {
+                            Assert.Equal(2, e.Current.ColumnCount);
+                            Assert.True(e.Current[1].Span.SequenceEqual(expectedYBytes));
+                        },
+                        () => Assert.True(e.Current.ColumnCount == 0 || e.Current.ColumnCount == 2));
                 },
                 ct);
 
             await AssertConcurrentDisposeNeverOverlapsFastPathAsync(
                 async () =>
                 {
-                    var tracking = new TrackingAdvancePipeReader(csvPayload);
-                    var r = Csv.CreatePipeSequenceReader(tracking, new CsvReadOptions { MaxRowSize = 128 * 1024 });
+                    var tracking = new TrackingAdvancePipeReader(csvPayload, poisonByte: (byte)',');
+                    var r = Csv.CreatePipeSequenceReader(
+                        tracking,
+                        new CsvReadOptions { CommentCharacter = '#', MaxColumnCount = 3, MaxRowSize = 128 * 1024 });
                     Assert.True(await r.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
                     return (
                         () => r.MoveNextAsync(ct).AsTask(),
                         () => r.DisposeAsync().AsTask(),
-                        tracking);
+                        tracking,
+                        () =>
+                        {
+                            Assert.Equal(2, r.Current.ColumnCount);
+                            Assert.True(r.Current[1].Span.SequenceEqual(expectedYBytes));
+                        },
+                        null);
+                },
+                ct);
+
+            await AssertConcurrentDisposeNeverOverlapsFastPathAsync(
+                async () =>
+                {
+                    var tracking = new TrackingAdvancePipeReader(csvPayload, poisonByte: (byte)',');
+                    var r = Csv.CreatePipeSequenceReader(
+                        tracking,
+                        new CsvReadOptions { MaxColumnCount = 3, MaxRowSize = 128 * 1024 });
+                    Assert.True(await r.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                    return (
+                        () => r.MoveNextAsync(ct).AsTask(),
+                        () => r.DisposeAsync().AsTask(),
+                        tracking,
+                        () =>
+                        {
+                            Assert.Equal(2, r.Current.ColumnCount);
+                            Assert.True(r.Current[1].Span.SequenceEqual(expectedYBytes));
+                        },
+                        null);
+                },
+                ct);
+
+            await AssertConcurrentDisposeNeverOverlapsFastPathAsync(
+                async () =>
+                {
+                    var tracking = new TrackingAdvancePipeReader(fwPayload, poisonByte: (byte)'#');
+                    var e = FixedWidth.ReadFromPipeReaderAsync(
+                        tracking,
+                        new FixedWidthReadOptions { CommentCharacter = '#' },
+                        cancellationToken: ct).GetAsyncEnumerator(ct);
+                    Assert.True(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                    return (
+                        () => e.MoveNextAsync().AsTask(),
+                        () => e.DisposeAsync().AsTask(),
+                        tracking,
+                        () => Assert.True(e.Current.RawRecord.SequenceEqual(expectedFwRow2Bytes)),
+                        () => Assert.True(e.Current.Length == 0 || e.Current.Length == expectedFwRow2Bytes.Length));
                 },
                 ct);
         }
 
         static async Task AssertConcurrentDisposeNeverOverlapsFastPathAsync(
-            Func<Task<(Func<Task<bool>> MoveNext, Func<Task> Dispose, TrackingAdvancePipeReader Tracking)>> setup,
+            Func<Task<(
+                Func<Task<bool>> MoveNext,
+                Func<Task> Dispose,
+                TrackingAdvancePipeReader Tracking,
+                Action VerifyCurrentBeforeCleanupDispose,
+                Action? VerifySafeMetadataAfterDispose)>> setup,
             CancellationToken token)
         {
-            (Func<Task<bool>> moveNext, Func<Task> dispose, TrackingAdvancePipeReader tracking) = await setup();
+            (Func<Task<bool>> moveNext,
+             Func<Task> dispose,
+             TrackingAdvancePipeReader tracking,
+             Action verifyCurrentBeforeCleanupDispose,
+             Action? verifySafeMetadataAfterDispose) = await setup();
             using var startGate = new Barrier(2);
-            long moveFinishedAt = 0;
             bool moveReturnedTrue = false;
 
             Task moveTask = Task.Run(async () =>
@@ -1414,7 +1522,6 @@ public class FixedWidthAndJsonlPipeLifecycleTests
                 try
                 {
                     moveReturnedTrue = await moveNext().WaitAsync(TimeSpan.FromSeconds(5), token);
-                    moveFinishedAt = System.Diagnostics.Stopwatch.GetTimestamp();
                 }
                 catch (ObjectDisposedException)
                 {
@@ -1440,24 +1547,86 @@ public class FixedWidthAndJsonlPipeLifecycleTests
 
             if (disposeBusy)
             {
+                Assert.Equal(0, tracking.AdvanceCount);
+                Assert.True(moveReturnedTrue);
+                verifyCurrentBeforeCleanupDispose();
                 await dispose().WaitAsync(TimeSpan.FromSeconds(5), token);
+                Assert.Equal(1, tracking.AdvanceCount);
             }
-            else if (moveReturnedTrue)
+            else
             {
-                long firstAdvanceAt = tracking.FirstAdvanceTimestamp;
-                Assert.True(
-                    firstAdvanceAt == 0 || firstAdvanceAt >= moveFinishedAt,
-                    $"DisposeAsync called AdvanceTo ({firstAdvanceAt}) before fast-path MoveNextAsync finished ({moveFinishedAt}).");
+                Assert.Equal(1, tracking.AdvanceCount);
+                if (moveReturnedTrue)
+                {
+                    verifySafeMetadataAfterDispose?.Invoke();
+                }
             }
         }
     }
 
-    private sealed class TrackingAdvancePipeReader(byte[] payload) : PipeReader
+    private sealed class PausingCommentEncoding : Encoding
     {
-        private bool readServed;
-        private long firstAdvanceTimestamp;
+        private readonly Encoding inner = ASCII;
+        private int armed;
+        private TaskCompletionSource? enteredFastPath;
+        private TaskCompletionSource? releaseFastPath;
 
-        public long FirstAdvanceTimestamp => Volatile.Read(ref firstAdvanceTimestamp);
+        public void Arm()
+        {
+            enteredFastPath = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            releaseFastPath = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref armed, 1);
+        }
+
+        public Task WaitForEnteredFastPathAsync(CancellationToken ct)
+            => enteredFastPath!.Task.WaitAsync(ct);
+
+        public void ReleaseFastPath() => releaseFastPath!.TrySetResult();
+
+        private void PauseIfArmed()
+        {
+            if (Interlocked.Exchange(ref armed, 0) == 1)
+            {
+                enteredFastPath!.TrySetResult();
+                releaseFastPath!.Task.GetAwaiter().GetResult();
+            }
+        }
+
+        public override int GetByteCount(char[] chars, int index, int count)
+            => inner.GetByteCount(chars, index, count);
+
+        public override int GetBytes(char[] chars, int charIndex, int charCount, byte[] bytes, int byteIndex)
+            => inner.GetBytes(chars, charIndex, charCount, bytes, byteIndex);
+
+        public override int GetCharCount(byte[] bytes, int index, int count)
+            => inner.GetCharCount(bytes, index, count);
+
+        public override int GetChars(byte[] bytes, int byteIndex, int byteCount, char[] chars, int charIndex)
+        {
+            PauseIfArmed();
+            return inner.GetChars(bytes, byteIndex, byteCount, chars, charIndex);
+        }
+
+        public override int GetChars(ReadOnlySpan<byte> bytes, Span<char> chars)
+        {
+            PauseIfArmed();
+            return inner.GetChars(bytes, chars);
+        }
+
+        public override int GetMaxByteCount(int charCount)
+            => throw new NotSupportedException("Forces StartsWithComment decode fallback.");
+
+        public override int GetMaxCharCount(int byteCount)
+            => inner.GetMaxCharCount(byteCount);
+    }
+
+    private sealed class TrackingAdvancePipeReader(byte[] payload, byte poisonByte) : PipeReader
+    {
+        private readonly byte[] buffer = [.. payload];
+        private bool readServed;
+        private int advanceCount;
+
+        public int AdvanceCount => Volatile.Read(ref advanceCount);
 
         public override bool TryRead(out ReadResult result)
         {
@@ -1471,17 +1640,23 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             if (!readServed)
             {
                 readServed = true;
-                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: false));
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(buffer), isCanceled: false, isCompleted: false));
             }
 
             return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
         }
 
         public override void AdvanceTo(SequencePosition consumed)
-            => Interlocked.CompareExchange(ref firstAdvanceTimestamp, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+        {
+            buffer.AsSpan().Fill(poisonByte);
+            Interlocked.Increment(ref advanceCount);
+        }
 
         public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
-            => Interlocked.CompareExchange(ref firstAdvanceTimestamp, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+        {
+            buffer.AsSpan().Fill(poisonByte);
+            Interlocked.Increment(ref advanceCount);
+        }
 
         public override void CancelPendingRead() { }
         public override void Complete(Exception? exception = null) { }

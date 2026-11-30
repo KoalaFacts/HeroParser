@@ -121,38 +121,11 @@ internal sealed class CsvPipeRowAsyncEnumerable(
         {
             Current = default;
 
-            if (completed || Volatile.Read(ref lifecycleState) == STATE_DISPOSED)
+            if (completed)
             {
                 return ValueTask.FromResult(false);
             }
 
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return ValueTask.FromCanceled<bool>(cancellationToken);
-            }
-
-            if (sequenceReader is { } sr)
-            {
-                try
-                {
-                    if (sr.TryMoveNextBorrowedRow(out var fastRow))
-                    {
-                        Current = fastRow;
-                        return ValueTask.FromResult(true);
-                    }
-                }
-                catch (CsvException ex)
-                {
-                    return DisposeAndRethrowAsync(ex);
-                }
-            }
-
-            return MoveNextSlow();
-        }
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private ValueTask<bool> MoveNextSlow()
-        {
             int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_ACTIVE, STATE_IDLE);
             if (prevLifecycle == STATE_DISPOSED)
             {
@@ -165,6 +138,46 @@ internal sealed class CsvPipeRowAsyncEnumerable(
                     new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
             }
 
+            bool handedOff = false;
+            try
+            {
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return ValueTask.FromCanceled<bool>(cancellationToken);
+                }
+
+                if (sequenceReader is { } sr)
+                {
+                    try
+                    {
+                        if (sr.TryMoveNextBorrowedRow(out var fastRow))
+                        {
+                            Current = fastRow;
+                            return ValueTask.FromResult(true);
+                        }
+                    }
+                    catch (CsvException ex)
+                    {
+                        handedOff = true;
+                        return DisposeAndRethrowAsync(ex);
+                    }
+                }
+
+                handedOff = true;
+                return MoveNextSlow();
+            }
+            finally
+            {
+                if (!handedOff)
+                {
+                    Volatile.Write(ref lifecycleState, STATE_IDLE);
+                }
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private ValueTask<bool> MoveNextSlow()
+        {
             bool handedOff = false;
             try
             {

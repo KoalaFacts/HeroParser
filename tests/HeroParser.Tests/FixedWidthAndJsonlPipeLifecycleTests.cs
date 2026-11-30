@@ -1345,4 +1345,145 @@ public class FixedWidthAndJsonlPipeLifecycleTests
             base.Dispose(disposing);
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_DisposeDuringBufferedFastPath_NeverReturnsRowFromReleasedBuffer()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        string bigJsonlRow2 = "{\"id\":\"" + new string('x', 32 * 1024) + "\"}\n";
+        byte[] jsonlPayload = Encoding.UTF8.GetBytes("{\"id\":\"first\"}\n" + bigJsonlRow2);
+
+        string bigCsvRow2 = "2," + new string('y', 32 * 1024) + "\n";
+        byte[] csvPayload = Encoding.UTF8.GetBytes("a,b\n1,ok\n" + bigCsvRow2);
+
+        for (int round = 0; round < 30; round++)
+        {
+            await AssertConcurrentDisposeNeverOverlapsFastPathAsync(
+                async () =>
+                {
+                    var tracking = new TrackingAdvancePipeReader(jsonlPayload);
+                    var e = Jsonl.ReadLinesAsync(tracking, cancellationToken: ct).GetAsyncEnumerator(ct);
+                    Assert.True(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                    return (
+                        () => e.MoveNextAsync().AsTask(),
+                        () => e.DisposeAsync().AsTask(),
+                        tracking);
+                },
+                ct);
+
+            await AssertConcurrentDisposeNeverOverlapsFastPathAsync(
+                async () =>
+                {
+                    var tracking = new TrackingAdvancePipeReader(csvPayload);
+                    var e = Csv.ReadFromPipeReaderAsync(tracking, new CsvReadOptions { MaxRowSize = 128 * 1024 }, cancellationToken: ct).GetAsyncEnumerator(ct);
+                    Assert.True(await e.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                    return (
+                        () => e.MoveNextAsync().AsTask(),
+                        () => e.DisposeAsync().AsTask(),
+                        tracking);
+                },
+                ct);
+
+            await AssertConcurrentDisposeNeverOverlapsFastPathAsync(
+                async () =>
+                {
+                    var tracking = new TrackingAdvancePipeReader(csvPayload);
+                    var r = Csv.CreatePipeSequenceReader(tracking, new CsvReadOptions { MaxRowSize = 128 * 1024 });
+                    Assert.True(await r.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                    return (
+                        () => r.MoveNextAsync(ct).AsTask(),
+                        () => r.DisposeAsync().AsTask(),
+                        tracking);
+                },
+                ct);
+        }
+
+        static async Task AssertConcurrentDisposeNeverOverlapsFastPathAsync(
+            Func<Task<(Func<Task<bool>> MoveNext, Func<Task> Dispose, TrackingAdvancePipeReader Tracking)>> setup,
+            CancellationToken token)
+        {
+            (Func<Task<bool>> moveNext, Func<Task> dispose, TrackingAdvancePipeReader tracking) = await setup();
+            using var startGate = new Barrier(2);
+            long moveFinishedAt = 0;
+            bool moveReturnedTrue = false;
+
+            Task moveTask = Task.Run(async () =>
+            {
+                startGate.SignalAndWait(token);
+                try
+                {
+                    moveReturnedTrue = await moveNext().WaitAsync(TimeSpan.FromSeconds(5), token);
+                    moveFinishedAt = System.Diagnostics.Stopwatch.GetTimestamp();
+                }
+                catch (ObjectDisposedException)
+                {
+                    moveReturnedTrue = false;
+                }
+            }, token);
+
+            bool disposeBusy = false;
+            Task disposeTask = Task.Run(async () =>
+            {
+                startGate.SignalAndWait(token);
+                try
+                {
+                    await dispose().WaitAsync(TimeSpan.FromSeconds(5), token);
+                }
+                catch (NotSupportedException)
+                {
+                    disposeBusy = true;
+                }
+            }, token);
+
+            await Task.WhenAll(moveTask, disposeTask).WaitAsync(TimeSpan.FromSeconds(5), token);
+
+            if (disposeBusy)
+            {
+                await dispose().WaitAsync(TimeSpan.FromSeconds(5), token);
+            }
+            else if (moveReturnedTrue)
+            {
+                long firstAdvanceAt = tracking.FirstAdvanceTimestamp;
+                Assert.True(
+                    firstAdvanceAt == 0 || firstAdvanceAt >= moveFinishedAt,
+                    $"DisposeAsync called AdvanceTo ({firstAdvanceAt}) before fast-path MoveNextAsync finished ({moveFinishedAt}).");
+            }
+        }
+    }
+
+    private sealed class TrackingAdvancePipeReader(byte[] payload) : PipeReader
+    {
+        private bool readServed;
+        private long firstAdvanceTimestamp;
+
+        public long FirstAdvanceTimestamp => Volatile.Read(ref firstAdvanceTimestamp);
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!readServed)
+            {
+                readServed = true;
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(payload), isCanceled: false, isCompleted: false));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override void AdvanceTo(SequencePosition consumed)
+            => Interlocked.CompareExchange(ref firstAdvanceTimestamp, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+            => Interlocked.CompareExchange(ref firstAdvanceTimestamp, System.Diagnostics.Stopwatch.GetTimestamp(), 0);
+
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+    }
 }

@@ -5,11 +5,12 @@ namespace HeroParser;
 internal sealed class PipeSynchronizationContextContinuation
 {
     private const int SLOT_FREE = 0;
-    private const int SLOT_ARMED = 1;
-    private const int SLOT_CLAIMING = 2;
-    private const int SLOT_POISONED_ARMED = 3;
-    private const int SLOT_POISONED_DONE = 4;
-    private const int SLOT_ARMING = 5;
+    private const int SLOT_ARMING = 1;
+    private const int SLOT_ARMED = 2;
+    private const int SLOT_CLAIMING = 3;
+    private const int SLOT_POISONED_ARMED = 4;
+    private const int SLOT_POISONED_DONE = 5;
+    private const long STATE_MASK = 0b111L;
 
     private static readonly SendOrPostCallback postCallback = static state =>
     {
@@ -33,8 +34,7 @@ internal sealed class PipeSynchronizationContextContinuation
     private Action<object?>? continuation;
     private object? state;
     private bool flowExecutionContext;
-    private int slotState;
-    private long epoch;
+    private long stateAndEpoch;
 
     private PipeSynchronizationContextContinuation(
         SynchronizationContext syncContext,
@@ -46,11 +46,14 @@ internal sealed class PipeSynchronizationContextContinuation
         this.continuation = continuation;
         this.state = state;
         this.flowExecutionContext = flowExecutionContext;
-        slotState = SLOT_ARMED;
-        epoch = 1;
+        stateAndEpoch = Pack(1, SLOT_ARMED);
     }
 
-    private bool IsPoisoned => Volatile.Read(ref slotState) is SLOT_POISONED_ARMED or SLOT_POISONED_DONE;
+    private static long Pack(long epoch, int state) => (epoch << 3) | (uint)state;
+    private static int UnpackState(long packed) => (int)(packed & STATE_MASK);
+    private static long UnpackEpoch(long packed) => packed >>> 3;
+
+    private bool IsPoisoned => UnpackState(Volatile.Read(ref stateAndEpoch)) is SLOT_POISONED_ARMED or SLOT_POISONED_DONE;
 
     private bool TryArm(
         SynchronizationContext syncCtx,
@@ -58,7 +61,14 @@ internal sealed class PipeSynchronizationContextContinuation
         object? contState,
         bool flow)
     {
-        if (Interlocked.CompareExchange(ref slotState, SLOT_ARMING, SLOT_FREE) != SLOT_FREE)
+        long current = Volatile.Read(ref stateAndEpoch);
+        if (UnpackState(current) != SLOT_FREE)
+        {
+            return false;
+        }
+
+        long nextEpoch = UnpackEpoch(current) + 1;
+        if (Interlocked.CompareExchange(ref stateAndEpoch, Pack(nextEpoch, SLOT_ARMING), current) != current)
         {
             return false;
         }
@@ -67,8 +77,7 @@ internal sealed class PipeSynchronizationContextContinuation
         continuation = cont;
         state = contState;
         flowExecutionContext = flow;
-        Volatile.Write(ref epoch, Volatile.Read(ref epoch) + 1);
-        Volatile.Write(ref slotState, SLOT_ARMED);
+        Volatile.Write(ref stateAndEpoch, Pack(nextEpoch, SLOT_ARMED));
         return true;
     }
 
@@ -110,7 +119,8 @@ internal sealed class PipeSynchronizationContextContinuation
 
     private void Dispatch()
     {
-        long myEpoch = Volatile.Read(ref epoch);
+        long armedSnapshot = Volatile.Read(ref stateAndEpoch);
+        long myEpoch = UnpackEpoch(armedSnapshot);
         SynchronizationContext ctx = syncContext!;
         bool flow = flowExecutionContext;
         try
@@ -119,12 +129,8 @@ internal sealed class PipeSynchronizationContextContinuation
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
-            if (Volatile.Read(ref epoch) != myEpoch)
-            {
-                return;
-            }
-
-            if (Interlocked.CompareExchange(ref slotState, SLOT_POISONED_ARMED, SLOT_ARMED) != SLOT_ARMED)
+            long expectedArmed = Pack(myEpoch, SLOT_ARMED);
+            if (Interlocked.CompareExchange(ref stateAndEpoch, Pack(myEpoch, SLOT_POISONED_ARMED), expectedArmed) != expectedArmed)
             {
                 return;
             }
@@ -142,28 +148,46 @@ internal sealed class PipeSynchronizationContextContinuation
 
     private void InvokeOnce()
     {
-        int prev = Interlocked.CompareExchange(ref slotState, SLOT_CLAIMING, SLOT_ARMED);
-        if (prev == SLOT_ARMED)
+        while (true)
         {
-            Action<object?> cont = continuation!;
-            object? contState = state;
-            syncContext = null;
-            continuation = null;
-            state = null;
-            Volatile.Write(ref slotState, SLOT_FREE);
-            cont(contState);
-            return;
-        }
+            long current = Volatile.Read(ref stateAndEpoch);
+            int currentState = UnpackState(current);
+            long currentEpoch = UnpackEpoch(current);
 
-        if (prev == SLOT_POISONED_ARMED &&
-            Interlocked.CompareExchange(ref slotState, SLOT_POISONED_DONE, SLOT_POISONED_ARMED) == SLOT_POISONED_ARMED)
-        {
-            Action<object?> cont = continuation!;
-            object? contState = state;
-            syncContext = null;
-            continuation = null;
-            state = null;
-            cont(contState);
+            if (currentState == SLOT_ARMED)
+            {
+                if (Interlocked.CompareExchange(ref stateAndEpoch, Pack(currentEpoch, SLOT_CLAIMING), current) != current)
+                {
+                    continue;
+                }
+
+                Action<object?> cont = continuation!;
+                object? contState = state;
+                syncContext = null;
+                continuation = null;
+                state = null;
+                Volatile.Write(ref stateAndEpoch, Pack(currentEpoch, SLOT_FREE));
+                cont(contState);
+                return;
+            }
+
+            if (currentState == SLOT_POISONED_ARMED)
+            {
+                if (Interlocked.CompareExchange(ref stateAndEpoch, Pack(currentEpoch, SLOT_POISONED_DONE), current) != current)
+                {
+                    continue;
+                }
+
+                Action<object?> cont = continuation!;
+                object? contState = state;
+                syncContext = null;
+                continuation = null;
+                state = null;
+                cont(contState);
+                return;
+            }
+
+            return;
         }
     }
 }

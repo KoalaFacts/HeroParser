@@ -1834,4 +1834,176 @@ public class PipeReaderRegistrationAbortTests
             throw new InvalidOperationException("drain-oncompleted-failed");
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_OnCompletedQueuesCallbackThenThrows_RetainsBufferLeaseUntilDrained()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. FixedWidthAsyncStreamReader steady-state refill path.
+        using (var stream = new QueuedThenThrowReadStream("ROW1\n"u8.ToArray(), "ROW2\n"u8.ToArray(), throwOnReadNumber: 2))
+        {
+            await using var reader = FixedWidth.CreateAsyncStreamReader(stream, leaveOpen: true);
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("ROW1", reader.Current.RawRecord.ToString());
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-oncompleted-after-queue", ex.Message);
+
+            // While pending read #2 has not completed, retry is rejected and destination buffer stays leased across DisposeAsync.
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            FieldInfo? byteBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+                .GetField("byteBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(byteBufferField);
+
+            await reader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.NotNull(byteBufferField.GetValue(reader));
+
+            stream.ReleaseQueuedCallback();
+            await stream.CallbackTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            await SpinWaitUntilAsync(() => byteBufferField.GetValue(reader) is null, ct);
+            Assert.True(stream.SecondWriteWasNonZeroBeforeClear);
+        }
+
+        // 2. FixedWidthAsyncStreamReader initial/BOM refill path.
+        using (var stream = new QueuedThenThrowReadStream("ROW1\n"u8.ToArray(), "ROW2\n"u8.ToArray(), throwOnReadNumber: 1))
+        {
+            await using var reader = FixedWidth.CreateAsyncStreamReader(stream, leaveOpen: true);
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-oncompleted-after-queue", ex.Message);
+
+            FieldInfo? byteBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+                .GetField("byteBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(byteBufferField);
+
+            await reader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.NotNull(byteBufferField.GetValue(reader));
+
+            stream.ReleaseQueuedCallback();
+            await stream.CallbackTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            await SpinWaitUntilAsync(() => byteBufferField.GetValue(reader) is null, ct);
+            Assert.True(stream.SecondWriteWasNonZeroBeforeClear);
+        }
+
+        // 3. CsvAsyncStreamReader refill path.
+        using (var stream = new QueuedThenThrowReadStream("a,b\n"u8.ToArray(), "1,2\n"u8.ToArray(), throwOnReadNumber: 2))
+        {
+            await using var reader = Csv.CreateAsyncStreamReader(stream, leaveOpen: true);
+            Assert.True(await reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("stream-oncompleted-after-queue", ex.Message);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => reader.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            FieldInfo? bufferField = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+                .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(bufferField);
+
+            await reader.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.NotNull(bufferField.GetValue(reader));
+
+            stream.ReleaseQueuedCallback();
+            await stream.CallbackTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            await SpinWaitUntilAsync(() => bufferField.GetValue(reader) is null, ct);
+            Assert.True(stream.SecondWriteWasNonZeroBeforeClear);
+        }
+
+        static async Task SpinWaitUntilAsync(Func<bool> condition, CancellationToken token)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!condition())
+            {
+                Assert.True(DateTime.UtcNow < deadline, "Timed out waiting for deferred buffer lease release.");
+                await Task.Delay(5, token);
+            }
+        }
+    }
+
+    private sealed class QueuedThenThrowReadStream(byte[] firstChunk, byte[] secondChunk, int throwOnReadNumber)
+        : Stream, IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> core;
+        private readonly ManualResetEventSlim releaseCallback = new(false);
+        private int readCalls;
+        private Memory<byte> activeDestination;
+
+        public Task CallbackTask { get; private set; } = Task.CompletedTask;
+        public bool SecondWriteWasNonZeroBeforeClear { get; private set; }
+
+        public void ReleaseQueuedCallback() => releaseCallback.Set();
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int call = Interlocked.Increment(ref readCalls);
+            if (call != throwOnReadNumber)
+            {
+                if (call == 1)
+                {
+                    firstChunk.CopyTo(buffer);
+                    return ValueTask.FromResult(firstChunk.Length);
+                }
+
+                return ValueTask.FromResult(0);
+            }
+
+            activeDestination = buffer;
+            core.Reset();
+            return new ValueTask<int>(this, core.Version);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public int GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            core.OnCompleted(continuation, state, token, flags);
+            CallbackTask = Task.Run(() =>
+            {
+                releaseCallback.Wait(TimeSpan.FromSeconds(5));
+                secondChunk.CopyTo(activeDestination);
+                SecondWriteWasNonZeroBeforeClear = activeDestination.Span[0] != 0;
+                core.SetResult(secondChunk.Length);
+            });
+
+            throw new InvalidOperationException("stream-oncompleted-after-queue");
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            releaseCallback.Set();
+            releaseCallback.Dispose();
+            base.Dispose(disposing);
+        }
+    }
 }

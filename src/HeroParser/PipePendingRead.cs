@@ -7,21 +7,22 @@ using System.Threading.Tasks.Sources;
 namespace HeroParser;
 
 /// <summary>
-/// Shared trust check verifying all segments of a <see cref="ReadOnlySequence{T}"/> come from trusted pools/pipes
+/// Inspects segments of a <see cref="ReadOnlySequence{T}"/> to verify they come from trusted pools/pipes
 /// rather than a caller-provided custom <see cref="MemoryManager{T}"/> that could mutate ambient async state.
 /// </summary>
-internal static class PipeMemoryTrust
+internal readonly ref struct PipeBufferWindow(ReadOnlySequence<byte> buffer)
 {
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsTrusted(ReadOnlySequence<byte> buffer)
-        => IsTrusted(buffer, default, out _);
+    private readonly ReadOnlySequence<byte> buffer = buffer;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool IsTrusted(ReadOnlySequence<byte> buffer, ReadOnlySequence<byte> previouslyVerifiedWindow)
-        => IsTrusted(buffer, previouslyVerifiedWindow, out _);
+    public bool IsTrustedMemory()
+        => IsTrustedMemory(default, out _);
 
-    internal static bool IsTrusted(
-        ReadOnlySequence<byte> buffer,
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool IsTrustedMemory(ReadOnlySequence<byte> previouslyVerifiedWindow)
+        => IsTrustedMemory(previouslyVerifiedWindow, out _);
+
+    internal bool IsTrustedMemory(
         ReadOnlySequence<byte> previouslyVerifiedWindow,
         out long segmentsVisited)
     {

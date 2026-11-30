@@ -524,74 +524,6 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             Volatile.Write(ref lastMoveNextAbortedForRetry, false);
         }
 
-        if (Volatile.Read(ref lifecycleState) == STATE_DISPOSED)
-        {
-            return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(FixedWidthPipeSequenceReader)));
-        }
-
-        // Current is invalid after any MoveNextAsync attempt, even one canceled
-        // before a new PipeReader read. Buffered bytes remain available to retry.
-        HasCurrent = false;
-        if (cancellationToken.IsCancellationRequested)
-        {
-            return ValueTask.FromCanceled<bool>(cancellationToken);
-        }
-
-        if (auxState is { HasDeferredResult: true } cold)
-        {
-            cold.HasDeferredResult = false;
-            if (cold.DeferredResult)
-            {
-                HasCurrent = true;
-                return ValueTask.FromResult(true);
-            }
-
-            Completed = true;
-            return ValueTask.FromResult(false);
-        }
-
-        if (Completed)
-        {
-            return ValueTask.FromResult(false);
-        }
-
-        bool releaseBufferedFirst = false;
-        if (HasBufferedRead &&
-            BufferedIsTrustedMemory &&
-            (auxState is not { ValidateDiscardedRows: true } || (remainingSkipRows == 0 && (!PendingHeaderRow || CaptureHeaderRow))))
-        {
-            try
-            {
-                if (TryAdvanceBuffered(cancellationToken, allowRelease: false, out bool hasMore))
-                {
-                    return ValueTask.FromResult(hasMore);
-                }
-
-                releaseBufferedFirst = true;
-            }
-            catch (OperationCanceledException oce)
-            {
-                return FromCanceledException(oce);
-            }
-            catch (FixedWidthException ex)
-            {
-                return ValueTask.FromException<bool>(ex);
-            }
-        }
-
-        return MoveNextSlow(cancellationToken, releaseBufferedFirst);
-    }
-
-    private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken, bool releaseBufferedFirst = false)
-    {
-        var scope = new MoveNextSlowScope(this, cancellationToken, releaseBufferedFirst);
-        var builder = AsyncValueTaskMethodBuilder<bool>.Create();
-        builder.Start(ref scope);
-        return scope.Result;
-    }
-
-    private ValueTask<bool> MoveNextSlowCore(CancellationToken cancellationToken, bool releaseBufferedFirst)
-    {
         int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_ACTIVE, STATE_IDLE);
         if (prevLifecycle == STATE_DISPOSED)
         {
@@ -604,6 +536,81 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 new NotSupportedException($"Concurrent MoveNextAsync calls on {nameof(FixedWidthPipeSequenceReader)} are not supported."));
         }
 
+        bool handedOffToSlow = false;
+        try
+        {
+            // Current is invalid after any MoveNextAsync attempt, even one canceled
+            // before a new PipeReader read. Buffered bytes remain available to retry.
+            HasCurrent = false;
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return ValueTask.FromCanceled<bool>(cancellationToken);
+            }
+
+            if (auxState is { HasDeferredResult: true } cold)
+            {
+                cold.HasDeferredResult = false;
+                if (cold.DeferredResult)
+                {
+                    HasCurrent = true;
+                    return ValueTask.FromResult(true);
+                }
+
+                Completed = true;
+                return ValueTask.FromResult(false);
+            }
+
+            if (Completed)
+            {
+                return ValueTask.FromResult(false);
+            }
+
+            bool releaseBufferedFirst = false;
+            if (HasBufferedRead &&
+                BufferedIsTrustedMemory &&
+                (auxState is not { ValidateDiscardedRows: true } || (remainingSkipRows == 0 && (!PendingHeaderRow || CaptureHeaderRow))))
+            {
+                try
+                {
+                    if (TryAdvanceBuffered(cancellationToken, allowRelease: false, out bool hasMore))
+                    {
+                        return ValueTask.FromResult(hasMore);
+                    }
+
+                    releaseBufferedFirst = true;
+                }
+                catch (OperationCanceledException oce)
+                {
+                    return FromCanceledException(oce);
+                }
+                catch (FixedWidthException ex)
+                {
+                    return ValueTask.FromException<bool>(ex);
+                }
+            }
+
+            handedOffToSlow = true;
+            return MoveNextSlow(cancellationToken, releaseBufferedFirst);
+        }
+        finally
+        {
+            if (!handedOffToSlow)
+            {
+                Volatile.Write(ref lifecycleState, STATE_IDLE);
+            }
+        }
+    }
+
+    private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken, bool releaseBufferedFirst = false)
+    {
+        var scope = new MoveNextSlowScope(this, cancellationToken, releaseBufferedFirst);
+        var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+        builder.Start(ref scope);
+        return scope.Result;
+    }
+
+    private ValueTask<bool> MoveNextSlowCore(CancellationToken cancellationToken, bool releaseBufferedFirst)
+    {
         bool handedOffToPending = false;
         try
         {
@@ -772,7 +779,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
         bufferedData = buffer;
         BufferedIsCompleted = result.IsCompleted;
-        BufferedIsTrustedMemory = PipeMemoryTrust.IsTrusted(buffer, prevTrusted);
+        BufferedIsTrustedMemory = new PipeBufferWindow(buffer).IsTrustedMemory(prevTrusted);
         HasBufferedRead = true;
     }
 

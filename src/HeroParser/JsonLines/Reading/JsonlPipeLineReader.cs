@@ -155,49 +155,84 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         {
             Current = default;
 
-            if (Completed || Volatile.Read(ref lifecycleState) == STATE_DISPOSED)
+            int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_ACTIVE, STATE_IDLE);
+            if (prevLifecycle == STATE_DISPOSED)
             {
                 return ValueTask.FromResult(false);
             }
 
-            if (!Validated)
+            if (prevLifecycle != STATE_IDLE)
             {
-                return MoveNextSlow();
+                return ValueTask.FromException<bool>(
+                    new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
             }
 
-            if (cancellationToken.IsCancellationRequested)
+            bool handedOffToSlow = false;
+            try
             {
-                return ValueTask.FromCanceled<bool>(cancellationToken);
-            }
-
-            if (asyncState is { HasDeferredResult: true } cold)
-            {
-                cold.HasDeferredResult = false;
-                if (cold.DeferredResult)
+                if (Completed)
                 {
-                    Current = cold.DeferredLine;
+                    return ValueTask.FromResult(false);
+                }
+
+                if (!Validated)
+                {
+                    handedOffToSlow = true;
+                    return MoveNextSlow();
+                }
+
+                if (cancellationToken.IsCancellationRequested)
+                {
+                    return ValueTask.FromCanceled<bool>(cancellationToken);
+                }
+
+                if (asyncState is { HasDeferredResult: true } cold)
+                {
+                    cold.HasDeferredResult = false;
+                    if (cold.DeferredResult)
+                    {
+                        Current = cold.DeferredLine;
+                        cold.DeferredLine = default;
+                        return ValueTask.FromResult(true);
+                    }
+
                     cold.DeferredLine = default;
-                    return ValueTask.FromResult(true);
+                    Completed = true;
+                    return ValueTask.FromResult(false);
                 }
 
-                cold.DeferredLine = default;
-                Completed = true;
-                return ValueTask.FromResult(false);
-            }
-
-            TakeBufferedResult preScan = TakeBufferedResult.None;
-            SequencePosition preScanOversizedNextStart = default;
-            if (hasBufferedRead && bufferedIsTrustedMemory)
-            {
-                preScan = TryTakeBufferedLine(out JsonlLine next, out preScanOversizedNextStart);
-                if (preScan == TakeBufferedResult.Produced)
+                TakeBufferedResult preScan = TakeBufferedResult.None;
+                SequencePosition preScanOversizedNextStart = default;
+                if (hasBufferedRead && bufferedIsTrustedMemory)
                 {
-                    Current = next;
-                    return ValueTask.FromResult(true);
+                    preScan = TryTakeBufferedLine(out JsonlLine next, out preScanOversizedNextStart);
+                    if (preScan == TakeBufferedResult.Produced)
+                    {
+                        Current = next;
+                        return ValueTask.FromResult(true);
+                    }
+                }
+
+                handedOffToSlow = true;
+                return MoveNextSlow(preScan, preScanOversizedNextStart);
+            }
+            catch (OperationCanceledException oce)
+            {
+                var builder = AsyncValueTaskMethodBuilder<bool>.Create();
+                builder.SetException(oce);
+                return builder.Task;
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                return ValueTask.FromException<bool>(ex);
+            }
+            finally
+            {
+                if (!handedOffToSlow)
+                {
+                    Volatile.Write(ref lifecycleState, STATE_IDLE);
                 }
             }
-
-            return MoveNextSlow(preScan, preScanOversizedNextStart);
         }
 
         private ValueTask<bool> MoveNextSlow(
@@ -214,18 +249,6 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             TakeBufferedResult preScan,
             SequencePosition preScanOversizedNextStart)
         {
-            int prevLifecycle = Interlocked.CompareExchange(ref lifecycleState, STATE_ACTIVE, STATE_IDLE);
-            if (prevLifecycle == STATE_DISPOSED)
-            {
-                return ValueTask.FromResult(false);
-            }
-
-            if (prevLifecycle != STATE_IDLE)
-            {
-                return ValueTask.FromException<bool>(
-                    new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
-            }
-
             bool handedOffToPending = false;
             try
             {
@@ -349,7 +372,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
-            bufferedIsTrustedMemory = PipeMemoryTrust.IsTrusted(result.Buffer, prevTrusted);
+            bufferedIsTrustedMemory = new PipeBufferWindow(result.Buffer).IsTrustedMemory(prevTrusted);
             bufferedData = result.Buffer;
             bufferedIsCompleted = result.IsCompleted;
             hasBufferedRead = true;

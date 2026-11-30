@@ -1462,4 +1462,181 @@ public class PipeReaderContextAndSchedulingTests
             SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeSynchronizationContextContinuation_PostQueuesThenThrowsAcrossSlotRearm_DoesNotPrematurelyResumeNextRead()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        using var callbackAFired = new ManualResetEventSlim(false);
+        using var allowPostThrow = new ManualResetEventSlim(false);
+        using var postThrowExited = new ManualResetEventSlim(false);
+        var secondResumed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var syncCtx = new RearmingPostThrowSyncContext(callbackAFired, allowPostThrow, postThrowExited);
+        ManualResetValueTaskSourceCore<bool> core1 = default;
+        ManualResetValueTaskSourceCore<bool> core2 = default;
+        PipeSynchronizationContextContinuation? slot = null;
+
+        SynchronizationContext? previous = SynchronizationContext.Current;
+        try
+        {
+            SynchronizationContext.SetSynchronizationContext(syncCtx);
+            PipeSynchronizationContextContinuation.OnCompleted(
+                ref core1,
+                ref slot,
+                _ => { },
+                null,
+                core1.Version,
+                ValueTaskSourceOnCompletedFlags.UseSchedulingContext);
+
+            Task dispatchTask = Task.Run(() => core1.SetResult(true), ct);
+            Assert.True(callbackAFired.Wait(TimeSpan.FromSeconds(5), ct));
+
+            // Callback A ran and freed the slot. Rearm the same slot on pending read 2 before Post #1 throws.
+            PipeSynchronizationContextContinuation.OnCompleted(
+                ref core2,
+                ref slot,
+                _ => secondResumed.TrySetResult(true),
+                null,
+                core2.Version,
+                ValueTaskSourceOnCompletedFlags.UseSchedulingContext);
+
+            allowPostThrow.Set();
+            Assert.True(postThrowExited.Wait(TimeSpan.FromSeconds(5), ct));
+            await dispatchTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            // Give any errant ThreadPool fallback a moment to run, then verify read 2 did not resume early.
+            await Task.Delay(50, ct);
+            Assert.False(secondResumed.Task.IsCompleted);
+
+            core2.SetResult(true);
+            Assert.True(await secondResumed.Task.WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+        finally
+        {
+            allowPostThrow.Set();
+            SynchronizationContext.SetSynchronizationContext(previous);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task AsyncStreamReaders_StreamReadMutatingAmbientContext_PreservesCallerAsyncLocalAndSyncContext()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var ambient = new AsyncLocal<string?> { Value = "caller" };
+        var originalCtx = new SynchronizationContext();
+        SynchronizationContext? priorCtx = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(originalCtx);
+        try
+        {
+            // 1. CSV async stream reader: sync-completing ReadAsync mutates AsyncLocal & SynchronizationContext.Current on chunk 1 & 2.
+            using var csvStream = new ContextMutatingReadStream(
+                ambient,
+                ["a,b\n1,2\n"u8.ToArray(), "3,4\n"u8.ToArray()]);
+            await using var csvReader = Csv.CreateAsyncStreamReader(csvStream, leaveOpen: true, bufferSize: 128);
+            while (await csvReader.MoveNextAsync(ct))
+            {
+                Assert.Equal("caller", ambient.Value);
+                Assert.Same(originalCtx, SynchronizationContext.Current);
+            }
+
+            Assert.Equal("caller", ambient.Value);
+            Assert.Same(originalCtx, SynchronizationContext.Current);
+
+            // 2. Fixed-width async stream reader: initial and steady-state refills mutate ambient context.
+            using var fwStream = new ContextMutatingReadStream(
+                ambient,
+                ["ALICE\n"u8.ToArray(), "BOB  \n"u8.ToArray(), "CAROL\n"u8.ToArray()]);
+            await using var fwReader = FixedWidth.CreateAsyncStreamReader(fwStream, leaveOpen: true, bufferSize: 128);
+            while (await fwReader.MoveNextAsync(ct))
+            {
+                Assert.Equal("caller", ambient.Value);
+                Assert.Same(originalCtx, SynchronizationContext.Current);
+            }
+
+            Assert.Equal("caller", ambient.Value);
+            Assert.Same(originalCtx, SynchronizationContext.Current);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(priorCtx);
+        }
+    }
+
+    private sealed class RearmingPostThrowSyncContext(
+        ManualResetEventSlim callbackAFired,
+        ManualResetEventSlim allowPostThrow,
+        ManualResetEventSlim postThrowExited) : SynchronizationContext
+    {
+        private int postCalls;
+
+        public override void Post(SendOrPostCallback d, object? state)
+        {
+            if (Interlocked.Increment(ref postCalls) == 1)
+            {
+                _ = Task.Run(() =>
+                {
+                    d(state);
+                    callbackAFired.Set();
+                });
+
+                try
+                {
+                    allowPostThrow.Wait(TimeSpan.FromSeconds(5));
+                    throw new InvalidOperationException("post-failed-after-callback");
+                }
+                finally
+                {
+                    postThrowExited.Set();
+                }
+            }
+
+            ThreadPool.QueueUserWorkItem(static tuple =>
+            {
+                var (cb, s) = ((SendOrPostCallback, object?))tuple;
+                cb(s);
+            }, (d, state), preferLocal: false);
+        }
+    }
+
+    private sealed class ContextMutatingReadStream(AsyncLocal<string?> ambient, byte[][] chunks) : Stream
+    {
+        private int chunkIndex;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            int idx = chunkIndex++;
+            ambient.Value = $"mutated-stream-{idx}";
+            SynchronizationContext.SetSynchronizationContext(new SynchronizationContext());
+            if (idx >= chunks.Length)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            chunks[idx].CopyTo(buffer);
+            return ValueTask.FromResult(chunks[idx].Length);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+    }
 }

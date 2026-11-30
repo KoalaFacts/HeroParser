@@ -212,7 +212,7 @@ public sealed class FixedWidthAsyncStreamingRecordTests
     public async Task CreateAsyncStreamReader_LiveLatin1Stream_RecordLengthTwoStartingWithNullBytes_DoesNotStall()
     {
         var ct = TestContext.Current.CancellationToken;
-        byte[] firstChunk = [0x00, 0x00];
+        byte[] firstChunk = [0x00, (byte)'A'];
         var allowSecondRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         await using var liveStream = new LiveChunkStream(firstChunk, allowSecondRead.Task);
         using var readTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -231,7 +231,7 @@ public sealed class FixedWidthAsyncStreamingRecordTests
             bool moved = await pendingMove;
             pendingMove = default;
             Assert.True(moved);
-            Assert.Equal("\0\0", reader.Current.RawRecord.ToString());
+            Assert.Equal("\0A", reader.Current.RawRecord.ToString());
             Assert.Equal(1, liveStream.ReadCount);
         }
         finally
@@ -248,6 +248,26 @@ public sealed class FixedWidthAsyncStreamingRecordTests
                     // Finish in-flight MoveNextAsync before async disposal runs.
                 }
             }
+        }
+
+        var utf32Be = new UTF32Encoding(bigEndian: true, byteOrderMark: false, throwOnInvalidCharacters: true);
+        byte[] utf32BePayload = [0x00, 0x00, 0xFE, 0xFF, .. utf32Be.GetBytes("AB")];
+        foreach (int chunkSize in new[] { 1, 2, 3, utf32BePayload.Length })
+        {
+            await using var chunkedStream = new ChunkedReadStream(utf32BePayload, chunkSize);
+            await using var utf32Reader = FixedWidth.CreateAsyncStreamReader(
+                chunkedStream,
+                new FixedWidthReadOptions { RecordLength = 1 },
+                Encoding.Latin1,
+                leaveOpen: true);
+
+            var rows = new List<string>();
+            while (await utf32Reader.MoveNextAsync(ct))
+            {
+                rows.Add(utf32Reader.Current.RawRecord.ToString());
+            }
+
+            Assert.Equal(["A", "B"], rows);
         }
     }
 

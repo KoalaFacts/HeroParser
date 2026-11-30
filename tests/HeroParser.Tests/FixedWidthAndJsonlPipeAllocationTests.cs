@@ -727,7 +727,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
             tail = next;
 
             var sequence = new ReadOnlySequence<byte>(head, 0, tail, tail.Memory.Length);
-            bool trusted = PipeMemoryTrust.IsTrusted(sequence, previousWindow, out long visited);
+            bool trusted = new PipeBufferWindow(sequence).IsTrustedMemory(previousWindow, out long visited);
             Assert.True(trusted);
             totalVisited += visited;
             previousWindow = sequence;
@@ -741,7 +741,7 @@ public class FixedWidthAndJsonlPipeAllocationTests
         tail.SetNext(untrustedTail);
 
         var untrustedSequence = new ReadOnlySequence<byte>(head, 0, untrustedTail, untrustedTail.Memory.Length);
-        Assert.False(PipeMemoryTrust.IsTrusted(untrustedSequence, previousWindow, out long untrustedVisited));
+        Assert.False(new PipeBufferWindow(untrustedSequence).IsTrustedMemory(previousWindow, out long untrustedVisited));
         Assert.True(untrustedVisited <= 2);
 
         // Verify full end-to-end AsyncLocal isolation across FixedWidth, CSV, and JSONL when an untrusted tail segment is appended.
@@ -841,5 +841,37 @@ public class FixedWidthAndJsonlPipeAllocationTests
         public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) { }
         public override void CancelPendingRead() { }
         public override void Complete(Exception? exception = null) { }
+    }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task CsvPipeSequenceReader_WithMaxInputSize_AllocatesZeroExtraBytesOverUnbounded()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] payload = Encoding.UTF8.GetBytes(string.Concat(Enumerable.Repeat("123,Alice,true\n", 64)));
+
+        // Warmup both modes so lazy JIT/statics do not skew thread allocation counts.
+        _ = await DrainAndMeasureBytesAsync(payload, maxInputSize: null, ct);
+        _ = await DrainAndMeasureBytesAsync(payload, maxInputSize: 64 * 1024, ct);
+
+        long unboundedBytes = await DrainAndMeasureBytesAsync(payload, maxInputSize: null, ct);
+        long boundedBytes = await DrainAndMeasureBytesAsync(payload, maxInputSize: 64 * 1024, ct);
+        Assert.Equal(unboundedBytes, boundedBytes);
+
+        static async Task<long> DrainAndMeasureBytesAsync(byte[] data, long? maxInputSize, CancellationToken token)
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync(data, token);
+            await pipe.Writer.CompleteAsync();
+
+            var options = new CsvReadOptions { MaxInputSize = maxInputSize };
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            await using var reader = Csv.CreatePipeSequenceReader(pipe.Reader, options);
+            while (await reader.MoveNextAsync(token))
+            {
+            }
+
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
     }
 }

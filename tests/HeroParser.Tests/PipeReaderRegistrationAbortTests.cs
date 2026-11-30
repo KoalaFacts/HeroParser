@@ -4803,4 +4803,174 @@ public class PipeReaderRegistrationAbortTests
             return false;
         }
     }
+
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task StreamReaders_DisposeWhilePollerInProbeWindow_WaitsForGetResultAndReturnsBuffers()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        FieldInfo? csvBufferField = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwCharBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("buffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        FieldInfo? fwByteBufferField = typeof(HeroParser.FixedWidths.Streaming.FixedWidthAsyncStreamReader)
+            .GetField("byteBuffer", BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(csvBufferField);
+        Assert.NotNull(fwCharBufferField);
+        Assert.NotNull(fwByteBufferField);
+
+        // 1. CsvAsyncStreamReader: repeat DisposeAsync() while poller holds HANDOFF_ABORT_PROBING must block until GetResult runs and buffers return.
+        {
+            using var stream = new ProbeWindowStream([]);
+            var csv = HeroParser.Csv.CreateAsyncStreamReader(stream, new CsvReadOptions(), leaveOpen: true);
+            await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+            await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            stream.CompleteWithProbePause();
+            Assert.True(stream.EnteredProbeWindow.Wait(TimeSpan.FromSeconds(5), ct));
+
+            Task disposeWhileProbing = Task.Run(() => csv.DisposeAsync().AsTask(), ct);
+            await Task.Delay(30, ct);
+            Assert.False(disposeWhileProbing.IsCompleted);
+            Assert.Equal(0, stream.GetResultCalls);
+
+            stream.ReleaseProbeAdvance();
+            await disposeWhileProbing.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.Equal(1, stream.GetResultCalls);
+            Assert.Null(csvBufferField.GetValue(csv));
+        }
+
+        // 2. FixedWidthAsyncStreamReader across RawByteReadSource ([]) and SteadyStateRefillSource ("ROW1\n"), both DisposeAsync() and sync Dispose().
+        foreach (byte[] firstChunk in new byte[][] { [], "ROW1\n"u8.ToArray() })
+        {
+            foreach (bool useAsyncDispose in new[] { true, false })
+            {
+                using var stream = new ProbeWindowStream(firstChunk);
+                var fw = FixedWidth.CreateAsyncStreamReader(stream, new FixedWidthReadOptions { HasHeaderRow = false }, Encoding.UTF8, leaveOpen: true);
+                if (firstChunk.Length > 0)
+                {
+                    Assert.True(await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                }
+
+                await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await fw.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+
+                await fw.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                stream.CompleteWithProbePause();
+                Assert.True(stream.EnteredProbeWindow.Wait(TimeSpan.FromSeconds(5), ct));
+
+                Task disposeWhileProbing = useAsyncDispose
+                    ? Task.Run(() => fw.DisposeAsync().AsTask(), ct)
+                    : Task.Run(fw.Dispose, ct);
+                await Task.Delay(30, ct);
+                Assert.False(disposeWhileProbing.IsCompleted);
+                Assert.Equal(0, stream.GetResultCalls);
+
+                stream.ReleaseProbeAdvance();
+                await disposeWhileProbing.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.Equal(1, stream.GetResultCalls);
+                Assert.Null(fwCharBufferField.GetValue(fw));
+                Assert.Null(fwByteBufferField.GetValue(fw));
+            }
+        }
+    }
+
+    private sealed class ProbeWindowStream(byte[] firstChunk) : Stream, IValueTaskSource<int>
+    {
+        private readonly ManualResetEventSlim allowProbeAdvance = new(false);
+        private ManualResetValueTaskSourceCore<int> core;
+        private int reads;
+        private int getResultCalls;
+        private int probeState;
+
+        public ManualResetEventSlim EnteredProbeWindow { get; } = new(false);
+        public int GetResultCalls => Volatile.Read(ref getResultCalls);
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1 && firstChunk.Length > 0)
+            {
+                firstChunk.CopyTo(buffer);
+                return ValueTask.FromResult(firstChunk.Length);
+            }
+
+            if ((firstChunk.Length == 0 && call == 1) || (firstChunk.Length > 0 && call == 2))
+            {
+                core.Reset();
+                return new ValueTask<int>(this, core.Version);
+            }
+
+            return ValueTask.FromResult(0);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+
+        public void CompleteWithProbePause()
+        {
+            Volatile.Write(ref probeState, 1);
+            core.SetResult(0);
+        }
+
+        public void ReleaseProbeAdvance() => allowProbeAdvance.Set();
+
+        public int GetResult(short token)
+        {
+            Interlocked.Increment(ref getResultCalls);
+            return core.GetResult(token);
+        }
+
+        public ValueTaskSourceStatus GetStatus(short token)
+        {
+            ValueTaskSourceStatus status = core.GetStatus(token);
+            if (status != ValueTaskSourceStatus.Pending &&
+                Volatile.Read(ref probeState) == 1 &&
+                Interlocked.CompareExchange(ref probeState, 2, 1) == 1)
+            {
+                return status;
+            }
+
+            if (Volatile.Read(ref probeState) == 2 &&
+                Interlocked.CompareExchange(ref probeState, 3, 2) == 2)
+            {
+                EnteredProbeWindow.Set();
+                _ = allowProbeAdvance.Wait(TimeSpan.FromSeconds(5));
+            }
+
+            return status;
+        }
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => throw new InvalidOperationException("reg-fault");
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                allowProbeAdvance.Set();
+                allowProbeAdvance.Dispose();
+                EnteredProbeWindow.Dispose();
+            }
+
+            base.Dispose(disposing);
+        }
+    }
 }

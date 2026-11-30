@@ -30,6 +30,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private const ushort FLAG_PREVIOUS_RECORD_ENDED_WITH_CR = 1 << 11;
     private const ushort FLAG_RETAINED_TRUSTED_TAIL = 1 << 12;
     private const ushort FLAG_PIPE_COMPLETED = 1 << 13;
+    private const ushort FLAG_UTF8_REPLACEMENT_FALLBACK = 1 << 14;
 
     private sealed class AuxState
     {
@@ -200,7 +201,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         byte[]? bom;
         if (encoding is null || ReferenceEquals(encoding, Encoding.UTF8))
         {
-            stateFlags |= FLAG_CONFIGURED_HAS_UTF8_PREAMBLE;
+            stateFlags |= FLAG_CONFIGURED_HAS_UTF8_PREAMBLE | FLAG_UTF8_REPLACEMENT_FALLBACK;
             bom = null;
         }
         else
@@ -216,7 +217,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         byte[]? commentPrefix = !options.RecordLength.HasValue
             && options.CommentCharacter is { } commentChar
             && ((commentChar > 0x7F && !isUtf8)
-                || (encoding is not null && (CanDecoderFallbackProduceComment(encoding, commentChar) || commentChar == '\uFFFD')))
+                || (encoding is not null && CanDecoderFallbackProduceComment(encoding, commentChar)))
             ? ResolveCommentPrefix(encoding!, commentChar, out decodeFallback)
             : null;
         bool validateDiscardedRows = encoding is not null
@@ -1235,19 +1236,16 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         bool switchedToUtf8Bom = Utf8BomDetected && !ConfiguredHasUtf8Preamble;
         if (switchedToUtf8Bom)
         {
-            if (new FixedWidthLineScanner().StartsWithComment(rowData, commentChar))
-            {
-                return true;
-            }
-
             return commentChar == '\uFFFD'
-                && !rowData.IsEmpty
-                && DecodeStartsWithComment(rowData, Encoding.UTF8.GetDecoder(), Encoding.UTF8.GetMaxCharCount(16), commentChar);
+                ? StartsWithUtf8ReplacementChar(rowData)
+                : new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
         }
 
         if (auxState is not { CommentPrefix: { } prefix } state)
         {
-            return new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
+            return (stateFlags & FLAG_UTF8_REPLACEMENT_FALLBACK) != 0 && commentChar == '\uFFFD'
+                ? StartsWithUtf8ReplacementChar(rowData)
+                : new FixedWidthLineScanner().StartsWithComment(rowData, commentChar);
         }
 
         if (prefix.Length > 0 && rowData.Length >= prefix.Length)
@@ -1289,6 +1287,26 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
         decoder.Reset();
         return DecodeStartsWithComment(rowData, decoder, maxChars, commentChar);
+    }
+
+    private static bool StartsWithUtf8ReplacementChar(ReadOnlySequence<byte> rowData)
+    {
+        if (rowData.IsEmpty)
+        {
+            return false;
+        }
+
+        ReadOnlySpan<byte> first = rowData.FirstSpan;
+        if (!first.IsEmpty && first[0] < 0x80)
+        {
+            return false;
+        }
+
+        int headLength = (int)Math.Min(rowData.Length, 4);
+        Span<byte> head = stackalloc byte[4];
+        rowData.Slice(0, headLength).CopyTo(head);
+        OperationStatus status = Rune.DecodeFromUtf8(head[..headLength], out Rune rune, out _);
+        return status != OperationStatus.Done || rune.Value == '\uFFFD';
     }
 
     private static bool DecodeStartsWithComment(ReadOnlySequence<byte> rowData, Decoder decoder, int maxChars, char commentChar)

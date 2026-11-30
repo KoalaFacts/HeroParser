@@ -767,38 +767,16 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         ArgumentNullException.ThrowIfNull(reader);
 
         bool readerOwnershipTransferred = false;
-        bool setupFaulted = false;
         try
         {
-            FixedWidthReadOptions options;
-            try
-            {
-                options = GetOptions();
-            }
-            catch
-            {
-                setupFaulted = true;
-                throw;
-            }
-
+            var options = GetOptions();
             if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
             {
-                Stream pipeStream;
-                try
-                {
-                    pipeStream = reader.AsStream(leaveOpen: true);
-                }
-                catch
-                {
-                    setupFaulted = true;
-                    throw;
-                }
-
-                await using var pipeStreamDisposal = pipeStream.ConfigureAwait(false);
-                readerOwnershipTransferred = true;
                 bool streamBodyFaulted = false;
                 try
                 {
+                    await using var pipeStream = reader.AsStream(leaveOpen: true);
+                    readerOwnershipTransferred = true;
                     await using var streamEnumerator = FromStreamAsync(pipeStream, cancellationToken)
                         .GetAsyncEnumerator(cancellationToken);
                     while (true)
@@ -824,23 +802,16 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
                 }
                 finally
                 {
-                    await CompletePipeOnExitAsync(reader, streamBodyFaulted).ConfigureAwait(false);
+                    if (readerOwnershipTransferred)
+                    {
+                        await CompletePipeOnExitAsync(reader, streamBodyFaulted).ConfigureAwait(false);
+                    }
                 }
 
                 yield break;
             }
 
-            FixedWidthPipeSequenceReader sequenceReader;
-            try
-            {
-                sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
-            }
-            catch
-            {
-                setupFaulted = true;
-                throw;
-            }
-
+            var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
             readerOwnershipTransferred = true;
             await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
 
@@ -895,7 +866,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         {
             if (!readerOwnershipTransferred)
             {
-                await CompletePipeOnExitAsync(reader, setupFaulted).ConfigureAwait(false);
+                await CompletePipeOnExitAsync(reader, suppressCleanupFailure: true).ConfigureAwait(false);
             }
         }
     }

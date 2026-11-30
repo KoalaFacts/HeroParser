@@ -2368,6 +2368,167 @@ public class FixedWidthPipeReaderParsingTests
             Assert.Equal("preamble-unavailable", ex.Message);
             Assert.Equal(1, dualFailPipe.CompleteCalls);
         }
+
+        // Part C: Latin1 + UTF-8 BOM + CommentCharacter = '\uFFFD' skips invalid UTF-8 comment rows without per-row Decoder allocation.
+        {
+            byte[] commentAndRows = [0xEF, 0xBB, 0xBF, 0x80, (byte)'x', (byte)'\n', (byte)'A', (byte)'B', (byte)'\n'];
+            var bomLatinPipe = new Pipe();
+            await bomLatinPipe.Writer.WriteAsync(commentAndRows, ct);
+            await bomLatinPipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var fffdRows = new List<string>();
+            await foreach (var row in FixedWidth.ReadFromPipeReaderAsync(
+                bomLatinPipe.Reader,
+                new FixedWidthReadOptions { HasHeaderRow = false, CommentCharacter = '\uFFFD' },
+                ct).WithCancellation(ct))
+            {
+                fffdRows.Add(Encoding.Latin1.GetString(row.RawRecord));
+            }
+
+            Assert.Equal(["AB"], fffdRows);
+
+            var bomLatinTypedPipe = new Pipe();
+            await bomLatinTypedPipe.Writer.WriteAsync(commentAndRows, ct);
+            await bomLatinTypedPipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var fffdTypedRows = new List<string?>();
+            await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                bomLatinTypedPipe.Reader,
+                new FixedWidthReadOptions { CommentCharacter = '\uFFFD' },
+                Encoding.Latin1,
+                cancellationToken: ct).WithCancellation(ct))
+            {
+                fffdTypedRows.Add(record.Name);
+            }
+
+            Assert.Equal(["AB"], fffdTypedRows);
+
+            byte[] asciiBatch = CreateBomAsciiRowsPayload(5_000);
+            _ = await MeasureBomCommentAllocAsync(asciiBatch[..303], '!', ct);
+            _ = await MeasureBomCommentAllocAsync(asciiBatch[..303], '\uFFFD', ct);
+
+            long baselineAlloc = await MeasureBomCommentAllocAsync(asciiBatch, '!', ct);
+            long fffdAlloc = await MeasureBomCommentAllocAsync(asciiBatch, '\uFFFD', ct);
+            Assert.InRange(fffdAlloc - baselineAlloc, -16_384, 16_384);
+        }
+
+        // Part D: Early break in UTF-16 stream fallback disposes AsStream adapter before calling PipeReader.CompleteAsync.
+        {
+            var utf16 = new UnicodeEncoding(bigEndian: false, byteOrderMark: false);
+            byte[] twoRows = utf16.GetBytes("Al\nBo\n");
+            var innerPipe = new Pipe();
+            await innerPipe.Writer.WriteAsync(twoRows, ct);
+            await innerPipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            var events = new List<string>();
+            var orderedPipe = new OrderTrackingAsStreamPipeReader(innerPipe.Reader, events);
+            await foreach (var record in FixedWidth.Read<GeneratedPipeNameRecord>()
+                .WithEncoding(utf16)
+                .FromPipeReaderAsync(orderedPipe, ct)
+                .WithCancellation(ct))
+            {
+                Assert.Equal("Al", record.Name);
+                break;
+            }
+
+            Assert.Equal(["stream-dispose-async", "pipe-complete-async"], events);
+        }
+
+        static byte[] CreateBomAsciiRowsPayload(int rowCount)
+        {
+            byte[] row = "AB\n"u8.ToArray();
+            byte[] buffer = new byte[3 + rowCount * row.Length];
+            buffer[0] = 0xEF;
+            buffer[1] = 0xBB;
+            buffer[2] = 0xBF;
+            for (int i = 0; i < rowCount; i++)
+            {
+                row.CopyTo(buffer, 3 + i * row.Length);
+            }
+
+            return buffer;
+        }
+
+        static async Task<long> MeasureBomCommentAllocAsync(byte[] bomPayload, char commentChar, CancellationToken token)
+        {
+            using var ms = new MemoryStream(bomPayload, writable: false);
+            var options = new FixedWidthReadOptions { CommentCharacter = commentChar };
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            int count = 0;
+            await foreach (var record in FixedWidth.DeserializeRecordsAsync<GeneratedPipeNameRecord>(
+                PipeReader.Create(ms),
+                options,
+                Encoding.Latin1,
+                cancellationToken: token).WithCancellation(token))
+            {
+                Assert.NotNull(record);
+                count++;
+            }
+
+            long after = GC.GetAllocatedBytesForCurrentThread();
+            Assert.True(count > 0);
+            return after - before;
+        }
+    }
+
+    private sealed class OrderTrackingAsStreamPipeReader(PipeReader inner, List<string> events) : PipeReader
+    {
+        public override Stream AsStream(bool leaveOpen = false)
+            => new OrderTrackingStream(inner.AsStream(leaveOpen), events);
+
+        public override void AdvanceTo(SequencePosition consumed) => inner.AdvanceTo(consumed);
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined) => inner.AdvanceTo(consumed, examined);
+        public override void CancelPendingRead() => inner.CancelPendingRead();
+
+        public override void Complete(Exception? exception = null)
+        {
+            events.Add("pipe-complete");
+            inner.Complete(exception);
+        }
+
+        public override ValueTask CompleteAsync(Exception? exception = null)
+        {
+            events.Add("pipe-complete-async");
+            return inner.CompleteAsync(exception);
+        }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+            => inner.ReadAsync(cancellationToken);
+
+        public override bool TryRead(out ReadResult result) => inner.TryRead(out result);
+
+        private sealed class OrderTrackingStream(Stream inner, List<string> events) : Stream
+        {
+            public override bool CanRead => inner.CanRead;
+            public override bool CanSeek => inner.CanSeek;
+            public override bool CanWrite => inner.CanWrite;
+            public override long Length => inner.Length;
+            public override long Position
+            {
+                get => inner.Position;
+                set => inner.Position = value;
+            }
+
+            public override void Flush() => inner.Flush();
+            public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+            public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+            public override void SetLength(long value) => inner.SetLength(value);
+            public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+                => inner.ReadAsync(buffer, cancellationToken);
+
+            protected override void Dispose(bool disposing)
+            {
+                events.Add("stream-dispose");
+                inner.Dispose();
+                base.Dispose(disposing);
+            }
+
+            public override ValueTask DisposeAsync()
+            {
+                events.Add("stream-dispose-async");
+                return inner.DisposeAsync();
+            }
+        }
     }
 
     private sealed class ThrowingAsStreamPipeReader(bool failAsStream, bool failComplete, PipeReader? inner = null) : PipeReader

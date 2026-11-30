@@ -496,20 +496,9 @@ public static partial class FixedWidth
         culture ??= CultureInfo.InvariantCulture;
 
         bool readerOwnershipTransferred = false;
-        bool setupFaulted = false;
         try
         {
-            FixedWidthPipeSequenceReader sequenceReader;
-            try
-            {
-                sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
-            }
-            catch
-            {
-                setupFaulted = true;
-                throw;
-            }
-
+            var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
             readerOwnershipTransferred = true;
             await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
             await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
@@ -527,7 +516,7 @@ public static partial class FixedWidth
         {
             if (!readerOwnershipTransferred)
             {
-                await CompletePipeOnExitAsync(reader, setupFaulted).ConfigureAwait(false);
+                await CompletePipeOnExitAsync(reader, suppressCleanupFailure: true).ConfigureAwait(false);
             }
         }
     }

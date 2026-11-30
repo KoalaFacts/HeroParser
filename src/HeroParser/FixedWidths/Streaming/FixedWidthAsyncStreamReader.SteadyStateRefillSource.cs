@@ -20,6 +20,8 @@ public sealed partial class FixedWidthAsyncStreamReader
         private const int HANDOFF_ABORTED = 10;
         private const int HANDOFF_CAP_FALLBACK = 11;
         private const int HANDOFF_ABORT_COMPLETING_DRAIN = 12;
+        private const int HANDOFF_ABORT_PROBING = 13;
+        private const int HANDOFF_ABORT_PROBING_NOTIFIED = 14;
 
         [ThreadStatic]
         private static CallbackOutcome threadCallbackOutcome;
@@ -133,20 +135,23 @@ public sealed partial class FixedWidthAsyncStreamReader
                     return false;
                 }
 
-                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DRAINING, HANDOFF_ABORT_DELAYED_DRAIN) != HANDOFF_ABORT_DELAYED_DRAIN)
+                if (Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_PROBING, HANDOFF_ABORT_DELAYED_DRAIN) != HANDOFF_ABORT_DELAYED_DRAIN)
                 {
                     continue;
                 }
 
+                Volatile.Write(ref drainThreadId, Environment.CurrentManagedThreadId);
                 while (!readAwaiter.IsCompleted)
                 {
-                    int previous = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_DRAINING);
-                    if (previous == HANDOFF_ABORT_DRAINING)
+                    Volatile.Write(ref drainThreadId, 0);
+                    int previous = Interlocked.CompareExchange(ref handoffState, HANDOFF_ABORT_DELAYED_DRAIN, HANDOFF_ABORT_PROBING);
+                    if (previous == HANDOFF_ABORT_PROBING)
                     {
                         return false;
                     }
 
-                    Volatile.Write(ref handoffState, HANDOFF_ABORT_DRAINING);
+                    Volatile.Write(ref drainThreadId, Environment.CurrentManagedThreadId);
+                    Volatile.Write(ref handoffState, HANDOFF_ABORT_PROBING);
                 }
 
                 DrainCompletedAwaiter();
@@ -156,16 +161,16 @@ public sealed partial class FixedWidthAsyncStreamReader
 
         public void DrainOrWaitCompletedAbandonedRead()
         {
-            _ = TryDrainAbandonedRead();
-            if (Volatile.Read(ref handoffState) != HANDOFF_ABORT_COMPLETING_DRAIN ||
-                Volatile.Read(ref drainThreadId) == Environment.CurrentManagedThreadId)
-            {
-                return;
-            }
-
             SpinWait spinner = default;
-            while (Volatile.Read(ref handoffState) == HANDOFF_ABORT_COMPLETING_DRAIN)
+            while (true)
             {
+                _ = TryDrainAbandonedRead();
+                int state = Volatile.Read(ref handoffState);
+                if (state is not (HANDOFF_ABORT_PROBING or HANDOFF_ABORT_PROBING_NOTIFIED or HANDOFF_ABORT_COMPLETING_DRAIN))
+                {
+                    return;
+                }
+
                 if (Volatile.Read(ref drainThreadId) == Environment.CurrentManagedThreadId)
                 {
                     return;
@@ -370,18 +375,33 @@ public sealed partial class FixedWidthAsyncStreamReader
             outcome = default;
 
             int initialState = Interlocked.CompareExchange(ref handoffState, HANDOFF_CALLBACK_ACTIVE, HANDOFF_REGISTERING);
-            while (initialState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_DELAYED_DRAIN)
+            while (initialState is HANDOFF_ABORT_DRAINING or HANDOFF_ABORT_PROBING or HANDOFF_ABORT_DELAYED_DRAIN)
             {
                 if (initialState == HANDOFF_ABORT_DRAINING)
                 {
-                    initialState = Interlocked.CompareExchange(
+                    int prev = Interlocked.CompareExchange(
                         ref handoffState,
                         HANDOFF_ABORT_DRAINING_NOTIFIED,
                         HANDOFF_ABORT_DRAINING);
-                    if (initialState == HANDOFF_ABORT_DRAINING)
+                    if (prev == HANDOFF_ABORT_DRAINING)
                     {
                         return;
                     }
+
+                    initialState = prev;
+                }
+                else if (initialState == HANDOFF_ABORT_PROBING)
+                {
+                    int prev = Interlocked.CompareExchange(
+                        ref handoffState,
+                        HANDOFF_ABORT_PROBING_NOTIFIED,
+                        HANDOFF_ABORT_PROBING);
+                    if (prev == HANDOFF_ABORT_PROBING)
+                    {
+                        return;
+                    }
+
+                    initialState = prev;
                 }
                 else
                 {

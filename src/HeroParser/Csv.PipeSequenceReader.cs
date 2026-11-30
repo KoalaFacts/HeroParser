@@ -330,7 +330,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     {
         public PipePendingRead<CsvPipeSequenceReader>? PendingRead;
         public PipePendingRead<CsvPipeSequenceReader>? AbandonedPendingRead;
-        public SequencePosition UnadvancedPosition;
+        public SequencePosition UnadvancedConsumed;
+        public SequencePosition UnadvancedExamined;
         public byte[]? UntrustedRowBuffer;
         public bool HasUnadvancedRead;
         public bool HasDeferredResult;
@@ -528,56 +529,83 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             return ValueTask.FromException<bool>(
                 new NotSupportedException($"Concurrent MoveNextAsync calls on {nameof(CsvPipeSequenceReader)} are not supported."));
 
-        bool handedOffToSlow = false;
-        try
+        // Invalidate the borrowed row at the start of every advance attempt,
+        // including a call with an already-canceled token.
+        HasCurrent = false;
+        CurrentFromBatch = false;
+
+        if (cancellationToken.IsCancellationRequested)
         {
-            // Invalidate the borrowed row at the start of every advance attempt,
-            // including a call with an already-canceled token.
-            HasCurrent = false;
-            CurrentFromBatch = false;
+            Volatile.Write(ref lifecycleState, STATE_IDLE);
+            return ValueTask.FromCanceled<bool>(cancellationToken);
+        }
 
-            if (cancellationToken.IsCancellationRequested)
-                return ValueTask.FromCanceled<bool>(cancellationToken);
+        if (auxState is { HasDeferredResult: true } cold)
+        {
+            cold.HasDeferredResult = false;
+            bool result = cold.DeferredResult;
+            HasCurrent = result;
+            CurrentFromBatch = result && cold.DeferredFromBatch;
+            cold.DeferredFromBatch = false;
+            Volatile.Write(ref lifecycleState, STATE_IDLE);
+            return ValueTask.FromResult(result);
+        }
 
-            if (auxState is { HasDeferredResult: true } cold)
+        if (cursor is not null)
+        {
+            while (cursor.TryTake(out var batchRow))
             {
-                cold.HasDeferredResult = false;
-                if (cold.DeferredResult)
+                if ((options.MaxRowSize is { } maxRowSize && batchRow.Length > maxRowSize) ||
+                    rowNumber >= options.MaxRowCount)
                 {
-                    HasCurrent = true;
-                    CurrentFromBatch = cold.DeferredFromBatch;
-                    cold.DeferredFromBatch = false;
+                    return MoveNextFastLimitExceeded(batchRow);
+                }
+
+                if (EmitBatchRowFast(batchRow))
+                {
+                    Volatile.Write(ref lifecycleState, STATE_IDLE);
                     return ValueTask.FromResult(true);
                 }
-
-                cold.DeferredFromBatch = false;
-                return ValueTask.FromResult(false);
             }
+        }
 
-            if (cursor is not null)
-            {
-                try
-                {
-                    while (cursor.TryTake(out var batchRow))
-                    {
-                        if (EmitBatchRow(batchRow))
-                            return ValueTask.FromResult(true);
-                    }
-                }
-                catch (CsvException ex)
-                {
-                    return ValueTask.FromException<bool>(ex);
-                }
-            }
+        return MoveNextSlow(cancellationToken);
+    }
 
-            handedOffToSlow = true;
-            return MoveNextSlow(cancellationToken);
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<bool> MoveNextFastLimitExceeded(CsvBatchRow batchRow)
+    {
+        try
+        {
+            _ = EmitBatchRow(batchRow);
+            return ValueTask.FromResult(false);
+        }
+        catch (CsvException ex)
+        {
+            return ValueTask.FromException<bool>(ex);
         }
         finally
         {
-            if (!handedOffToSlow)
-                Volatile.Write(ref lifecycleState, STATE_IDLE);
+            Volatile.Write(ref lifecycleState, STATE_IDLE);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool EmitBatchRowFast(CsvBatchRow batchRow)
+    {
+        rowNumber++;
+        if (remainingSkipRows > 0)
+        {
+            remainingSkipRows--;
+            return false;
+        }
+
+        CurrentFromBatch = true;
+        currentBatchRow = batchRow;
+        currentRowNumber = rowNumber;
+        currentSourceLineNumber = TrackLineNumbers ? batchRow.SourceLine : rowNumber;
+        HasCurrent = true;
+        return true;
     }
 
     private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken)
@@ -627,15 +655,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                         throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
                     }
 
-                    if (auxState is { HasUnadvancedRead: true } unadvanced)
-                    {
-                        SequencePosition pos = unadvanced.UnadvancedPosition;
-                        reader.AdvanceTo(pos, pos);
-                        unadvanced.HasUnadvancedRead = false;
-                        unadvanced.UnadvancedPosition = default;
-                    }
-
-                    ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
+                    ValueTask<ReadResult> readTask = ReplayUnadvancedOrReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
                         AuxState state = auxState ??= new AuxState();
@@ -760,7 +780,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         bool bomHandled = BomProcessed;
         if (!Csv.TryProcessUtf8Bom(ref readBuffer, result.IsCompleted, ref bomHandled))
         {
-            reader.AdvanceTo(readBuffer.Start, readBuffer.End);
+            AdvanceOrRetainUnadvancedRead(readBuffer.Start, readBuffer.End);
             return;
         }
 
@@ -1164,7 +1184,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     /// the cursor's <c>ends</c> array directly without copying bytes or packing headers.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool TryMoveNextBorrowedRow(out CsvPipeRow row)
+    internal bool TryMoveNextBorrowedRowFast(out CsvPipeRow row, out CsvException? limitError)
     {
         if (Volatile.Read(ref lifecycleState) != STATE_DISPOSED &&
             BufferedIsTrustedMemory &&
@@ -1176,11 +1196,15 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
 
             while (cursor.TryTake(out var batchRow))
             {
-                Csv.EnsureRowSize(batchRow.Length, options.MaxRowSize);
+                if ((options.MaxRowSize is { } maxRowSize && batchRow.Length > maxRowSize) ||
+                    rowNumber >= options.MaxRowCount)
+                {
+                    limitError = CreateBatchLimitError(batchRow.Length);
+                    row = default;
+                    return false;
+                }
 
                 rowNumber++;
-                Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
-
                 if (remainingSkipRows > 0)
                 {
                     remainingSkipRows--;
@@ -1199,12 +1223,30 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     EnableQuotes,
                     quote,
                     escape);
+                limitError = null;
                 return true;
             }
         }
 
+        limitError = null;
         row = default;
         return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private CsvException CreateBatchLimitError(int rowLength)
+    {
+        try
+        {
+            Csv.EnsureRowSize(rowLength, options.MaxRowSize);
+            rowNumber++;
+            Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
+            throw new InvalidOperationException("Unreachable: expected CSV limit validation failure.");
+        }
+        catch (CsvException ex)
+        {
+            return ex;
+        }
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -1528,12 +1570,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             }
             else if (auxState is { HasUnadvancedRead: true } unadvanced)
             {
-                SequencePosition pos = unadvanced.UnadvancedPosition;
+                SequencePosition consumed = unadvanced.UnadvancedConsumed;
                 unadvanced.HasUnadvancedRead = false;
-                unadvanced.UnadvancedPosition = default;
+                unadvanced.UnadvancedConsumed = default;
+                unadvanced.UnadvancedExamined = default;
                 try
                 {
-                    reader.AdvanceTo(pos, pos);
+                    reader.AdvanceTo(consumed, consumed);
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
@@ -1803,6 +1846,70 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
+    private ValueTask<ReadResult> ReplayUnadvancedOrReadAsync(CancellationToken cancellationToken)
+    {
+        if (auxState is not { HasUnadvancedRead: true } unadvanced)
+        {
+            return reader.ReadAsync(cancellationToken);
+        }
+
+        SequencePosition consumed = unadvanced.UnadvancedConsumed;
+        SequencePosition examined = unadvanced.UnadvancedExamined;
+        unadvanced.HasUnadvancedRead = false;
+        unadvanced.UnadvancedConsumed = default;
+        unadvanced.UnadvancedExamined = default;
+
+        Exception? replayAdvanceError = null;
+        try
+        {
+            reader.AdvanceTo(consumed, examined);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            replayAdvanceError = ex;
+        }
+
+        if (replayAdvanceError is null)
+        {
+            return reader.ReadAsync(cancellationToken);
+        }
+
+        try
+        {
+            ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
+            if (readTask.IsFaulted)
+            {
+                _ = readTask.GetAwaiter().GetResult();
+            }
+
+            return readTask;
+        }
+        catch (InvalidOperationException)
+        {
+            unadvanced.HasUnadvancedRead = true;
+            unadvanced.UnadvancedConsumed = consumed;
+            unadvanced.UnadvancedExamined = examined;
+            ExceptionDispatchInfo.Capture(replayAdvanceError).Throw();
+            throw;
+        }
+    }
+
+    private void AdvanceOrRetainUnadvancedRead(SequencePosition consumed, SequencePosition examined)
+    {
+        try
+        {
+            reader.AdvanceTo(consumed, examined);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            AuxState state = auxState ??= new AuxState();
+            state.HasUnadvancedRead = true;
+            state.UnadvancedConsumed = consumed;
+            state.UnadvancedExamined = examined;
+            throw;
+        }
+    }
+
     private void ReleaseOrRetainUnadvancedRead(SequencePosition position)
     {
         try
@@ -1813,7 +1920,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         {
             AuxState state = auxState ??= new AuxState();
             state.HasUnadvancedRead = true;
-            state.UnadvancedPosition = position;
+            state.UnadvancedConsumed = position;
+            state.UnadvancedExamined = position;
         }
     }
 
@@ -1848,10 +1956,14 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         {
             reader.AdvanceTo(consumed, examined);
         }
-        catch
+        catch (Exception ex) when (ex is not StackOverflowException)
         {
             RetainedTrustedTail = false;
             bufferedData = default;
+            AuxState state = auxState ??= new AuxState();
+            state.HasUnadvancedRead = true;
+            state.UnadvancedConsumed = consumed;
+            state.UnadvancedExamined = examined;
             throw;
         }
     }

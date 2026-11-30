@@ -49,7 +49,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         public long BomSegmentsVisited;
         public PipePendingRead<FixedWidthPipeSequenceReader>? PendingRead;
         public PipePendingRead<FixedWidthPipeSequenceReader>? AbandonedPendingRead;
-        public SequencePosition UnadvancedPosition;
+        public SequencePosition UnadvancedConsumed;
+        public SequencePosition UnadvancedExamined;
         public bool HasUnadvancedRead;
         public bool HasDeferredResult;
         public bool DeferredResult;
@@ -714,15 +715,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                         throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
                     }
 
-                    if (auxState is { HasUnadvancedRead: true } unadvanced)
-                    {
-                        SequencePosition pos = unadvanced.UnadvancedPosition;
-                        reader.AdvanceTo(pos, pos);
-                        unadvanced.HasUnadvancedRead = false;
-                        unadvanced.UnadvancedPosition = default;
-                    }
-
-                    ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
+                    ValueTask<ReadResult> readTask = ReplayUnadvancedOrReadAsync(cancellationToken);
                     if (!readTask.IsCompleted)
                     {
                         AuxState state = auxState ??= new AuxState();
@@ -855,8 +848,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 out bool customBomMatched);
             if (!finishedCustomCheck)
             {
-                reader.AdvanceTo(buffer.Start, buffer.End);
                 previousUnreadBytes = buffer.Length;
+                AdvanceOrRetainUnadvancedRead(buffer.Start, buffer.End);
                 return;
             }
 
@@ -873,8 +866,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             BomProcessed = bomHandled;
             if (!processResult)
             {
-                reader.AdvanceTo(buffer.Start, buffer.End);
                 previousUnreadBytes = buffer.Length;
+                AdvanceOrRetainUnadvancedRead(buffer.Start, buffer.End);
                 return;
             }
 
@@ -1561,12 +1554,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             }
             else if (auxState is { HasUnadvancedRead: true } unadvanced)
             {
-                SequencePosition pos = unadvanced.UnadvancedPosition;
+                SequencePosition consumed = unadvanced.UnadvancedConsumed;
                 unadvanced.HasUnadvancedRead = false;
-                unadvanced.UnadvancedPosition = default;
+                unadvanced.UnadvancedConsumed = default;
+                unadvanced.UnadvancedExamined = default;
                 try
                 {
-                    reader.AdvanceTo(pos, pos);
+                    reader.AdvanceTo(consumed, consumed);
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
@@ -1815,6 +1809,72 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
     }
 
+    private ValueTask<ReadResult> ReplayUnadvancedOrReadAsync(CancellationToken cancellationToken)
+    {
+        if (auxState is not { HasUnadvancedRead: true } unadvanced)
+        {
+            return reader.ReadAsync(cancellationToken);
+        }
+
+        SequencePosition consumed = unadvanced.UnadvancedConsumed;
+        SequencePosition examined = unadvanced.UnadvancedExamined;
+        unadvanced.HasUnadvancedRead = false;
+        unadvanced.UnadvancedConsumed = default;
+        unadvanced.UnadvancedExamined = default;
+
+        Exception? replayAdvanceError = null;
+        try
+        {
+            reader.AdvanceTo(consumed, examined);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            replayAdvanceError = ex;
+        }
+
+        if (replayAdvanceError is null)
+        {
+            return reader.ReadAsync(cancellationToken);
+        }
+
+        try
+        {
+            ValueTask<ReadResult> readTask = reader.ReadAsync(cancellationToken);
+            if (readTask.IsFaulted)
+            {
+                _ = readTask.GetAwaiter().GetResult();
+            }
+
+            return readTask;
+        }
+        catch (InvalidOperationException)
+        {
+            unadvanced.HasUnadvancedRead = true;
+            unadvanced.UnadvancedConsumed = consumed;
+            unadvanced.UnadvancedExamined = examined;
+            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
+            ExceptionDispatchInfo.Capture(replayAdvanceError).Throw();
+            throw;
+        }
+    }
+
+    private void AdvanceOrRetainUnadvancedRead(SequencePosition consumed, SequencePosition examined)
+    {
+        try
+        {
+            reader.AdvanceTo(consumed, examined);
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            AuxState state = auxState ??= new AuxState();
+            state.HasUnadvancedRead = true;
+            state.UnadvancedConsumed = consumed;
+            state.UnadvancedExamined = examined;
+            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
+            throw;
+        }
+    }
+
     private void ReleaseOrRetainUnadvancedRead(SequencePosition position)
     {
         try
@@ -1825,7 +1885,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         {
             AuxState state = auxState ??= new AuxState();
             state.HasUnadvancedRead = true;
-            state.UnadvancedPosition = position;
+            state.UnadvancedConsumed = position;
+            state.UnadvancedExamined = position;
         }
     }
 
@@ -1855,10 +1916,15 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         {
             reader.AdvanceTo(consumed, examined);
         }
-        catch
+        catch (Exception ex) when (ex is not StackOverflowException)
         {
             RetainedTrustedTail = false;
             bufferedData = default;
+            AuxState state = auxState ??= new AuxState();
+            state.HasUnadvancedRead = true;
+            state.UnadvancedConsumed = consumed;
+            state.UnadvancedExamined = examined;
+            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
             throw;
         }
     }

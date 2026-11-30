@@ -13,7 +13,6 @@ using Xunit;
 namespace HeroParser.Tests;
 
 /// <summary>
-/// <summary>
 /// ExecutionContext, SynchronizationContext, inline scheduling, and MemoryManager isolation tests for <see cref="PipeReader"/> pipelines.
 /// </summary>
 public class PipeReaderContextAndSchedulingTests
@@ -1052,7 +1051,7 @@ public class PipeReaderContextAndSchedulingTests
                 return;
             }
 
-            int stackLines = Environment.StackTrace.Split('\n').Length;
+            int stackLines = new System.Diagnostics.StackTrace(fNeedFileInfo: false).FrameCount;
             if (baseStackLines < 0)
             {
                 baseStackLines = stackLines;

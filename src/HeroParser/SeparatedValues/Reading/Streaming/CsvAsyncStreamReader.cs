@@ -200,52 +200,107 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         if (Interlocked.CompareExchange(ref leaseState, 1, 0) != 0)
             return MoveNextSlow(cancellationToken, leaseAcquired: false);
 
-        bool handedOff = false;
+        // Current borrows pooled buffers; it expires on every advance attempt,
+        // including a pre-canceled read that leaves buffered rows available to retry.
+        HasCurrent = false;
+
+        if (cancellationToken.IsCancellationRequested || (options.MaxInputSize is not null && BytesRead > options.MaxInputSize.Value))
+            return MoveNextFastCanceledOrSized(cancellationToken);
+
+        if (cursor is not null)
+        {
+            while (cursor.TryTake(out var pendingRow))
+            {
+                if (pendingRow.Length > maxRowSize || rowCount >= options.MaxRowCount)
+                    return MoveNextFastBatchLimitExceeded(pendingRow);
+
+                rowCount++;
+                if (remainingSkipRows > 0)
+                {
+                    remainingSkipRows--;
+                    continue;
+                }
+
+                CurrentFromBatch = true;
+                currentBatchRow = pendingRow;
+                currentRowNumber = rowCount;
+                currentSourceLineNumber = TrackLineNumbers ? pendingRow.SourceLine : rowCount;
+                byte[]? currentBuffer = buffer;
+                if (currentBuffer is null || (Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
+                    return MoveNextFastDisposed();
+
+                int rowEnd = cursor.WindowBase + pendingRow.RowEnd;
+                CurrentHadLineEnding = rowEnd < length && currentBuffer[rowEnd] is ((byte)'\r' or (byte)'\n');
+                HasCurrent = true;
+
+                if (Interlocked.CompareExchange(ref leaseState, 0, 1) != 1)
+                    return MoveNextFastCompleteConcurrentDispose();
+
+                return ValueTask.FromResult(true);
+            }
+        }
+
+        return MoveNextSlow(cancellationToken, leaseAcquired: true);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<bool> MoveNextFastCanceledOrSized(CancellationToken cancellationToken)
+    {
         try
         {
-            // Current borrows pooled buffers; it expires on every advance attempt,
-            // including a pre-canceled read that leaves buffered rows available to retry.
-            HasCurrent = false;
-
             if (cancellationToken.IsCancellationRequested)
                 return ValueTask.FromCanceled<bool>(cancellationToken);
 
-            if (options.MaxInputSize is not null && BytesRead > options.MaxInputSize.Value)
-            {
-                try
-                {
-                    options.ValidateInputSize(BytesRead);
-                }
-                catch (CsvException ex)
-                {
-                    return ValueTask.FromException<bool>(ex);
-                }
-            }
-
-            if (cursor is not null)
-            {
-                try
-                {
-                    while (cursor.TryTake(out var pendingRow))
-                    {
-                        if (EmitBatchRow(pendingRow))
-                            return ValueTask.FromResult(true);
-                    }
-                }
-                catch (Exception ex) when (ex is CsvException or ObjectDisposedException)
-                {
-                    return ValueTask.FromException<bool>(ex);
-                }
-            }
-
-            handedOff = true;
-            return MoveNextSlow(cancellationToken, leaseAcquired: true);
+            options.ValidateInputSize(BytesRead);
+            return ValueTask.FromResult(false);
+        }
+        catch (CsvException ex)
+        {
+            return ValueTask.FromException<bool>(ex);
         }
         finally
         {
-            if (!handedOff)
-                ExitActiveOperation();
+            ExitActiveOperation();
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<bool> MoveNextFastBatchLimitExceeded(CsvBatchRow pendingRow)
+    {
+        try
+        {
+            _ = EmitBatchRow(pendingRow);
+            return ValueTask.FromResult(false);
+        }
+        catch (Exception ex) when (ex is CsvException or ObjectDisposedException)
+        {
+            return ValueTask.FromException<bool>(ex);
+        }
+        finally
+        {
+            ExitActiveOperation();
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<bool> MoveNextFastDisposed()
+    {
+        HasCurrent = false;
+        ExitActiveOperation();
+        return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(CsvAsyncStreamReader)));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ValueTask<bool> MoveNextFastCompleteConcurrentDispose()
+    {
+        ExitActiveOperation();
+        if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
+        {
+            HasCurrent = false;
+            return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(CsvAsyncStreamReader)));
+        }
+
+        return ValueTask.FromResult(true);
     }
 
     private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken, bool leaseAcquired)
@@ -703,7 +758,7 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             return true;
         }
 
-        pendingRead = OperatingSystem.IsWindows() && stream is FileStream
+        pendingRead = OperatingSystem.IsWindows() && stream.GetType() == typeof(FileStream)
             ? BridgePendingFileStreamReadAsync(readTask)
             : readTask;
         return false;
@@ -719,6 +774,26 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
         };
         stateMachine.Builder.Start(ref stateMachine);
         return stateMachine.Builder.Task;
+    }
+
+    private struct CapturingReadAwaiter(ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter inner) : ICriticalNotifyCompletion
+    {
+        public readonly ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter Inner = inner;
+        public Exception? Error;
+
+        public void OnCompleted(Action continuation) => UnsafeOnCompleted(continuation);
+
+        public void UnsafeOnCompleted(Action continuation)
+        {
+            try
+            {
+                Inner.UnsafeOnCompleted(continuation);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                Error = ex;
+            }
+        }
     }
 
     private struct PooledReadBridgeStateMachine : IAsyncStateMachine
@@ -739,7 +814,15 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
                     if (!awaiter.IsCompleted)
                     {
                         State = 0;
-                        Builder.AwaitUnsafeOnCompleted(ref awaiter, ref this);
+                        var capturing = new CapturingReadAwaiter(awaiter);
+                        Builder.AwaitUnsafeOnCompleted(ref capturing, ref this);
+                        if (capturing.Error is { } regError && !Builder.Task.IsCompleted)
+                        {
+                            State = -2;
+                            Awaiter = default;
+                            Builder.SetException(regError);
+                        }
+
                         return;
                     }
 

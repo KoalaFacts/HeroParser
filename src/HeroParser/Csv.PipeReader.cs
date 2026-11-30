@@ -139,48 +139,36 @@ internal sealed class CsvPipeRowAsyncEnumerable(
                     new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
             }
 
-            bool handedOff = false;
-            try
+            Current = default;
+
+            if (completed)
             {
-                Current = default;
-
-                if (completed)
-                {
-                    return ValueTask.FromResult(false);
-                }
-
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return ValueTask.FromCanceled<bool>(cancellationToken);
-                }
-
-                if (!pendingCurrentMaterialization && sequenceReader is { } sr)
-                {
-                    try
-                    {
-                        if (sr.TryMoveNextBorrowedRow(out var fastRow))
-                        {
-                            Current = fastRow;
-                            return ValueTask.FromResult(true);
-                        }
-                    }
-                    catch (CsvException ex)
-                    {
-                        handedOff = true;
-                        return DisposeAndRethrowAsync(ex);
-                    }
-                }
-
-                handedOff = true;
-                return MoveNextSlow();
+                Volatile.Write(ref lifecycleState, STATE_IDLE);
+                return ValueTask.FromResult(false);
             }
-            finally
+
+            if (cancellationToken.IsCancellationRequested)
             {
-                if (!handedOff)
+                Volatile.Write(ref lifecycleState, STATE_IDLE);
+                return ValueTask.FromCanceled<bool>(cancellationToken);
+            }
+
+            if (!pendingCurrentMaterialization && sequenceReader is { } sr)
+            {
+                if (sr.TryMoveNextBorrowedRowFast(out var fastRow, out CsvException? limitError))
                 {
+                    Current = fastRow;
                     Volatile.Write(ref lifecycleState, STATE_IDLE);
+                    return ValueTask.FromResult(true);
+                }
+
+                if (limitError is not null)
+                {
+                    return DisposeAndRethrowAsync(limitError);
                 }
             }
+
+            return MoveNextSlow();
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]

@@ -6,6 +6,7 @@ using HeroParser.FixedWidths.Records;
 using HeroParser.FixedWidths.Records.Binding;
 using HeroParser.FixedWidths.Streaming;
 using HeroParser.Internal;
+using HeroParser.SeparatedValues.Reading.Shared;
 
 namespace HeroParser;
 
@@ -513,7 +514,8 @@ public static partial class FixedWidth
     /// <returns>An async enumerable of deserialized records.</returns>
     /// <remarks>
     /// This method streams records directly from <see cref="System.IO.Pipelines"/> sources without buffering
-    /// the entire payload in memory. Record framing on this path follows <see cref="ReadFromPipeReaderAsync(PipeReader, HeroParser.FixedWidths.FixedWidthReadOptions?, CancellationToken)"/>.
+    /// the entire payload in memory. Line-delimited inputs decode record boundaries using <paramref name="encoding"/>,
+    /// while fixed-length inputs frame records by byte count after optional preamble stripping.
     /// </remarks>
     public static async IAsyncEnumerable<T> DeserializeRecordsAsync<T>(
         PipeReader reader,
@@ -532,6 +534,58 @@ public static partial class FixedWidth
         bool readerOwnershipTransferred = false;
         try
         {
+            if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
+            {
+                var cleanupScope = new PipeStreamCleanupScope(reader);
+                await using var cleanupScopeDisposal = cleanupScope.ConfigureAwait(false);
+                await PipeAbandonedReadRegistry.WaitOrThrowBeforeReadAsync(reader, cancellationToken).ConfigureAwait(false);
+                Stream pipeStream = cleanupScope.Open();
+                readerOwnershipTransferred = true;
+                IAsyncEnumerator<T> streamEnumerator;
+                try
+                {
+                    streamEnumerator = DeserializeRecordsAsync<T>(
+                        pipeStream,
+                        options,
+                        encoding,
+                        culture,
+                        onError,
+                        leaveOpen: false,
+                        cancellationToken).GetAsyncEnumerator(cancellationToken);
+                }
+                catch
+                {
+                    cleanupScope.PrimaryFaulted = true;
+                    throw;
+                }
+
+                await using (streamEnumerator.ConfigureAwait(false))
+                {
+                    while (true)
+                    {
+                        bool hasNext;
+                        try
+                        {
+                            hasNext = await streamEnumerator.MoveNextAsync().ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            cleanupScope.PrimaryFaulted = true;
+                            throw;
+                        }
+
+                        if (!hasNext)
+                        {
+                            break;
+                        }
+
+                        yield return streamEnumerator.Current;
+                    }
+                }
+
+                yield break;
+            }
+
             var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
             readerOwnershipTransferred = true;
             await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
@@ -570,6 +624,27 @@ public static partial class FixedWidth
             {
                 await CompletePipeOnExitAsync(reader, suppressCleanupFailure: true).ConfigureAwait(false);
             }
+        }
+    }
+
+    internal static bool IsAsciiNewlineCompatible(Encoding encoding)
+    {
+        if (Utf8SpanParser.IsUtf8Encoding(encoding) || encoding == Encoding.ASCII || encoding == Encoding.Latin1)
+        {
+            return true;
+        }
+
+        try
+        {
+            Span<byte> lf = stackalloc byte[4];
+            Span<byte> cr = stackalloc byte[4];
+            return encoding.GetMaxByteCount(1) <= 4
+                && encoding.GetBytes("\n".AsSpan(), lf) == 1 && lf[0] == (byte)'\n'
+                && encoding.GetBytes("\r".AsSpan(), cr) == 1 && cr[0] == (byte)'\r';
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            return false;
         }
     }
 

@@ -45,7 +45,7 @@ internal sealed class CountingReadStream(Stream inner, FixedWidthReadOptions opt
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
         => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-    internal bool IsWindowsFileStream => OperatingSystem.IsWindows() && inner is FileStream;
+    internal bool IsWindowsFileStream => OperatingSystem.IsWindows() && inner.GetType() == typeof(FileStream);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal ValueTask<int> ReadInnerAsync(Memory<byte> buffer, CancellationToken cancellationToken)
@@ -61,6 +61,26 @@ internal sealed class CountingReadStream(Stream inner, FixedWidthReadOptions opt
         };
         stateMachine.Builder.Start(ref stateMachine);
         return stateMachine.Builder.Task;
+    }
+
+    private struct CapturingReadAwaiter(ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter inner) : ICriticalNotifyCompletion
+    {
+        public readonly ConfiguredValueTaskAwaitable<int>.ConfiguredValueTaskAwaiter Inner = inner;
+        public Exception? Error;
+
+        public void OnCompleted(Action continuation) => UnsafeOnCompleted(continuation);
+
+        public void UnsafeOnCompleted(Action continuation)
+        {
+            try
+            {
+                Inner.UnsafeOnCompleted(continuation);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                Error = ex;
+            }
+        }
     }
 
     private struct PooledReadBridgeStateMachine : IAsyncStateMachine
@@ -81,7 +101,15 @@ internal sealed class CountingReadStream(Stream inner, FixedWidthReadOptions opt
                     if (!awaiter.IsCompleted)
                     {
                         State = 0;
-                        Builder.AwaitUnsafeOnCompleted(ref awaiter, ref this);
+                        var capturing = new CapturingReadAwaiter(awaiter);
+                        Builder.AwaitUnsafeOnCompleted(ref capturing, ref this);
+                        if (capturing.Error is { } regError && !Builder.Task.IsCompleted)
+                        {
+                            State = -2;
+                            Awaiter = default;
+                            Builder.SetException(regError);
+                        }
+
                         return;
                     }
 

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading.Tasks.Sources;
 
@@ -1340,5 +1341,52 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
         }
 
         public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
+    }
+}
+
+internal sealed class PipeStreamCleanupScope(PipeReader reader) : IAsyncDisposable
+{
+    private Stream? pipeStream;
+    public bool OwnershipTransferred { get; private set; }
+    public bool PrimaryFaulted { get; set; }
+
+    public Stream Open()
+    {
+        Stream stream = reader.AsStream(leaveOpen: true);
+        pipeStream = stream;
+        OwnershipTransferred = true;
+        return stream;
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        Exception? streamDisposeError = null;
+        if (pipeStream is { } stream)
+        {
+            pipeStream = null;
+            try
+            {
+                await stream.DisposeAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                if (!PrimaryFaulted)
+                {
+                    streamDisposeError = ex;
+                }
+            }
+        }
+
+        if (OwnershipTransferred)
+        {
+            await PipeAbandonedReadRegistry.CompletePipeSafelyAsync(
+                reader,
+                suppressCleanupFailure: PrimaryFaulted || streamDisposeError is not null).ConfigureAwait(false);
+        }
+
+        if (streamDisposeError is not null)
+        {
+            ExceptionDispatchInfo.Capture(streamDisposeError).Throw();
+        }
     }
 }

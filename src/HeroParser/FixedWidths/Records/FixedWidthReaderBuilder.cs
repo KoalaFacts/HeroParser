@@ -727,27 +727,6 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         }
     }
 
-    private static bool IsAsciiNewlineCompatible(Encoding encoding)
-    {
-        if (Utf8SpanParser.IsUtf8Encoding(encoding) || encoding == Encoding.ASCII || encoding == Encoding.Latin1)
-        {
-            return true;
-        }
-
-        try
-        {
-            Span<byte> lf = stackalloc byte[4];
-            Span<byte> cr = stackalloc byte[4];
-            return encoding.GetMaxByteCount(1) <= 4
-                && encoding.GetBytes("\n".AsSpan(), lf) == 1 && lf[0] == (byte)'\n'
-                && encoding.GetBytes("\r".AsSpan(), cr) == 1 && cr[0] == (byte)'\r';
-        }
-        catch (Exception ex) when (ex is not StackOverflowException)
-        {
-            return false;
-        }
-    }
-
     private async ValueTask<FixedWidthRecordDescriptor<T>> BuildDescriptorAsync(
         FixedWidthAsyncStreamReader streamReader,
         FixedWidthReadOptions options,
@@ -821,7 +800,7 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
         try
         {
             var options = GetOptions();
-            if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
+            if (!options.RecordLength.HasValue && !FixedWidth.IsAsciiNewlineCompatible(encoding))
             {
                 var cleanupScope = new PipeStreamCleanupScope(reader);
                 await using var cleanupScopeDisposal = cleanupScope.ConfigureAwait(false);
@@ -947,53 +926,6 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
             if (!readerOwnershipTransferred)
             {
                 await CompletePipeOnExitAsync(reader, suppressCleanupFailure: true).ConfigureAwait(false);
-            }
-        }
-    }
-
-    private sealed class PipeStreamCleanupScope(PipeReader reader) : IAsyncDisposable
-    {
-        private Stream? pipeStream;
-        public bool OwnershipTransferred { get; private set; }
-        public bool PrimaryFaulted { get; set; }
-
-        public Stream Open()
-        {
-            Stream stream = reader.AsStream(leaveOpen: true);
-            pipeStream = stream;
-            OwnershipTransferred = true;
-            return stream;
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            Exception? streamDisposeError = null;
-            if (pipeStream is { } stream)
-            {
-                pipeStream = null;
-                try
-                {
-                    await stream.DisposeAsync().ConfigureAwait(false);
-                }
-                catch (Exception ex) when (ex is not StackOverflowException)
-                {
-                    if (!PrimaryFaulted)
-                    {
-                        streamDisposeError = ex;
-                    }
-                }
-            }
-
-            if (OwnershipTransferred)
-            {
-                await CompletePipeOnExitAsync(
-                    reader,
-                    suppressCleanupFailure: PrimaryFaulted || streamDisposeError is not null).ConfigureAwait(false);
-            }
-
-            if (streamDisposeError is not null)
-            {
-                ExceptionDispatchInfo.Capture(streamDisposeError).Throw();
             }
         }
     }

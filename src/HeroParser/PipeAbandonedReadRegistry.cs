@@ -689,67 +689,6 @@ internal static class PipeAbandonedReadRegistry
             bool segmentAlreadyFreed = preProbeSegmentFreed
                 || IsSegmentAlreadyFreed(savedConsumed)
                 || IsSegmentAlreadyFreed(savedExamined);
-            if (!segmentAlreadyFreed
-                && !savedWasCompleted
-                && savedConsumed.GetObject() is ReadOnlySequenceSegment<byte> sysSeg
-                && sysSeg.GetType().Assembly == typeof(Pipe).Assembly)
-            {
-                try
-                {
-                    ValueTask<ReadResult> nextRead = reader.ReadAsync(cancellationToken);
-                    if (nextRead.IsCompletedSuccessfully)
-                    {
-                        ReadResult peek = nextRead.Result;
-                        if (!peek.IsCanceled
-                            && ReferenceEquals(peek.Buffer.Start.GetObject(), savedConsumed.GetObject())
-                            && (!savedConsumed.Equals(peek.Buffer.Start) || !savedExamined.Equals(peek.Buffer.Start)))
-                        {
-                            // Distinguish an async-only wrapper around a stateless reader (TryRead returns false
-                            // without throwing) from a live Pipe.Reader where nextRead just started an active Reading
-                            // (TryRead throws InvalidOperationException) or an unwrapped StreamPipeReader (TryRead returns true).
-                            bool isAsyncOnlyStateless = false;
-                            try
-                            {
-                                isAsyncOnlyStateless = !reader.TryRead(out _);
-                            }
-                            catch (Exception probeAfterEx) when (probeAfterEx is InvalidOperationException or NotSupportedException)
-                            {
-                                isAsyncOnlyStateless = false;
-                            }
-
-                            if (isAsyncOnlyStateless)
-                            {
-                                try
-                                {
-                                    reader.AdvanceTo(savedConsumed, savedExamined);
-                                }
-                                catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
-                                {
-                                    if (!IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
-                                    {
-                                        hasUnadvancedRead = true;
-                                        consumed = savedConsumed;
-                                        examined = savedExamined;
-                                        wasCompleted = savedWasCompleted;
-                                        throw;
-                                    }
-                                }
-
-                                completedWithoutRead = false;
-                                return reader.ReadAsync(cancellationToken);
-                            }
-                        }
-                    }
-
-                    completedWithoutRead = false;
-                    return nextRead;
-                }
-                catch (InvalidOperationException)
-                {
-                    // Underlying Pipe.Reader still has an active Reading operation (e.g. AsyncOnly wrapper hid
-                    // TryRead while prior AdvanceTo threw before forwarding); fall through to AdvanceTo now.
-                }
-            }
 
             if (!segmentAlreadyFreed)
             {

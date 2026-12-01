@@ -170,6 +170,16 @@ public static partial class FixedWidth
         return false;
     }
 
+    internal static void EnsureCanAddRecord(int currentRecordCount, int maxRecordCount)
+    {
+        if (currentRecordCount >= maxRecordCount)
+        {
+            throw new FixedWidthException(
+                FixedWidthErrorCode.TooManyRecords,
+                $"Maximum record count of {maxRecordCount} exceeded.");
+        }
+    }
+
     internal static void EnsureRecordCount(int recordCount, int maxRecordCount)
     {
         if (recordCount > maxRecordCount)

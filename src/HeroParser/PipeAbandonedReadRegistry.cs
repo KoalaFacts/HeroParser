@@ -104,6 +104,11 @@ internal interface IPipeAbandonedRead
     bool TryWaitForInFlightAdvance(out Task? activeDrainTask);
 }
 
+internal interface IPipeUnadvancedReadState
+{
+    void RestoreUnadvancedRead(SequencePosition consumed, SequencePosition examined, bool wasCompleted);
+}
+
 internal static class PipeAbandonedReadRegistry
 {
     private sealed class Bucket
@@ -313,6 +318,10 @@ internal static class PipeAbandonedReadRegistry
                 await pendingDrain!.ConfigureAwait(false);
             }
         }
+        catch (Exception ex) when (ex is not StackOverflowException && suppressCleanupFailure)
+        {
+            // Preserve the primary read failure when async reacquire cleanup faults.
+        }
         finally
         {
             _ = TryPrepareForDispose(reader, localAbandoned: null, out _);
@@ -454,13 +463,17 @@ internal static class PipeAbandonedReadRegistry
             && seg.GetType().Assembly == typeof(Pipe).Assembly;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static bool IsAlreadyAdvancedEmptySystemSegment(SequencePosition position, Exception advanceEx)
-        => advanceEx is InvalidOperationException
-            && string.Equals(advanceEx.Source, "System.IO.Pipelines", StringComparison.Ordinal)
-            && IsSystemPipeSegment(position)
+    private static bool IsEmptySystemSegmentAtZero(SequencePosition position)
+        => IsSystemPipeSegment(position)
             && ((ReadOnlySequenceSegment<byte>)position.GetObject()!).Memory.Length == 0
             && ((ReadOnlySequenceSegment<byte>)position.GetObject()!).Next is null
             && position.GetInteger() == 0;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAlreadyAdvancedEmptySystemSegment(SequencePosition position, Exception advanceEx)
+        => advanceEx is InvalidOperationException
+            && string.Equals(advanceEx.Source, "System.IO.Pipelines", StringComparison.Ordinal)
+            && IsEmptySystemSegmentAtZero(position);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool IsSegmentAlreadyFreed(SequencePosition position)
@@ -518,50 +531,117 @@ internal static class PipeAbandonedReadRegistry
     private static bool TryReacquirePipeRead(
         PipeReader reader,
         out ValueTask<ReadResult> pendingReacquire,
+        out bool isPendingAsync,
         out bool sawCancel,
         out Exception? error)
     {
         sawCancel = false;
         try
         {
-            pendingReacquire = reader.ReadAsync(CancellationToken.None);
+            if (reader.TryRead(out ReadResult syncProbe))
+            {
+                if (!syncProbe.IsCanceled)
+                {
+                    pendingReacquire = default;
+                    isPendingAsync = false;
+                    error = null;
+                    return true;
+                }
+
+                sawCancel = true;
+                if (reader.TryRead(out _))
+                {
+                    pendingReacquire = default;
+                    isPendingAsync = false;
+                    error = null;
+                    return true;
+                }
+            }
+        }
+        catch (Exception probeEx) when (probeEx is InvalidOperationException or NotSupportedException)
+        {
+            // Async-only wrapper or reader with active state: fall back to ReadAsync below.
+        }
+        catch (Exception otherProbeEx) when (otherProbeEx is not StackOverflowException)
+        {
+            pendingReacquire = default;
+            isPendingAsync = false;
+            error = otherProbeEx;
+            return false;
+        }
+
+        ValueTask<ReadResult> attempt;
+        try
+        {
+            attempt = reader.ReadAsync(CancellationToken.None);
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
             pendingReacquire = default;
+            isPendingAsync = false;
             error = ex;
             return false;
         }
 
-        if (pendingReacquire.IsCompletedSuccessfully && pendingReacquire.Result.IsCanceled)
+        if (!attempt.IsCompleted)
+        {
+            pendingReacquire = attempt;
+            isPendingAsync = true;
+            error = null;
+            return true;
+        }
+
+        ReadResult firstResult;
+        try
+        {
+            firstResult = attempt.GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            pendingReacquire = default;
+            isPendingAsync = false;
+            error = ex;
+            return false;
+        }
+
+        if (!sawCancel && firstResult.IsCanceled)
         {
             sawCancel = true;
             try
             {
-                pendingReacquire = reader.ReadAsync(CancellationToken.None);
+                attempt = reader.ReadAsync(CancellationToken.None);
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
                 pendingReacquire = default;
+                isPendingAsync = false;
                 error = ex;
                 return false;
             }
-        }
 
-        if (pendingReacquire.IsCompleted && !pendingReacquire.IsCompletedSuccessfully)
-        {
+            if (!attempt.IsCompleted)
+            {
+                pendingReacquire = attempt;
+                isPendingAsync = true;
+                error = null;
+                return true;
+            }
+
             try
             {
-                _ = pendingReacquire.GetAwaiter().GetResult();
+                _ = attempt.GetAwaiter().GetResult();
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
                 pendingReacquire = default;
+                isPendingAsync = false;
                 error = ex;
                 return false;
             }
         }
 
+        pendingReacquire = default;
+        isPendingAsync = false;
         error = null;
         return true;
     }
@@ -572,13 +652,24 @@ internal static class PipeAbandonedReadRegistry
         bool sawCancel,
         SequencePosition savedConsumed,
         SequencePosition savedExamined,
+        bool savedWasCompleted,
+        IPipeUnadvancedReadState? unadvancedState,
         CancellationToken cancellationToken)
     {
-        ReadResult result = await reacquire.ConfigureAwait(false);
-        if (!sawCancel && result.IsCanceled)
+        try
         {
-            sawCancel = true;
-            _ = await reader.ReadAsync(CancellationToken.None).ConfigureAwait(false);
+            ReadResult result = await reacquire.ConfigureAwait(false);
+            if (!sawCancel && result.IsCanceled)
+            {
+                sawCancel = true;
+                _ = await reader.ReadAsync(CancellationToken.None).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            _ = ex;
+            unadvancedState?.RestoreUnadvancedRead(savedConsumed, savedExamined, savedWasCompleted);
+            throw;
         }
 
         try
@@ -589,10 +680,16 @@ internal static class PipeAbandonedReadRegistry
                 reader.CancelPendingRead();
             }
         }
-        catch (Exception advanceEx) when (advanceEx is not StackOverflowException && IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
+        catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
         {
+            if (!IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
+            {
+                unadvancedState?.RestoreUnadvancedRead(savedConsumed, savedExamined, savedWasCompleted);
+                throw;
+            }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         return await reader.ReadAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -600,7 +697,8 @@ internal static class PipeAbandonedReadRegistry
     {
         private readonly PipeReader reader;
         private readonly SequencePosition savedConsumed;
-        private readonly Task task;
+        private readonly bool savedWasCompleted;
+        private readonly IPipeUnadvancedReadState? unadvancedState;
         private bool sawCancel;
         private int completed;
 
@@ -608,15 +706,20 @@ internal static class PipeAbandonedReadRegistry
             PipeReader reader,
             ValueTask<ReadResult> pendingReacquire,
             bool initialSawCancel,
-            SequencePosition savedConsumed)
+            SequencePosition savedConsumed,
+            bool savedWasCompleted,
+            IPipeUnadvancedReadState? unadvancedState)
         {
             this.reader = reader;
             this.savedConsumed = savedConsumed;
+            this.savedWasCompleted = savedWasCompleted;
+            this.unadvancedState = unadvancedState;
             sawCancel = initialSawCancel;
             Register(reader, this);
-            task = CompleteAsync(pendingReacquire);
+            Task = CompleteAsync(pendingReacquire);
         }
 
+        public Task Task { get; }
         public bool IsAborted => Volatile.Read(ref completed) != 0;
         public bool TryDrainCompleted() => IsAborted;
         public bool TryDrainOrGetActiveDrainTask(out Task? activeDrainTask) => TryGetTaskOrComplete(out activeDrainTask);
@@ -631,7 +734,7 @@ internal static class PipeAbandonedReadRegistry
                 return true;
             }
 
-            activeDrainTask = task;
+            activeDrainTask = Task;
             return false;
         }
 
@@ -660,6 +763,9 @@ internal static class PipeAbandonedReadRegistry
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
+                _ = ex;
+                unadvancedState?.RestoreUnadvancedRead(savedConsumed, savedConsumed, savedWasCompleted);
+                throw;
             }
             finally
             {
@@ -670,19 +776,88 @@ internal static class PipeAbandonedReadRegistry
     }
 
     public static bool TryReleaseUnadvancedRead(PipeReader reader, ref SequencePosition consumed, out Exception? error)
-        => TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted: false, out error);
+        => TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted: false, out error, unadvancedState: null, out _);
 
     public static bool TryReleaseUnadvancedRead(
         PipeReader reader,
         ref SequencePosition consumed,
         bool wasCompleted,
-        out Exception? error)
+        out Exception? error,
+        IPipeUnadvancedReadState? unadvancedState,
+        out Task? pendingReleaseTask)
     {
+        pendingReleaseTask = null;
         SequencePosition savedConsumed = consumed;
         consumed = default;
-        // Sample before TryRead: if AdvanceTo already forwarded on Pipe.Reader and TryRead returns false,
-        // producer cannot flush new data until after that point, so preProbeSegmentFreed closes the reuse window.
-        bool preProbeSegmentFreed = IsSegmentAlreadyFreed(savedConsumed);
+        if (IsSegmentAlreadyFreed(savedConsumed))
+        {
+            error = null;
+            return true;
+        }
+
+        // Probe System.IO.Pipelines state BEFORE TryRead: calling Pipe.Reader.TryRead when NotReading
+        // creates ReadingTentative, which would otherwise look like an active read to AdvanceTo(default, default).
+        if (IsSystemPipeSegment(savedConsumed))
+        {
+            if (!TryProbeSystemPipeAdvanceState(reader, out bool skipAdvance, out bool needsPipeReacquire, out Exception? probeError))
+            {
+                consumed = savedConsumed;
+                error = probeError;
+                return false;
+            }
+
+            if (skipAdvance)
+            {
+                error = null;
+                return true;
+            }
+
+            bool sawCancel = false;
+            if (needsPipeReacquire)
+            {
+                if (IsEmptySystemSegmentAtZero(savedConsumed))
+                {
+                    error = null;
+                    return true;
+                }
+
+                if (!TryReacquirePipeRead(reader, out ValueTask<ReadResult> pendingReacquire, out bool isPendingAsync, out sawCancel, out Exception? reacquireError))
+                {
+                    consumed = savedConsumed;
+                    error = reacquireError;
+                    return false;
+                }
+
+                if (isPendingAsync)
+                {
+                    var release = new PendingReacquireRelease(reader, pendingReacquire, sawCancel, savedConsumed, wasCompleted, unadvancedState);
+                    pendingReleaseTask = release.Task;
+                    error = null;
+                    return true;
+                }
+            }
+
+            try
+            {
+                reader.AdvanceTo(savedConsumed, savedConsumed);
+                if (sawCancel)
+                {
+                    reader.CancelPendingRead();
+                }
+            }
+            catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+            {
+                if (!IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
+                {
+                    consumed = savedConsumed;
+                    error = advanceEx;
+                    return false;
+                }
+            }
+
+            error = null;
+            return true;
+        }
 
         bool gotProbe1;
         ReadResult probe1;
@@ -716,64 +891,18 @@ internal static class PipeAbandonedReadRegistry
 
         if (!gotProbe1)
         {
-            // When prior AdvanceTo(End, End) already forwarded on Pipe.Reader or StreamPipeReader and later
-            // data recycled the segment, do not replay stale SequencePositions.
-            bool segmentAlreadyFreed = preProbeSegmentFreed || IsSegmentAlreadyFreed(savedConsumed);
-            if (!segmentAlreadyFreed)
+            try
             {
-                bool skipAdvance = false;
-                bool sawCancel = false;
-                if (IsSystemPipeSegment(savedConsumed))
-                {
-                    if (!TryProbeSystemPipeAdvanceState(reader, out skipAdvance, out bool needsPipeReacquire, out Exception? probeError))
-                    {
-                        consumed = savedConsumed;
-                        error = probeError;
-                        return false;
-                    }
-
-                    if (needsPipeReacquire)
-                    {
-                        if (!TryReacquirePipeRead(reader, out ValueTask<ReadResult> pendingReacquire, out sawCancel, out Exception? reacquireError))
-                        {
-                            consumed = savedConsumed;
-                            error = reacquireError;
-                            return false;
-                        }
-
-                        if (!pendingReacquire.IsCompleted)
-                        {
-                            _ = new PendingReacquireRelease(reader, pendingReacquire, sawCancel, savedConsumed);
-                            error = null;
-                            return true;
-                        }
-                    }
-                }
-
-                if (!skipAdvance)
-                {
-                    try
-                    {
-                        reader.AdvanceTo(savedConsumed, savedConsumed);
-                        if (sawCancel)
-                        {
-                            reader.CancelPendingRead();
-                        }
-                    }
-                    catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
-                    {
-                        if (!IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
-                        {
-                            consumed = savedConsumed;
-                            error = advanceEx;
-                            return false;
-                        }
-                    }
-                }
+                reader.AdvanceTo(savedConsumed, savedConsumed);
+                error = null;
+                return true;
             }
-
-            error = null;
-            return true;
+            catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+            {
+                consumed = savedConsumed;
+                error = advanceEx;
+                return false;
+            }
         }
 
         ReadResult activeProbe = probe1;
@@ -864,7 +993,8 @@ internal static class PipeAbandonedReadRegistry
         ref SequencePosition examined,
         ref bool wasCompleted,
         CancellationToken cancellationToken,
-        out bool completedWithoutRead)
+        out bool completedWithoutRead,
+        IPipeUnadvancedReadState? unadvancedState = null)
     {
         if (!hasUnadvancedRead)
         {
@@ -885,7 +1015,102 @@ internal static class PipeAbandonedReadRegistry
         consumed = default;
         examined = default;
         wasCompleted = false;
-        bool preProbeSegmentFreed = IsSegmentAlreadyFreed(savedConsumed) || IsSegmentAlreadyFreed(savedExamined);
+
+        if (IsSegmentAlreadyFreed(savedConsumed) || IsSegmentAlreadyFreed(savedExamined))
+        {
+            if (savedWasCompleted)
+            {
+                completedWithoutRead = true;
+                return default;
+            }
+
+            completedWithoutRead = false;
+            return reader.ReadAsync(cancellationToken);
+        }
+
+        // Probe System.IO.Pipelines state BEFORE TryRead so Pipe.Reader never enters ReadingTentative
+        // on an empty NotReading pipe, and wrappers throwing NotSupportedException from TryRead are handled uniformly.
+        if (IsSystemPipeSegment(savedConsumed))
+        {
+            if (!TryProbeSystemPipeAdvanceState(reader, out bool skipAdvance, out bool needsPipeReacquire, out Exception? probeError))
+            {
+                hasUnadvancedRead = true;
+                consumed = savedConsumed;
+                examined = savedExamined;
+                wasCompleted = savedWasCompleted;
+                ExceptionDispatchInfo.Capture(probeError!).Throw();
+            }
+
+            bool sawCancel = false;
+            if (!skipAdvance)
+            {
+                bool handledEmptyReacquireClose = false;
+                if (needsPipeReacquire)
+                {
+                    if (savedConsumed.Equals(savedExamined) && IsEmptySystemSegmentAtZero(savedConsumed))
+                    {
+                        handledEmptyReacquireClose = true;
+                    }
+                    else
+                    {
+                        if (!TryReacquirePipeRead(reader, out ValueTask<ReadResult> pendingReacquire, out bool isPendingAsync, out sawCancel, out Exception? reacquireError))
+                        {
+                            hasUnadvancedRead = true;
+                            consumed = savedConsumed;
+                            examined = savedExamined;
+                            wasCompleted = savedWasCompleted;
+                            ExceptionDispatchInfo.Capture(reacquireError!).Throw();
+                        }
+
+                        if (isPendingAsync)
+                        {
+                            completedWithoutRead = false;
+                            return FinishPipeReacquireAndReadAsync(
+                                reader,
+                                pendingReacquire,
+                                sawCancel,
+                                savedConsumed,
+                                savedExamined,
+                                savedWasCompleted,
+                                unadvancedState,
+                                cancellationToken);
+                        }
+                    }
+                }
+
+                if (!handledEmptyReacquireClose)
+                {
+                    try
+                    {
+                        reader.AdvanceTo(savedConsumed, savedExamined);
+                        if (sawCancel)
+                        {
+                            reader.CancelPendingRead();
+                        }
+                    }
+                    catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+                    {
+                        if (!IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
+                        {
+                            hasUnadvancedRead = true;
+                            consumed = savedConsumed;
+                            examined = savedExamined;
+                            wasCompleted = savedWasCompleted;
+                            throw;
+                        }
+                    }
+                }
+            }
+
+            if (savedWasCompleted && !sawCancel)
+            {
+                completedWithoutRead = true;
+                return default;
+            }
+
+            completedWithoutRead = false;
+            return reader.ReadAsync(cancellationToken);
+        }
 
         bool gotProbe1;
         ReadResult probe1;
@@ -928,75 +1153,20 @@ internal static class PipeAbandonedReadRegistry
 
         if (!gotProbe1)
         {
-            bool segmentAlreadyFreed = preProbeSegmentFreed
-                || IsSegmentAlreadyFreed(savedConsumed)
-                || IsSegmentAlreadyFreed(savedExamined);
-
-            bool sawCancel = false;
-            if (!segmentAlreadyFreed)
+            try
             {
-                bool skipAdvance = false;
-                if (IsSystemPipeSegment(savedConsumed))
-                {
-                    if (!TryProbeSystemPipeAdvanceState(reader, out skipAdvance, out bool needsPipeReacquire, out Exception? probeError))
-                    {
-                        hasUnadvancedRead = true;
-                        consumed = savedConsumed;
-                        examined = savedExamined;
-                        wasCompleted = savedWasCompleted;
-                        ExceptionDispatchInfo.Capture(probeError!).Throw();
-                    }
-
-                    if (needsPipeReacquire)
-                    {
-                        if (!TryReacquirePipeRead(reader, out ValueTask<ReadResult> pendingReacquire, out sawCancel, out Exception? reacquireError))
-                        {
-                            hasUnadvancedRead = true;
-                            consumed = savedConsumed;
-                            examined = savedExamined;
-                            wasCompleted = savedWasCompleted;
-                            ExceptionDispatchInfo.Capture(reacquireError!).Throw();
-                        }
-
-                        if (!pendingReacquire.IsCompleted)
-                        {
-                            completedWithoutRead = false;
-                            return FinishPipeReacquireAndReadAsync(
-                                reader,
-                                pendingReacquire,
-                                sawCancel,
-                                savedConsumed,
-                                savedExamined,
-                                cancellationToken);
-                        }
-                    }
-                }
-
-                if (!skipAdvance)
-                {
-                    try
-                    {
-                        reader.AdvanceTo(savedConsumed, savedExamined);
-                        if (sawCancel)
-                        {
-                            reader.CancelPendingRead();
-                        }
-                    }
-                    catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
-                    {
-                        if (!IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
-                        {
-                            hasUnadvancedRead = true;
-                            consumed = savedConsumed;
-                            examined = savedExamined;
-                            wasCompleted = savedWasCompleted;
-                            throw;
-                        }
-                    }
-                }
+                reader.AdvanceTo(savedConsumed, savedExamined);
+            }
+            catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+            {
+                hasUnadvancedRead = true;
+                consumed = savedConsumed;
+                examined = savedExamined;
+                wasCompleted = savedWasCompleted;
+                throw;
             }
 
-            if (savedWasCompleted && !sawCancel)
+            if (savedWasCompleted)
             {
                 completedWithoutRead = true;
                 return default;
@@ -1121,6 +1291,13 @@ internal static class PipeAbandonedReadRegistry
         completedWithoutRead = false;
         return reader.ReadAsync(cancellationToken);
     }
+
+    internal static Task? CombineDrainTasks(Task? first, Task? second)
+        => first is null
+            ? second
+            : second is null || ReferenceEquals(first, second)
+                ? first
+                : Task.WhenAll(first, second);
 
     public static void Register(PipeReader reader, IPipeAbandonedRead read)
     {

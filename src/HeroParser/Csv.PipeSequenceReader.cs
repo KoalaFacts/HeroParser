@@ -328,7 +328,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     private const ushort FLAG_SUPPRESS_CLEANUP_FAILURE = 1 << 10;
     private const ushort FLAG_LAST_MOVE_NEXT_RETRYABLE = 1 << 11;
 
-    private sealed class AuxState
+    private sealed class AuxState : IPipeUnadvancedReadState
     {
         public PipePendingRead<CsvPipeSequenceReader>? PendingRead;
         public PipePendingRead<CsvPipeSequenceReader>? AbandonedPendingRead;
@@ -340,6 +340,14 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         public bool HasDeferredResult;
         public bool DeferredResult;
         public bool DeferredFromBatch;
+
+        public void RestoreUnadvancedRead(SequencePosition consumed, SequencePosition examined, bool wasCompleted)
+        {
+            HasUnadvancedRead = true;
+            UnadvancedConsumed = consumed;
+            UnadvancedExamined = examined;
+            UnadvancedWasCompleted = wasCompleted;
+        }
     }
 
     private readonly PipeReader reader;
@@ -1624,6 +1632,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         {
             DrainAbandonedPendingReadIfCompleted();
             ExceptionDispatchInfo? releaseFailure = null;
+            Task? pendingUnadvancedRelease = null;
             if (HasBufferedRead)
             {
                 try
@@ -1646,12 +1655,9 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 unadvanced.UnadvancedConsumed = default;
                 unadvanced.UnadvancedExamined = default;
                 unadvanced.UnadvancedWasCompleted = false;
-                if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError))
+                if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError, unadvanced, out pendingUnadvancedRelease))
                 {
-                    unadvanced.HasUnadvancedRead = true;
-                    unadvanced.UnadvancedConsumed = consumed;
-                    unadvanced.UnadvancedExamined = consumed;
-                    unadvanced.UnadvancedWasCompleted = wasCompleted;
+                    unadvanced.RestoreUnadvancedRead(consumed, consumed, wasCompleted);
                     if (!SuppressCleanupFailure && releaseError is not null)
                     {
                         releaseFailure = ExceptionDispatchInfo.Capture(releaseError);
@@ -1663,9 +1669,10 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             bufferedFirstMemory = default;
             RetainedTrustedTail = false;
 
-            if (!PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask))
+            _ = PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask);
+            if (PipeAbandonedReadRegistry.CombineDrainTasks(pendingUnadvancedRelease, activeDrainTask) is { } combinedDrainTask)
             {
-                return DisposeAfterActiveDrainAsync(this, activeDrainTask!, releaseFailure);
+                return DisposeAfterActiveDrainAsync(this, combinedDrainTask, releaseFailure);
             }
 
             PipeCompleted = true;
@@ -1780,6 +1787,10 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     break;
                 }
             }
+        }
+        catch (Exception ex) when (ex is not StackOverflowException && owner.SuppressCleanupFailure)
+        {
+            _ = ex;
         }
         finally
         {
@@ -1916,6 +1927,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     {
         DrainAbandonedPendingReadIfCompleted();
         ExceptionDispatchInfo? releaseFailure = null;
+        Task? pendingUnadvancedRelease = null;
         if (!PipeCompleted && auxState is { HasUnadvancedRead: true } repeatUnadvanced)
         {
             SequencePosition consumed = repeatUnadvanced.UnadvancedConsumed;
@@ -1924,12 +1936,9 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             repeatUnadvanced.UnadvancedConsumed = default;
             repeatUnadvanced.UnadvancedExamined = default;
             repeatUnadvanced.UnadvancedWasCompleted = false;
-            if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError))
+            if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError, repeatUnadvanced, out pendingUnadvancedRelease))
             {
-                repeatUnadvanced.HasUnadvancedRead = true;
-                repeatUnadvanced.UnadvancedConsumed = consumed;
-                repeatUnadvanced.UnadvancedExamined = consumed;
-                repeatUnadvanced.UnadvancedWasCompleted = wasCompleted;
+                repeatUnadvanced.RestoreUnadvancedRead(consumed, consumed, wasCompleted);
                 if (!SuppressCleanupFailure && releaseError is not null)
                 {
                     releaseFailure = ExceptionDispatchInfo.Capture(releaseError);
@@ -1937,9 +1946,10 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             }
         }
 
-        if (!PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask))
+        _ = PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask);
+        if (PipeAbandonedReadRegistry.CombineDrainTasks(pendingUnadvancedRelease, activeDrainTask) is { } combinedDrainTask)
         {
-            return WaitForActiveDrainAsync(this, activeDrainTask!, releaseFailure);
+            return WaitForActiveDrainAsync(this, combinedDrainTask, releaseFailure);
         }
 
         if (releaseFailure is not null)
@@ -1962,14 +1972,21 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         Task activeDrainTask,
         ExceptionDispatchInfo? releaseFailure = null)
     {
-        Task? pendingDrain = activeDrainTask;
-        while (pendingDrain is not null)
+        try
         {
-            await pendingDrain.ConfigureAwait(false);
-            if (PipeAbandonedReadRegistry.TryPrepareForDispose(owner.reader, owner.auxState?.AbandonedPendingRead, out pendingDrain))
+            Task? pendingDrain = activeDrainTask;
+            while (pendingDrain is not null)
             {
-                break;
+                await pendingDrain.ConfigureAwait(false);
+                if (PipeAbandonedReadRegistry.TryPrepareForDispose(owner.reader, owner.auxState?.AbandonedPendingRead, out pendingDrain))
+                {
+                    break;
+                }
             }
+        }
+        catch (Exception ex) when (ex is not StackOverflowException && owner.SuppressCleanupFailure)
+        {
+            _ = ex;
         }
 
         if (!owner.SuppressCleanupFailure)
@@ -2016,7 +2033,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 ref unadvanced.UnadvancedExamined,
                 ref unadvanced.UnadvancedWasCompleted,
                 cancellationToken,
-                out completedWithoutRead);
+                out completedWithoutRead,
+                unadvanced);
         }
         catch
         {

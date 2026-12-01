@@ -399,13 +399,14 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
             if (available >= recordLength)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                recordCount++;
-                if (recordCount > options.MaxRecordCount)
+                if (recordCount >= options.MaxRecordCount)
                 {
                     throw new FixedWidthException(
                         FixedWidthErrorCode.TooManyRecords,
                         $"Maximum record count of {options.MaxRecordCount} exceeded.");
                 }
+
+                recordCount++;
 
                 int rowStartLine = trackLineNumbers ? sourceLineNumber : 0;
                 currentRowStart = offset;
@@ -574,13 +575,14 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
                 continue;
             }
 
-            recordCount++;
-            if (recordCount > options.MaxRecordCount)
+            if (recordCount >= options.MaxRecordCount)
             {
                 throw new FixedWidthException(
                     FixedWidthErrorCode.TooManyRecords,
                     $"Maximum record count of {options.MaxRecordCount} exceeded.");
             }
+
+            recordCount++;
 
             currentRowStart = offset - consumed;
             currentRowLength = line.Length;
@@ -1070,13 +1072,14 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
             if (available >= recordLength)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                recordCount++;
-                if (recordCount > options.MaxRecordCount)
+                if (recordCount >= options.MaxRecordCount)
                 {
                     throw new FixedWidthException(
                         FixedWidthErrorCode.TooManyRecords,
                         $"Maximum record count of {options.MaxRecordCount} exceeded.");
                 }
+
+                recordCount++;
 
                 int rowStartLine = trackLineNumbers ? sourceLineNumber : 0;
                 currentRowStart = offset;
@@ -1216,13 +1219,14 @@ public sealed partial class FixedWidthAsyncStreamReader : IAsyncDisposable
                 continue;
             }
 
-            recordCount++;
-            if (recordCount > options.MaxRecordCount)
+            if (recordCount >= options.MaxRecordCount)
             {
                 throw new FixedWidthException(
                     FixedWidthErrorCode.TooManyRecords,
                     $"Maximum record count of {options.MaxRecordCount} exceeded.");
             }
+
+            recordCount++;
 
             // Store the row data (need to ensure it's before the offset adjustment)
             currentRowStart = offset - consumed;

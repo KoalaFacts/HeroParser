@@ -33,7 +33,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private const ushort FLAG_UTF8_REPLACEMENT_FALLBACK = 1 << 14;
     private const ushort FLAG_SUPPRESS_CLEANUP_FAILURE = 1 << 15;
 
-    private sealed class AuxState
+    private sealed class AuxState : IPipeUnadvancedReadState
     {
         public Encoding? Encoding;
         public Decoder? CommentDecoder;
@@ -55,6 +55,14 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         public bool UnadvancedWasCompleted;
         public bool HasDeferredResult;
         public bool DeferredResult;
+
+        public void RestoreUnadvancedRead(SequencePosition consumed, SequencePosition examined, bool wasCompleted)
+        {
+            HasUnadvancedRead = true;
+            UnadvancedConsumed = consumed;
+            UnadvancedExamined = examined;
+            UnadvancedWasCompleted = wasCompleted;
+        }
     }
 
     private readonly PipeReader reader;
@@ -1100,8 +1108,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                     return true;
                 }
 
+                FixedWidth.EnsureCanAddRecord(recordCount, options.MaxRecordCount);
                 recordCount++;
-                FixedWidth.EnsureRecordCount(recordCount, options.MaxRecordCount);
 
                 int recordStartLine = TrackSourceLineNumbers ? sourceLineNumber : 0;
                 if (TrackSourceLineNumbers)
@@ -1149,11 +1157,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 }
                 else
                 {
-                    FixedWidth.EnsureRecordCount(recordCount + 1, options.MaxRecordCount);
+                    FixedWidth.EnsureCanAddRecord(recordCount, options.MaxRecordCount);
                     FixedWidth.ThrowInvalidPipeRecordLength(
                         recordLength,
                         unreadBuffer.Length,
-                        recordCount + 1,
+                        recordCount < int.MaxValue ? recordCount + 1 : int.MaxValue,
                         sourceLineNumber,
                         TrackSourceLineNumbers);
                 }
@@ -1233,8 +1241,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                     continue;
                 }
 
+                FixedWidth.EnsureCanAddRecord(recordCount, options.MaxRecordCount);
                 recordCount++;
-                FixedWidth.EnsureRecordCount(recordCount, options.MaxRecordCount);
                 currentRowData = rowData;
                 currentRecordNumber = recordCount;
                 currentSourceLineNumber = rowStartLine;
@@ -1567,6 +1575,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 auxState.BomResumePosition = default;
             }
             ExceptionDispatchInfo? releaseFailure = null;
+            Task? pendingUnadvancedRelease = null;
             if (HasBufferedRead)
             {
                 try
@@ -1586,12 +1595,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 unadvanced.UnadvancedConsumed = default;
                 unadvanced.UnadvancedExamined = default;
                 unadvanced.UnadvancedWasCompleted = false;
-                if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError))
+                if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError, unadvanced, out pendingUnadvancedRelease))
                 {
-                    unadvanced.HasUnadvancedRead = true;
-                    unadvanced.UnadvancedConsumed = consumed;
-                    unadvanced.UnadvancedExamined = consumed;
-                    unadvanced.UnadvancedWasCompleted = wasCompleted;
+                    unadvanced.RestoreUnadvancedRead(consumed, consumed, wasCompleted);
                     if (!SuppressCleanupFailure && releaseError is not null)
                     {
                         releaseFailure = ExceptionDispatchInfo.Capture(releaseError);
@@ -1602,9 +1608,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             RetainedTrustedTail = false;
             bufferedData = default;
 
-            if (!PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask))
+            _ = PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask);
+            if (PipeAbandonedReadRegistry.CombineDrainTasks(pendingUnadvancedRelease, activeDrainTask) is { } combinedDrainTask)
             {
-                return DisposeAfterActiveDrainAsync(this, activeDrainTask!, releaseFailure);
+                return DisposeAfterActiveDrainAsync(this, combinedDrainTask, releaseFailure);
             }
 
             PipeCompleted = true;
@@ -1701,6 +1708,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                     break;
                 }
             }
+        }
+        catch (Exception ex) when (ex is not StackOverflowException && owner.SuppressCleanupFailure)
+        {
+            _ = ex;
         }
         finally
         {
@@ -1802,6 +1813,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     {
         DrainAbandonedPendingReadIfCompleted();
         ExceptionDispatchInfo? releaseFailure = null;
+        Task? pendingUnadvancedRelease = null;
         if (!PipeCompleted && auxState is { HasUnadvancedRead: true } repeatUnadvanced)
         {
             SequencePosition consumed = repeatUnadvanced.UnadvancedConsumed;
@@ -1810,12 +1822,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             repeatUnadvanced.UnadvancedConsumed = default;
             repeatUnadvanced.UnadvancedExamined = default;
             repeatUnadvanced.UnadvancedWasCompleted = false;
-            if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError))
+            if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError, repeatUnadvanced, out pendingUnadvancedRelease))
             {
-                repeatUnadvanced.HasUnadvancedRead = true;
-                repeatUnadvanced.UnadvancedConsumed = consumed;
-                repeatUnadvanced.UnadvancedExamined = consumed;
-                repeatUnadvanced.UnadvancedWasCompleted = wasCompleted;
+                repeatUnadvanced.RestoreUnadvancedRead(consumed, consumed, wasCompleted);
                 if (!SuppressCleanupFailure && releaseError is not null)
                 {
                     releaseFailure = ExceptionDispatchInfo.Capture(releaseError);
@@ -1823,9 +1832,10 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             }
         }
 
-        if (!PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask))
+        _ = PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask);
+        if (PipeAbandonedReadRegistry.CombineDrainTasks(pendingUnadvancedRelease, activeDrainTask) is { } combinedDrainTask)
         {
-            return WaitForActiveDrainAsync(this, activeDrainTask!, releaseFailure);
+            return WaitForActiveDrainAsync(this, combinedDrainTask, releaseFailure);
         }
 
         if (releaseFailure is not null)
@@ -1848,14 +1858,21 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         Task activeDrainTask,
         ExceptionDispatchInfo? releaseFailure = null)
     {
-        Task? pendingDrain = activeDrainTask;
-        while (pendingDrain is not null)
+        try
         {
-            await pendingDrain.ConfigureAwait(false);
-            if (PipeAbandonedReadRegistry.TryPrepareForDispose(owner.reader, owner.auxState?.AbandonedPendingRead, out pendingDrain))
+            Task? pendingDrain = activeDrainTask;
+            while (pendingDrain is not null)
             {
-                break;
+                await pendingDrain.ConfigureAwait(false);
+                if (PipeAbandonedReadRegistry.TryPrepareForDispose(owner.reader, owner.auxState?.AbandonedPendingRead, out pendingDrain))
+                {
+                    break;
+                }
             }
+        }
+        catch (Exception ex) when (ex is not StackOverflowException && owner.SuppressCleanupFailure)
+        {
+            _ = ex;
         }
 
         if (!owner.SuppressCleanupFailure)
@@ -1902,7 +1919,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 ref unadvanced.UnadvancedExamined,
                 ref unadvanced.UnadvancedWasCompleted,
                 cancellationToken,
-                out completedWithoutRead);
+                out completedWithoutRead,
+                unadvanced);
         }
         catch
         {

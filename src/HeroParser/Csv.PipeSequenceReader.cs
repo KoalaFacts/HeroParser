@@ -549,6 +549,11 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             return ValueTask.FromCanceled<bool>(cancellationToken);
         }
 
+        if (SuppressCleanupFailure)
+        {
+            SuppressCleanupFailure = false;
+        }
+
         if (auxState is { HasDeferredResult: true } cold)
         {
             cold.HasDeferredResult = false;

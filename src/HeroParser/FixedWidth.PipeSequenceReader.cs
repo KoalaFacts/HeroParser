@@ -604,6 +604,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
+            if (!Completed && SuppressCleanupFailure)
+            {
+                SuppressCleanupFailure = false;
+            }
+
             if (auxState is { HasDeferredResult: true } cold)
             {
                 cold.HasDeferredResult = false;

@@ -132,6 +132,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get => (lifecycleFlags & FLAG_SUPPRESS_CLEANUP_FAILURE) != 0;
+            set => SetLifecycleFlag(FLAG_SUPPRESS_CLEANUP_FAILURE, value);
         }
 
         internal void SuppressCleanupFailureOnDispose()
@@ -201,27 +202,34 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 return ValueTask.FromResult(false);
             }
 
+            if (!cancellationToken.IsCancellationRequested && SuppressCleanupFailure)
+            {
+                SuppressCleanupFailure = false;
+            }
+
+            bool incompleteSingleSegment = false;
             if (Validated
                 && !cancellationToken.IsCancellationRequested
                 && asyncState is not { HasDeferredResult: true }
                 && hasBufferedRead
                 && bufferedIsTrustedMemory
-                && TryTakeTrustedSingleSegmentLine(out JsonlLine next))
+                && TryTakeTrustedSingleSegmentLine(out JsonlLine next, out incompleteSingleSegment))
             {
                 Current = next;
                 Volatile.Write(ref lifecycleState, STATE_IDLE);
                 return ValueTask.FromResult(true);
             }
 
-            return MoveNextSlow();
+            return MoveNextSlow(incompleteSingleSegment);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool TryTakeTrustedSingleSegmentLine(out JsonlLine nextLine)
+        private bool TryTakeTrustedSingleSegmentLine(out JsonlLine nextLine, out bool incompleteSingleSegment)
         {
             if (!bufferedData.IsSingleSegment)
             {
                 nextLine = default;
+                incompleteSingleSegment = false;
                 return false;
             }
 
@@ -231,6 +239,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (lfIndex < 0)
             {
                 nextLine = default;
+                incompleteSingleSegment = true;
                 return false;
             }
 
@@ -238,6 +247,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (lineLength > options.MaxLineSizeBytes)
             {
                 nextLine = default;
+                incompleteSingleSegment = false;
                 return false;
             }
 
@@ -255,18 +265,19 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             bufferedData = bufferedData.Slice(lfIndex + 1);
             lineNumber++;
             nextLine = new JsonlLine(utf8, lineNumber);
+            incompleteSingleSegment = false;
             return true;
         }
 
-        private ValueTask<bool> MoveNextSlow()
+        private ValueTask<bool> MoveNextSlow(bool skipSingleSegmentScan = false)
         {
-            var scope = new MoveNextSlowScope(this);
+            var scope = new MoveNextSlowScope(this, skipSingleSegmentScan);
             var builder = AsyncValueTaskMethodBuilder<bool>.Create();
             builder.Start(ref scope);
             return scope.Result;
         }
 
-        private ValueTask<bool> MoveNextSlowCore()
+        private ValueTask<bool> MoveNextSlowCore(bool skipSingleSegmentScan)
         {
             bool handedOffToPending = false;
             try
@@ -362,7 +373,8 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                         ProcessReadResult(readTask.Result);
                     }
 
-                    BufferedStep step = TryAdvanceBuffered(out JsonlLine next);
+                    BufferedStep step = TryAdvanceBuffered(out JsonlLine next, skipSingleSegmentScan);
+                    skipSingleSegmentScan = false;
 
                     if (step == BufferedStep.Produced)
                     {
@@ -418,11 +430,11 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             return await MoveNextSlow().ConfigureAwait(false);
         }
 
-        private struct MoveNextSlowScope(LineEnumerator owner) : IAsyncStateMachine
+        private struct MoveNextSlowScope(LineEnumerator owner, bool skipSingleSegmentScan) : IAsyncStateMachine
         {
             public ValueTask<bool> Result;
 
-            public void MoveNext() => Result = owner.MoveNextSlowCore();
+            public void MoveNext() => Result = owner.MoveNextSlowCore(skipSingleSegmentScan);
             public readonly void SetStateMachine(IAsyncStateMachine stateMachine) { }
         }
 
@@ -565,12 +577,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
 
             if (bufferedIsCompleted && !bufferedData.IsEmpty && bufferedData.Length <= options.MaxLineSizeBytes)
             {
-                ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, bufferedIsTrustedMemory, stripUtf8Bom: !FirstLineEmitted, ref rentedLineBuffer);
-                FirstLineEmitted = true;
-                // Keep hasBufferedRead true until the next MoveNextAsync or DisposeAsync so the borrowed pipe segment stays valid.
-                bufferedData = bufferedData.Slice(bufferedData.Length);
-                lineNumber++;
-                nextLine = new JsonlLine(utf8, lineNumber);
+                nextLine = TakeTrailingCompletedLine();
                 oversizedNextStart = default;
                 return TakeBufferedResult.Produced;
             }
@@ -580,8 +587,29 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             return TakeBufferedResult.IncompleteOrEof;
         }
 
-        private BufferedStep TryAdvanceBuffered(out JsonlLine nextLine)
+        private JsonlLine TakeTrailingCompletedLine()
         {
+            ReadOnlyMemory<byte> utf8 = BorrowLineMemory(bufferedData, bufferedIsTrustedMemory, stripUtf8Bom: !FirstLineEmitted, ref rentedLineBuffer);
+            FirstLineEmitted = true;
+            // Keep hasBufferedRead true until the next MoveNextAsync or DisposeAsync so the borrowed pipe segment stays valid.
+            bufferedData = bufferedData.Slice(bufferedData.Length);
+            lineNumber++;
+            return new JsonlLine(utf8, lineNumber);
+        }
+
+        private BufferedStep TryAdvanceBuffered(out JsonlLine nextLine, bool skipSingleSegmentScan = false)
+        {
+            if (skipSingleSegmentScan)
+            {
+                if (bufferedIsCompleted && !bufferedData.IsEmpty && bufferedData.Length <= options.MaxLineSizeBytes)
+                {
+                    nextLine = TakeTrailingCompletedLine();
+                    return BufferedStep.Produced;
+                }
+
+                return CompleteBufferedStep(TakeBufferedResult.IncompleteOrEof, default, out nextLine);
+            }
+
             TakeBufferedResult takeResult = TryTakeBufferedLine(out nextLine, out SequencePosition oversizedNextStart);
             if (takeResult == TakeBufferedResult.Produced)
             {

@@ -225,12 +225,54 @@ jobs:
             return file ? fs.readFileSync(path.join(resultsDir, file), 'utf8') : null;
           }
 
+          // Validates that the BenchmarkDotNet markdown table contains measured rows and no NA/empty Mean cells.
+          function validateReportMeasurements(report, label) {
+            const lines = report.split(/\r?\n/);
+            let meanIndex = -1;
+            let inTableBody = false;
+            let measuredRows = 0;
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line.startsWith('|')) {
+                if (inTableBody) {
+                  inTableBody = false;
+                }
+                meanIndex = -1;
+                continue;
+              }
+              const cells = line.split('|').slice(1, -1).map(c => c.replace(/\*\*/g, '').trim());
+              if (!inTableBody) {
+                const candidateMean = cells.indexOf('Mean');
+                if (candidateMean >= 0 && cells[0] === 'Method') {
+                  meanIndex = candidateMean;
+                } else if (meanIndex >= 0 && cells.every(c => /^:?-{2,}:?$/.test(c))) {
+                  inTableBody = true;
+                }
+                continue;
+              }
+              const method = cells[0] || '';
+              if (method === '') continue;
+              measuredRows++;
+              const mean = (cells[meanIndex] || '').trim();
+              if (mean === '' || mean === 'NA' || mean === '?' || mean === '-') {
+                core.setFailed(`${label} contains an unmeasured/failed benchmark row for "${method}" (Mean: "${mean || '<empty>'}").`);
+                return false;
+              }
+            }
+            if (measuredRows === 0) {
+              core.setFailed(`${label} contains no measured benchmark rows.`);
+              return false;
+            }
+            return true;
+          }
+
           const sections = [];
 
           const short = sha => sha.slice(0, 7);
 
           const throughput = readReport(artifactsRoot);
           if (throughput) {
+            validateReportMeasurements(throughput, `Throughput benchmark (${short(process.env.HEAD_SHA)})`);
             sections.push(`## Benchmark Results (${{ matrix.framework }})\n\n${throughput}`);
           } else {
             core.setFailed(`Throughput benchmark on ${short(process.env.HEAD_SHA)} produced no Markdown report.`);
@@ -250,9 +292,13 @@ jobs:
             const baseExpected = fs.existsSync(path.join(artifactsRoot, dir, '.base-expected'));
             if (!head) {
               core.setFailed(`Head benchmark group "${title}" ran on ${short(process.env.HEAD_SHA)} but produced no Markdown report.`);
+            } else {
+              validateReportMeasurements(head, `Head benchmark group "${title}" (${short(process.env.HEAD_SHA)})`);
             }
             if (baseExpected && !base) {
               core.setFailed(`Base benchmark group "${title}" ran on ${short(process.env.BASE_SHA)} but produced no Markdown report.`);
+            } else if (base) {
+              validateReportMeasurements(base, `Base benchmark group "${title}" (${short(process.env.BASE_SHA)})`);
             }
             if (base && head) {
               sections.push(

@@ -473,28 +473,23 @@ internal static class PipeAbandonedReadRegistry
 
         if (!gotProbe1)
         {
-            // When prior AdvanceTo already forwarded on Pipe.Reader or StreamPipeReader (non-EOF), TryRead
-            // returns false; only replay an EOF position if the StreamPipeReader segment has not been freed.
-            if (wasCompleted && savedConsumed.GetObject() is { } obj)
+            // When prior AdvanceTo(End, End) already forwarded and freed the tail segment on Pipe.Reader or
+            // StreamPipeReader, seg.Memory.Length is reset below savedConsumed.GetInteger(). Otherwise,
+            // calling AdvanceTo releases AsyncOnly/StreamPipeReader active reads and is an idempotent no-op
+            // on Pipe.Reader after TryRead == false.
+            bool segmentAlreadyFreed = savedConsumed.GetObject() is ReadOnlySequenceSegment<byte> seg
+                && seg.Memory.Length < savedConsumed.GetInteger();
+            if (!segmentAlreadyFreed)
             {
-                if (obj is ReadOnlySequenceSegment<byte> seg && seg.Memory.Length < savedConsumed.GetInteger())
+                try
                 {
-                    error = null;
-                    return true;
+                    reader.AdvanceTo(savedConsumed, savedConsumed);
                 }
-
-                if (savedConsumed.GetInteger() > 0)
+                catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
                 {
-                    try
-                    {
-                        reader.AdvanceTo(savedConsumed, savedConsumed);
-                    }
-                    catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
-                    {
-                        consumed = savedConsumed;
-                        error = advanceEx;
-                        return false;
-                    }
+                    consumed = savedConsumed;
+                    error = advanceEx;
+                    return false;
                 }
             }
 
@@ -639,26 +634,26 @@ internal static class PipeAbandonedReadRegistry
 
         if (!gotProbe1)
         {
+            bool segmentAlreadyFreed = savedConsumed.GetObject() is ReadOnlySequenceSegment<byte> seg
+                && seg.Memory.Length < savedConsumed.GetInteger();
+            if (!segmentAlreadyFreed)
+            {
+                try
+                {
+                    reader.AdvanceTo(savedConsumed, savedExamined);
+                }
+                catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+                {
+                    hasUnadvancedRead = true;
+                    consumed = savedConsumed;
+                    examined = savedExamined;
+                    wasCompleted = savedWasCompleted;
+                    throw;
+                }
+            }
+
             if (savedWasCompleted)
             {
-                if (savedConsumed.GetObject() is { } obj
-                    && !(obj is ReadOnlySequenceSegment<byte> seg && seg.Memory.Length < savedConsumed.GetInteger())
-                    && (savedConsumed.GetInteger() > 0 || !savedConsumed.Equals(savedExamined)))
-                {
-                    try
-                    {
-                        reader.AdvanceTo(savedConsumed, savedExamined);
-                    }
-                    catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
-                    {
-                        hasUnadvancedRead = true;
-                        consumed = savedConsumed;
-                        examined = savedExamined;
-                        wasCompleted = true;
-                        throw;
-                    }
-                }
-
                 completedWithoutRead = true;
                 return default;
             }
@@ -799,6 +794,7 @@ internal interface IPipePendingReadHost
     bool TryAdvancePendingBuffered(CancellationToken cancellationToken, out bool hasRow);
     void OnPendingReadAwaitingGetResult();
     void OnPendingReadCompleted();
+    void OnPendingReadFaulted(Exception exception);
 }
 
 /// <summary>
@@ -1721,6 +1717,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
         Volatile.Write(ref publishingState, publishToken);
         try
         {
+            owner.OnPendingReadFaulted(exception);
             Volatile.Write(ref awaitingGetResult, 1);
             owner.OnPendingReadAwaitingGetResult();
             core.RunContinuationsAsynchronously = !RuntimeHelpers.TryEnsureSufficientExecutionStack();

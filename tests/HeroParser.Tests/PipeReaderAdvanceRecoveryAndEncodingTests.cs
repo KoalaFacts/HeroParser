@@ -746,6 +746,224 @@ public sealed partial class PipeReaderAdvanceRecoveryAndEncodingTests
         await pipe.Reader.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task AsyncOnlyPipeReader_AdvanceFaultBeforeForwarding_RecoversOnRetryAndDispose()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1a. JSONL retry MoveNextAsync after pre-forward AdvanceTo fault when TryRead always returns false.
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("{\"value\":"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var proxy = new AsyncOnlyFaultAdvancePipeReader(pipe.Reader);
+            await using var enumerator = Jsonl.ReadLinesAsync(proxy, cancellationToken: ct).GetAsyncEnumerator(ct);
+
+            var advanceEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("transient-advance", advanceEx.Message);
+
+            await pipe.Writer.WriteAsync("1}\n"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("{\"value\":1}", enumerator.Current.ToString());
+            Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        // 1b. JSONL DisposeAsync + reopen inner PipeReader after pre-forward AdvanceTo fault when TryRead always returns false.
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("{\"value\":"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var proxy = new AsyncOnlyFaultAdvancePipeReader(pipe.Reader);
+
+            await using (var enumerator = Jsonl.ReadLinesAsync(proxy, cancellationToken: ct).GetAsyncEnumerator(ct))
+            {
+                var advanceEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("transient-advance", advanceEx.Message);
+            }
+
+            await pipe.Writer.WriteAsync("1}\n"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            List<string> lines = [];
+            await foreach (JsonlLine line in Jsonl.ReadLinesAsync(pipe.Reader, cancellationToken: ct))
+            {
+                lines.Add(line.ToString());
+            }
+
+            Assert.Equal(["{\"value\":1}"], lines);
+            await pipe.Reader.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+        }
+
+        // 2. CSV (CreatePipeSequenceReader) retry + dispose/reopen when TryRead always returns false.
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("a,1\nbb,"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var proxy = new AsyncOnlyFaultAdvancePipeReader(pipe.Reader);
+            await using var csv = Csv.CreatePipeSequenceReader(proxy, new CsvReadOptions { UseSimdIfAvailable = true });
+
+            Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("a", csv.Current[0].ToString());
+
+            var advanceEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("transient-advance", advanceEx.Message);
+
+            await pipe.Writer.WriteAsync("2\n"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("bb", csv.Current[0].ToString());
+            Assert.Equal("2", csv.Current[1].ToString());
+            Assert.False(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+
+        // 3. FixedWidth (ReadFromPipeReaderAsync) retry + dispose when TryRead always returns false.
+        {
+            var pipe = new Pipe();
+            await pipe.Writer.WriteAsync("ROW1\nROW"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            var proxy = new AsyncOnlyFaultAdvancePipeReader(pipe.Reader);
+            await using var enumerator = FixedWidth.ReadFromPipeReaderAsync(proxy, new FixedWidthReadOptions { HasHeaderRow = false }, ct).GetAsyncEnumerator(ct);
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("ROW1", Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+
+            var advanceEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("transient-advance", advanceEx.Message);
+
+            await pipe.Writer.WriteAsync("2\n"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.True(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("ROW2", Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+            Assert.False(await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task StreamBackedPipeReaders_AdvanceFaultAfterEarlierExaminedRefill_PreservesExactRows()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        foreach (bool forwardBeforeThrow in new[] { false, true })
+        {
+            foreach (bool fullConsumeSecondRead in new[] { false, true })
+            {
+                // CSV: Read 1 ("a,1\nb,2") refills with examined=End (Call 1 succeeds, setting _isExamined=true),
+                // Read 2 adds "\n" (full consume) or "\nc,3" (partial consume) and faults on AdvanceTo Call 2,
+                // then Read 3 delivers "d,4\n".
+                {
+                    byte[] c1 = "a,1\nb,2"u8.ToArray();
+                    byte[] c2 = fullConsumeSecondRead ? "\n"u8.ToArray() : "\nc,3"u8.ToArray();
+                    byte[] c3 = fullConsumeSecondRead ? "d,4\n"u8.ToArray() : "\nd,4\n"u8.ToArray();
+                    await using var stream = new ChunkedMemoryStream([c1, c2, c3]);
+                    var proxy = new FaultOnNthAdvancePipeReader(PipeReader.Create(stream), faultCallNumber: 2, forwardBeforeThrow);
+                    await using var csv = Csv.CreatePipeSequenceReader(proxy, new CsvReadOptions { UseSimdIfAvailable = true });
+
+                    List<string> actual = [];
+                    while (true)
+                    {
+                        bool moved;
+                        try
+                        {
+                            moved = await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                        }
+                        catch (InvalidOperationException ex) when (ex.Message == "nth-advance-fault")
+                        {
+                            continue;
+                        }
+
+                        if (!moved)
+                        {
+                            break;
+                        }
+
+                        actual.Add($"{csv.Current[0].ToString()}:{csv.Current[1].ToString()}");
+                    }
+
+                    string[] expected = fullConsumeSecondRead
+                        ? ["a:1", "b:2", "d:4"]
+                        : ["a:1", "b:2", "c:3", "d:4"];
+                    Assert.Equal(expected, actual);
+                }
+
+                // FixedWidth: Same multi-read StreamPipeReader transition with fault on AdvanceTo Call 2.
+                {
+                    byte[] c1 = "ROW1\nRO"u8.ToArray();
+                    byte[] c2 = fullConsumeSecondRead ? "W2\n"u8.ToArray() : "W2\nROW"u8.ToArray();
+                    byte[] c3 = fullConsumeSecondRead ? "ROW4\n"u8.ToArray() : "3\nROW4\n"u8.ToArray();
+                    await using var stream = new ChunkedMemoryStream([c1, c2, c3]);
+                    var proxy = new FaultOnNthAdvancePipeReader(PipeReader.Create(stream), faultCallNumber: 2, forwardBeforeThrow);
+                    await using var enumerator = FixedWidth.ReadFromPipeReaderAsync(proxy, new FixedWidthReadOptions { HasHeaderRow = false }, ct).GetAsyncEnumerator(ct);
+
+                    List<string> actual = [];
+                    while (true)
+                    {
+                        bool moved;
+                        try
+                        {
+                            moved = await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                        }
+                        catch (InvalidOperationException ex) when (ex.Message == "nth-advance-fault")
+                        {
+                            continue;
+                        }
+
+                        if (!moved)
+                        {
+                            break;
+                        }
+
+                        actual.Add(Encoding.UTF8.GetString(enumerator.Current.RawRecord));
+                    }
+
+                    string[] expected = fullConsumeSecondRead
+                        ? ["ROW1", "ROW2", "ROW4"]
+                        : ["ROW1", "ROW2", "ROW3", "ROW4"];
+                    Assert.Equal(expected, actual);
+                }
+
+                // JSONL: Same multi-read StreamPipeReader transition with fault on AdvanceTo Call 2.
+                {
+                    byte[] c1 = "{\"k\":1}\n{\"k\":2"u8.ToArray();
+                    byte[] c2 = fullConsumeSecondRead ? "}\n"u8.ToArray() : "}\n{\"k\":3"u8.ToArray();
+                    byte[] c3 = fullConsumeSecondRead ? "{\"k\":4}\n"u8.ToArray() : "}\n{\"k\":4}\n"u8.ToArray();
+                    await using var stream = new ChunkedMemoryStream([c1, c2, c3]);
+                    var proxy = new FaultOnNthAdvancePipeReader(PipeReader.Create(stream), faultCallNumber: 2, forwardBeforeThrow);
+                    await using var enumerator = Jsonl.ReadLinesAsync(proxy, cancellationToken: ct).GetAsyncEnumerator(ct);
+
+                    List<string> actual = [];
+                    while (true)
+                    {
+                        bool moved;
+                        try
+                        {
+                            moved = await enumerator.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+                        }
+                        catch (InvalidOperationException ex) when (ex.Message == "nth-advance-fault")
+                        {
+                            continue;
+                        }
+
+                        if (!moved)
+                        {
+                            break;
+                        }
+
+                        actual.Add(enumerator.Current.ToString());
+                    }
+
+                    string[] expected = fullConsumeSecondRead
+                        ? ["{\"k\":1}", "{\"k\":2}", "{\"k\":4}"]
+                        : ["{\"k\":1}", "{\"k\":2}", "{\"k\":3}", "{\"k\":4}"];
+                    Assert.Equal(expected, actual);
+                }
+            }
+        }
+    }
+
     private static async Task WriteInChunksAsync(PipeWriter writer, byte[] payload, int chunkSize, CancellationToken ct)
     {
         try
@@ -986,5 +1204,106 @@ public sealed partial class PipeReaderAdvanceRecoveryAndEncodingTests
                 innerAwaiter.OnCompleted(() => continuation(state));
             }
         }
+    }
+
+    private sealed class AsyncOnlyFaultAdvancePipeReader(PipeReader inner) : PipeReader
+    {
+        private bool faulted;
+
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            if (!faulted)
+            {
+                faulted = true;
+                throw new InvalidOperationException("transient-advance");
+            }
+
+            inner.AdvanceTo(consumed, examined);
+        }
+
+        public override void CancelPendingRead() => inner.CancelPendingRead();
+        public override void Complete(Exception? exception = null) => inner.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => inner.CompleteAsync(exception);
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default) => inner.ReadAsync(cancellationToken);
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+    }
+
+    private sealed class FaultOnNthAdvancePipeReader(
+        PipeReader inner,
+        int faultCallNumber,
+        bool forwardBeforeThrow) : PipeReader
+    {
+        private int advanceCalls;
+
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            if (Interlocked.Increment(ref advanceCalls) == faultCallNumber)
+            {
+                if (forwardBeforeThrow)
+                {
+                    inner.AdvanceTo(consumed, examined);
+                }
+
+                throw new InvalidOperationException("nth-advance-fault");
+            }
+
+            inner.AdvanceTo(consumed, examined);
+        }
+
+        public override void CancelPendingRead() => inner.CancelPendingRead();
+        public override void Complete(Exception? exception = null) => inner.Complete(exception);
+        public override ValueTask CompleteAsync(Exception? exception = null) => inner.CompleteAsync(exception);
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default) => inner.ReadAsync(cancellationToken);
+        public override bool TryRead(out ReadResult result) => inner.TryRead(out result);
+    }
+
+    private sealed class ChunkedMemoryStream(byte[][] chunks) : Stream
+    {
+        private int chunkIndex;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (chunkIndex >= chunks.Length)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            byte[] chunk = chunks[chunkIndex++];
+            if (chunk.Length > buffer.Length)
+            {
+                throw new InvalidOperationException($"Destination buffer ({buffer.Length}) smaller than chunk ({chunk.Length}).");
+            }
+
+            chunk.CopyTo(buffer);
+            return ValueTask.FromResult(chunk.Length);
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
+            => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
     }
 }

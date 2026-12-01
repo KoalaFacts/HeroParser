@@ -325,6 +325,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     private const ushort FLAG_BUFFERED_IS_COMPLETED = 1 << 7;
     private const ushort FLAG_RETAINED_TRUSTED_TAIL = 1 << 8;
     private const ushort FLAG_PIPE_COMPLETED = 1 << 9;
+    private const ushort FLAG_SUPPRESS_CLEANUP_FAILURE = 1 << 10;
 
     private sealed class AuxState
     {
@@ -429,6 +430,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get => (readerFlags & FLAG_PIPE_COMPLETED) != 0;
         set => SetReaderFlag(FLAG_PIPE_COMPLETED, value);
+    }
+
+    private bool SuppressCleanupFailure
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (readerFlags & FLAG_SUPPRESS_CLEANUP_FAILURE) != 0;
+        set => SetReaderFlag(FLAG_SUPPRESS_CLEANUP_FAILURE, value);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -583,6 +591,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
         catch (CsvException ex)
         {
+            SuppressCleanupFailure = true;
             return ValueTask.FromException<bool>(ex);
         }
         finally
@@ -701,6 +710,11 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
+            if (ex is CsvException or IOException)
+            {
+                SuppressCleanupFailure = true;
+            }
+
             return ValueTask.FromException<bool>(ex);
         }
         finally
@@ -1124,6 +1138,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     bool IPipePendingReadHost.HasCompletedPipeReader => PipeCompleted;
     void IPipePendingReadHost.OnPendingReadAwaitingGetResult() => _ = Interlocked.CompareExchange(ref lifecycleState, STATE_AWAITING_GET_RESULT, STATE_PENDING);
     void IPipePendingReadHost.OnPendingReadCompleted() => _ = Interlocked.CompareExchange(ref lifecycleState, STATE_IDLE, STATE_AWAITING_GET_RESULT);
+    void IPipePendingReadHost.OnPendingReadFaulted(Exception exception)
+    {
+        if (exception is CsvException or IOException)
+        {
+            SuppressCleanupFailure = true;
+        }
+    }
 
     void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
     {
@@ -1571,7 +1592,10 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    releaseFailure = ExceptionDispatchInfo.Capture(ex);
+                    if (!SuppressCleanupFailure)
+                    {
+                        releaseFailure = ExceptionDispatchInfo.Capture(ex);
+                    }
                 }
             }
             else if (auxState is { HasUnadvancedRead: true } unadvanced)
@@ -1588,7 +1612,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     unadvanced.UnadvancedConsumed = consumed;
                     unadvanced.UnadvancedExamined = consumed;
                     unadvanced.UnadvancedWasCompleted = wasCompleted;
-                    if (releaseError is not null)
+                    if (!SuppressCleanupFailure && releaseError is not null)
                     {
                         releaseFailure = ExceptionDispatchInfo.Capture(releaseError);
                     }
@@ -1613,12 +1637,20 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             catch (Exception completeEx) when (completeEx is not StackOverflowException)
             {
                 DrainAbandonedPendingReadIfCompleted();
+                ExceptionDispatchInfo? failureToRethrow = SuppressCleanupFailure
+                    ? null
+                    : ExceptionDispatchInfo.Capture(completeEx);
                 if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(reader, auxState?.AbandonedPendingRead, out Task? faultedDrainTask))
                 {
                     return WaitPostCompleteDrainAndRethrowAsync(
                         this,
                         faultedDrainTask!,
-                        ExceptionDispatchInfo.Capture(completeEx));
+                        failureToRethrow);
+                }
+
+                if (SuppressCleanupFailure)
+                {
+                    return default;
                 }
 
                 throw;
@@ -1635,12 +1667,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     DrainAbandonedPendingReadIfCompleted();
                 }
 
+                ExceptionDispatchInfo? releaseFailureToThrow = SuppressCleanupFailure ? null : releaseFailure;
                 if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(reader, auxState?.AbandonedPendingRead, out Task? syncDrainTask))
                 {
-                    return WaitPostCompleteDrainAndRethrowAsync(this, syncDrainTask!, releaseFailure);
+                    return WaitPostCompleteDrainAndRethrowAsync(this, syncDrainTask!, releaseFailureToThrow);
                 }
 
-                releaseFailure?.Throw();
+                releaseFailureToThrow?.Throw();
                 return default;
             }
 
@@ -1648,12 +1681,22 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
         catch (OperationCanceledException oce)
         {
+            if (SuppressCleanupFailure)
+            {
+                return default;
+            }
+
             var builder = AsyncValueTaskMethodBuilder.Create();
             builder.SetException(oce);
             return builder.Task;
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
+            if (SuppressCleanupFailure)
+            {
+                return default;
+            }
+
             return ValueTask.FromException(ex);
         }
         finally
@@ -1706,13 +1749,20 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             {
                 await owner.reader.CompleteAsync().ConfigureAwait(false);
             }
+            catch (Exception ex) when (ex is not StackOverflowException && owner.SuppressCleanupFailure)
+            {
+                // Preserve the primary read or setup failure when cleanup also faults.
+            }
             finally
             {
                 await WaitForPostCompleteAbandonedDrainAsync(owner).ConfigureAwait(false);
             }
         }
 
-        releaseFailure?.Throw();
+        if (!owner.SuppressCleanupFailure)
+        {
+            releaseFailure?.Throw();
+        }
     }
 
     private static async ValueTask DisposeSlowAsync(
@@ -1724,12 +1774,19 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         {
             await completeTask.ConfigureAwait(false);
         }
+        catch (Exception ex) when (ex is not StackOverflowException && owner.SuppressCleanupFailure)
+        {
+            // Preserve the primary read or setup failure when cleanup also faults.
+        }
         finally
         {
             await WaitForPostCompleteAbandonedDrainAsync(owner).ConfigureAwait(false);
         }
 
-        releaseFailure?.Throw();
+        if (!owner.SuppressCleanupFailure)
+        {
+            releaseFailure?.Throw();
+        }
     }
 
     private static async ValueTask WaitForPostCompleteAbandonedDrainAsync(CsvPipeSequenceReader owner)

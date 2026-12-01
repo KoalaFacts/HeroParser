@@ -640,6 +640,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
                 }
                 catch (FixedWidthException ex)
                 {
+                    SuppressCleanupFailure = true;
                     return ValueTask.FromException<bool>(ex);
                 }
             }
@@ -762,6 +763,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
+            if (ex is FixedWidthException or IOException)
+            {
+                SuppressCleanupFailure = true;
+            }
+
             return ValueTask.FromException<bool>(ex);
         }
         finally
@@ -893,6 +899,13 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     bool IPipePendingReadHost.HasCompletedPipeReader => PipeCompleted;
     void IPipePendingReadHost.OnPendingReadAwaitingGetResult() => _ = Interlocked.CompareExchange(ref lifecycleState, STATE_AWAITING_GET_RESULT, STATE_PENDING);
     void IPipePendingReadHost.OnPendingReadCompleted() => _ = Interlocked.CompareExchange(ref lifecycleState, STATE_IDLE, STATE_AWAITING_GET_RESULT);
+    void IPipePendingReadHost.OnPendingReadFaulted(Exception exception)
+    {
+        if (exception is FixedWidthException or IOException)
+        {
+            SuppressCleanupFailure = true;
+        }
+    }
 
     void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
     {

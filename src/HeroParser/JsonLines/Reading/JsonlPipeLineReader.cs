@@ -382,6 +382,11 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
             catch (Exception ex) when (ex is not StackOverflowException)
             {
+                if (ex is JsonlException or IOException)
+                {
+                    SuppressCleanupFailureOnDispose();
+                }
+
                 return ValueTask.FromException<bool>(ex);
             }
             finally
@@ -456,6 +461,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         bool IPipePendingReadHost.HasCompletedPipeReader => false;
         void IPipePendingReadHost.OnPendingReadAwaitingGetResult() => _ = Interlocked.CompareExchange(ref lifecycleState, STATE_AWAITING_GET_RESULT, STATE_PENDING);
         void IPipePendingReadHost.OnPendingReadCompleted() => _ = Interlocked.CompareExchange(ref lifecycleState, STATE_IDLE, STATE_AWAITING_GET_RESULT);
+        void IPipePendingReadHost.OnPendingReadFaulted(Exception exception)
+        {
+            if (exception is JsonlException or IOException)
+            {
+                SuppressCleanupFailureOnDispose();
+            }
+        }
 
         void IPipePendingReadHost.DetachPendingRead(bool keepForDeferredDrain)
         {

@@ -236,7 +236,9 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         byte[]? commentPrefix = !options.RecordLength.HasValue
             && options.CommentCharacter is { } commentChar
             && ((commentChar > 0x7F && !isUtf8)
-                || (encoding is not null && CanDecoderFallbackProduceComment(encoding, commentChar)))
+                || (encoding is not null
+                    && (stateFlags & FLAG_UTF8_REPLACEMENT_FALLBACK) == 0
+                    && CanDecoderFallbackProduceComment(encoding, commentChar)))
             ? ResolveCommentPrefix(encoding!, commentChar, out decodeFallback)
             : null;
         bool validateDiscardedRows = encoding is not null

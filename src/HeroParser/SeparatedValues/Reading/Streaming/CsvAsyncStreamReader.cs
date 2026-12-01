@@ -573,13 +573,14 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             if (result.RowLength == 0)
                 continue;
 
-            rowCount++;
-            if (rowCount > options.MaxRowCount)
+            if (rowCount >= options.MaxRowCount)
             {
                 throw new CsvException(
                     CsvErrorCode.TooManyRows,
                     $"CSV exceeds maximum row limit of {options.MaxRowCount}");
             }
+
+            rowCount++;
 
             if (remainingSkipRows > 0)
             {
@@ -638,13 +639,14 @@ public sealed class CsvAsyncStreamReader : IAsyncDisposable
             throw CsvException.RowSizeLimitExceeded(maxRowSize, isUtf8: true);
         }
 
-        rowCount++;
-        if (rowCount > options.MaxRowCount)
+        if (rowCount >= options.MaxRowCount)
         {
             throw new CsvException(
                 CsvErrorCode.TooManyRows,
                 $"CSV exceeds maximum row limit of {options.MaxRowCount}");
         }
+
+        rowCount++;
 
         if (remainingSkipRows > 0)
         {

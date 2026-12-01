@@ -1028,6 +1028,16 @@ public static partial class Csv
         return false;
     }
 
+    internal static void EnsureCanAddRow(int currentRowCount, int maxRowCount)
+    {
+        if (currentRowCount >= maxRowCount)
+        {
+            throw new CsvException(
+                CsvErrorCode.TooManyRows,
+                $"CSV exceeds maximum row limit of {maxRowCount}");
+        }
+    }
+
     internal static void EnsureRowCount(int rowNumber, int maxRowCount)
     {
         if (rowNumber > maxRowCount)

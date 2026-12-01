@@ -1004,8 +1004,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     continue;
                 }
 
+                Csv.EnsureCanAddRow(rowNumber, options.MaxRowCount);
                 rowNumber++;
-                Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
 
                 if (remainingSkipRows > 0)
                 {
@@ -1065,7 +1065,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                         break;
                     }
 
-                    columnCount = Csv.ParsePipeSequenceRow(rowData, options, rowNumber + 1, quote, escape, columnEndsBuffer);
+                    columnCount = Csv.ParsePipeSequenceRow(
+                        rowData,
+                        options,
+                        rowNumber < int.MaxValue ? rowNumber + 1 : int.MaxValue,
+                        quote,
+                        escape,
+                        columnEndsBuffer);
                     // Comments and ordinary rows both count actual physical newlines,
                     // including any CRLF crossing from field data into the terminator.
                     newlineCount = TrackLineNumbers
@@ -1086,8 +1092,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     continue;
                 }
 
+                Csv.EnsureCanAddRow(rowNumber, options.MaxRowCount);
                 rowNumber++;
-                Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
 
                 if (remainingSkipRows > 0)
                 {
@@ -1126,7 +1132,13 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     sourceLineNumber += Csv.CountNewlines(buffer);
                 }
 
-                int columnCount = Csv.ParsePipeSequenceRow(buffer, options, rowNumber + 1, quote, escape, columnEndsBuffer);
+                int columnCount = Csv.ParsePipeSequenceRow(
+                    buffer,
+                    options,
+                    rowNumber < int.MaxValue ? rowNumber + 1 : int.MaxValue,
+                    quote,
+                    escape,
+                    columnEndsBuffer);
                 if (columnCount == 0)
                 {
                     ReleaseBufferedRead(buffer.End);
@@ -1134,8 +1146,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
                     return true;
                 }
 
+                Csv.EnsureCanAddRow(rowNumber, options.MaxRowCount);
                 rowNumber++;
-                Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
 
                 if (remainingSkipRows > 0)
                 {
@@ -1294,8 +1306,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         try
         {
             Csv.EnsureRowSize(rowLength, options.MaxRowSize);
+            Csv.EnsureCanAddRow(rowNumber, options.MaxRowCount);
             rowNumber++;
-            Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
             throw new InvalidOperationException("Unreachable: expected CSV limit validation failure.");
         }
         catch (CsvException ex)
@@ -1533,8 +1545,8 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     {
         Csv.EnsureRowSize(row.Length, options.MaxRowSize);
 
+        Csv.EnsureCanAddRow(rowNumber, options.MaxRowCount);
         rowNumber++;
-        Csv.EnsureRowCount(rowNumber, options.MaxRowCount);
 
         if (remainingSkipRows > 0)
         {

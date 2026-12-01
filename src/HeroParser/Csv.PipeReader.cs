@@ -240,6 +240,11 @@ internal sealed class CsvPipeRowAsyncEnumerable(
 
                 if (moveNextTask.IsFaulted)
                 {
+                    if (sr.ConsumeLastMoveNextWasRetryable())
+                    {
+                        return moveNextTask;
+                    }
+
                     handedOff = true;
                     return DisposeOnTerminalFailureAsync(moveNextTask);
                 }
@@ -385,6 +390,7 @@ internal sealed class CsvPipeRowAsyncEnumerable(
             private void OnMoveNextCompletedCore()
             {
                 bool result = false;
+                bool failedDuringRowCopy = false;
                 Exception? failure = null;
                 try
                 {
@@ -398,8 +404,10 @@ internal sealed class CsvPipeRowAsyncEnumerable(
                     {
                         owner.pendingCurrentMaterialization = true;
                         owner.cancellationToken.ThrowIfCancellationRequested();
+                        failedDuringRowCopy = true;
                         owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
                         owner.pendingCurrentMaterialization = false;
+                        failedDuringRowCopy = false;
                         result = true;
                     }
                 }
@@ -411,7 +419,8 @@ internal sealed class CsvPipeRowAsyncEnumerable(
 
                 if (failure is not null)
                 {
-                    if (failure is CsvException or IOException)
+                    bool isRetryable = !failedDuringRowCopy && (owner.sequenceReader?.ConsumeLastMoveNextWasRetryable() ?? false);
+                    if (failure is CsvException or IOException && !isRetryable)
                     {
                         ValueTask disposeTask = owner.CompleteSequenceReaderOnTerminalFailure();
                         if (disposeTask.IsCompleted)

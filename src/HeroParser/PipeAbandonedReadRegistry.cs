@@ -106,12 +106,32 @@ internal interface IPipeAbandonedRead
 
 internal static class PipeAbandonedReadRegistry
 {
-    private static readonly ConditionalWeakTable<PipeReader, List<IPipeAbandonedRead>> table = [];
+    private sealed class Bucket
+    {
+        public readonly List<IPipeAbandonedRead> Entries = [];
+
+        ~Bucket()
+        {
+            int remaining;
+            lock (Entries)
+            {
+                remaining = Entries.Count;
+                Entries.Clear();
+            }
+
+            if (remaining != 0)
+            {
+                _ = Interlocked.Add(ref activeCount, -remaining);
+            }
+        }
+    }
+
+    private static readonly ConditionalWeakTable<PipeReader, Bucket> table = [];
     private static int activeCount;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool HasActiveReads(PipeReader reader)
-        => Volatile.Read(ref activeCount) != 0 && table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket) && HasEntries(bucket);
+        => Volatile.Read(ref activeCount) != 0 && table.TryGetValue(reader, out Bucket? bucket) && HasEntries(bucket.Entries);
 
     private static bool HasEntries(List<IPipeAbandonedRead> bucket)
     {
@@ -125,12 +145,12 @@ internal static class PipeAbandonedReadRegistry
     public static void DrainCompleted(PipeReader reader, IPipeAbandonedRead? localAbandoned = null)
     {
         _ = localAbandoned?.TryDrainCompleted();
-        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out Bucket? bucket))
         {
             return;
         }
 
-        DrainCompletedBucket(bucket);
+        DrainCompletedBucket(bucket.Entries);
     }
 
     private static void DrainCompletedBucket(List<IPipeAbandonedRead> bucket)
@@ -167,13 +187,13 @@ internal static class PipeAbandonedReadRegistry
             return false;
         }
 
-        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out Bucket? bucket))
         {
             activeDrainTask = null;
             return true;
         }
 
-        return TryPrepareBucketForDispose(bucket, out activeDrainTask);
+        return TryPrepareBucketForDispose(bucket.Entries, out activeDrainTask);
     }
 
     private static bool TryPrepareBucketForDispose(List<IPipeAbandonedRead> bucket, out Task? activeDrainTask)
@@ -224,13 +244,13 @@ internal static class PipeAbandonedReadRegistry
             return false;
         }
 
-        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out Bucket? bucket))
         {
             activeDrainTask = null;
             return true;
         }
 
-        return TryWaitBucketForInFlightAdvance(bucket, out activeDrainTask);
+        return TryWaitBucketForInFlightAdvance(bucket.Entries, out activeDrainTask);
     }
 
     private static bool TryWaitBucketForInFlightAdvance(List<IPipeAbandonedRead> bucket, out Task? activeDrainTask)
@@ -350,13 +370,13 @@ internal static class PipeAbandonedReadRegistry
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool TryDrainOrGetActiveDrainTask(PipeReader reader, out Task? activeDrainTask)
     {
-        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        if (Volatile.Read(ref activeCount) == 0 || !table.TryGetValue(reader, out Bucket? bucket))
         {
             activeDrainTask = null;
             return true;
         }
 
-        return TryDrainBucket(bucket, out activeDrainTask);
+        return TryDrainBucket(bucket.Entries, out activeDrainTask);
     }
 
     private static bool TrySnapshotBucket(
@@ -428,6 +448,16 @@ internal static class PipeAbandonedReadRegistry
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsAlreadyAdvancedEmptySystemSegment(SequencePosition position, Exception advanceEx)
+        => advanceEx is InvalidOperationException
+            && string.Equals(advanceEx.Source, "System.IO.Pipelines", StringComparison.Ordinal)
+            && position.GetObject() is ReadOnlySequenceSegment<byte> seg
+            && seg.GetType().Assembly == typeof(Pipe).Assembly
+            && seg.Memory.Length == 0
+            && seg.Next is null
+            && position.GetInteger() == 0;
+
     public static bool TryReleaseUnadvancedRead(PipeReader reader, ref SequencePosition consumed, out Exception? error)
         => TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted: false, out error);
 
@@ -472,10 +502,10 @@ internal static class PipeAbandonedReadRegistry
 
         if (!gotProbe1)
         {
-            // When prior AdvanceTo(End, End) already forwarded on Pipe.Reader or StreamPipeReader (including an
-            // empty EOF segment where Memory.Length == 0 and Next is null), do not replay stale SequencePositions.
+            // When prior AdvanceTo(End, End) already forwarded on Pipe.Reader or StreamPipeReader and later
+            // data recycled the segment, do not replay stale SequencePositions.
             bool segmentAlreadyFreed = savedConsumed.GetObject() is ReadOnlySequenceSegment<byte> seg
-                && ((seg.Memory.Length == 0 && seg.Next is null) || seg.Memory.Length < savedConsumed.GetInteger());
+                && seg.Memory.Length < savedConsumed.GetInteger();
             if (!segmentAlreadyFreed)
             {
                 try
@@ -484,9 +514,12 @@ internal static class PipeAbandonedReadRegistry
                 }
                 catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
                 {
-                    consumed = savedConsumed;
-                    error = advanceEx;
-                    return false;
+                    if (!IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
+                    {
+                        consumed = savedConsumed;
+                        error = advanceEx;
+                        return false;
+                    }
                 }
             }
 
@@ -494,17 +527,37 @@ internal static class PipeAbandonedReadRegistry
             return true;
         }
 
+        ReadResult activeProbe = probe1;
+        bool isStatefulReader = false;
         try
         {
             // Pipe.Reader sets single-read active state on probe1 so a second TryRead immediately throws
             // InvalidOperationException, whereas stateless readers such as StreamPipeReader return true again.
-            _ = reader.TryRead(out _);
+            // When probe1 observed CancelPendingRead(), Pipe.Reader enters ReadingTentative so probe2
+            // starts the actual Reading operation and probe3 throws InvalidOperationException.
+            bool gotProbe2 = reader.TryRead(out ReadResult probe2);
+            if (probe1.IsCanceled && gotProbe2)
+            {
+                activeProbe = probe2;
+                _ = reader.TryRead(out _);
+            }
         }
         catch (Exception probe2Ex) when (probe2Ex is InvalidOperationException or NotSupportedException)
         {
-            SequencePosition freshStart = probe1.Buffer.Start;
-            SequencePosition freshExamined = wasCompleted && probe1.Buffer.IsEmpty
-                ? probe1.Buffer.End
+            isStatefulReader = true;
+        }
+        catch (Exception otherProbe2Ex) when (otherProbe2Ex is not StackOverflowException)
+        {
+            consumed = activeProbe.Buffer.Start;
+            error = otherProbe2Ex;
+            return false;
+        }
+
+        if (isStatefulReader)
+        {
+            SequencePosition freshStart = activeProbe.Buffer.Start;
+            SequencePosition freshExamined = wasCompleted && activeProbe.Buffer.IsEmpty
+                ? activeProbe.Buffer.End
                 : freshStart;
             try
             {
@@ -519,25 +572,19 @@ internal static class PipeAbandonedReadRegistry
                 return false;
             }
         }
-        catch (Exception otherProbe2Ex) when (otherProbe2Ex is not StackOverflowException)
-        {
-            consumed = probe1.Buffer.Start;
-            error = otherProbe2Ex;
-            return false;
-        }
 
         // Stateless reader (for example PipeReader.Create(Stream)): probe1 did not advance or recycle segments.
-        if (probe1.Buffer.IsEmpty)
+        if (activeProbe.Buffer.IsEmpty)
         {
-            if (probe1.Buffer.Start.GetObject() is not null)
+            if (activeProbe.Buffer.Start.GetObject() is not null)
             {
                 try
                 {
-                    reader.AdvanceTo(probe1.Buffer.Start, probe1.Buffer.End);
+                    reader.AdvanceTo(activeProbe.Buffer.Start, activeProbe.Buffer.End);
                 }
                 catch (Exception ex) when (ex is not StackOverflowException)
                 {
-                    consumed = probe1.Buffer.Start;
+                    consumed = activeProbe.Buffer.Start;
                     error = ex;
                     return false;
                 }
@@ -632,7 +679,7 @@ internal static class PipeAbandonedReadRegistry
         if (!gotProbe1)
         {
             bool segmentAlreadyFreed = savedConsumed.GetObject() is ReadOnlySequenceSegment<byte> seg
-                && ((seg.Memory.Length == 0 && seg.Next is null) || seg.Memory.Length < savedConsumed.GetInteger());
+                && seg.Memory.Length < savedConsumed.GetInteger();
             if (!segmentAlreadyFreed)
             {
                 try
@@ -641,11 +688,14 @@ internal static class PipeAbandonedReadRegistry
                 }
                 catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
                 {
-                    hasUnadvancedRead = true;
-                    consumed = savedConsumed;
-                    examined = savedExamined;
-                    wasCompleted = savedWasCompleted;
-                    throw;
+                    if (!IsAlreadyAdvancedEmptySystemSegment(savedConsumed, advanceEx))
+                    {
+                        hasUnadvancedRead = true;
+                        consumed = savedConsumed;
+                        examined = savedExamined;
+                        wasCompleted = savedWasCompleted;
+                        throw;
+                    }
                 }
             }
 
@@ -659,25 +709,45 @@ internal static class PipeAbandonedReadRegistry
             return reader.ReadAsync(cancellationToken);
         }
 
+        ReadResult activeProbe = probe1;
+        bool isStatefulReader = false;
         try
         {
-            _ = reader.TryRead(out _);
+            bool gotProbe2 = reader.TryRead(out ReadResult probe2);
+            if (probe1.IsCanceled && gotProbe2)
+            {
+                activeProbe = probe2;
+                _ = reader.TryRead(out _);
+            }
         }
         catch (Exception probe2Ex) when (probe2Ex is InvalidOperationException or NotSupportedException)
         {
+            isStatefulReader = true;
+        }
+        catch (Exception otherProbe2Ex) when (otherProbe2Ex is not StackOverflowException)
+        {
+            hasUnadvancedRead = true;
+            consumed = activeProbe.Buffer.Start;
+            examined = activeProbe.Buffer.Start;
+            wasCompleted = false;
+            throw;
+        }
+
+        if (isStatefulReader)
+        {
             if (savedWasCompleted && !probe1.IsCanceled)
             {
-                SequencePosition freshExamined = probe1.Buffer.IsEmpty ? probe1.Buffer.End : probe1.Buffer.Start;
+                SequencePosition freshExamined = activeProbe.Buffer.IsEmpty ? activeProbe.Buffer.End : activeProbe.Buffer.Start;
                 try
                 {
-                    reader.AdvanceTo(probe1.Buffer.Start, freshExamined);
+                    reader.AdvanceTo(activeProbe.Buffer.Start, freshExamined);
                 }
                 catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
                 {
                     hasUnadvancedRead = true;
-                    consumed = probe1.Buffer.Start;
+                    consumed = activeProbe.Buffer.Start;
                     examined = freshExamined;
-                    wasCompleted = probe1.IsCompleted && probe1.Buffer.IsEmpty;
+                    wasCompleted = activeProbe.IsCompleted && activeProbe.Buffer.IsEmpty;
                     throw;
                 }
 
@@ -686,33 +756,28 @@ internal static class PipeAbandonedReadRegistry
             }
 
             completedWithoutRead = false;
-            return ValueTask.FromResult(probe1);
-        }
-        catch (Exception otherProbe2Ex) when (otherProbe2Ex is not StackOverflowException)
-        {
-            hasUnadvancedRead = true;
-            consumed = probe1.Buffer.Start;
-            examined = probe1.Buffer.Start;
-            wasCompleted = false;
-            throw;
+            ReadResult resultToReturn = probe1.IsCanceled && !activeProbe.IsCanceled
+                ? new ReadResult(activeProbe.Buffer, isCanceled: true, isCompleted: activeProbe.IsCompleted)
+                : activeProbe;
+            return ValueTask.FromResult(resultToReturn);
         }
 
         // Stateless reader (for example StreamPipeReader): prior AdvanceTo never forwarded, so advance saved
         // positions now before reading further from the underlying stream, while preserving any signaled cancel.
-        if (probe1.Buffer.IsEmpty)
+        if (activeProbe.Buffer.IsEmpty)
         {
-            if (probe1.Buffer.Start.GetObject() is not null)
+            if (activeProbe.Buffer.Start.GetObject() is not null)
             {
                 try
                 {
-                    reader.AdvanceTo(probe1.Buffer.Start, probe1.Buffer.End);
+                    reader.AdvanceTo(activeProbe.Buffer.Start, activeProbe.Buffer.End);
                 }
                 catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
                 {
                     hasUnadvancedRead = true;
-                    consumed = probe1.Buffer.Start;
-                    examined = probe1.Buffer.End;
-                    wasCompleted = savedWasCompleted || probe1.IsCompleted;
+                    consumed = activeProbe.Buffer.Start;
+                    examined = activeProbe.Buffer.End;
+                    wasCompleted = savedWasCompleted || activeProbe.IsCompleted;
                     throw;
                 }
             }
@@ -722,7 +787,7 @@ internal static class PipeAbandonedReadRegistry
                 throw new OperationCanceledException("The underlying PipeReader read was canceled.", cancellationToken);
             }
 
-            if (savedWasCompleted || probe1.IsCompleted)
+            if (savedWasCompleted || activeProbe.IsCompleted)
             {
                 completedWithoutRead = true;
                 return default;
@@ -762,12 +827,12 @@ internal static class PipeAbandonedReadRegistry
 
     public static void Register(PipeReader reader, IPipeAbandonedRead read)
     {
-        List<IPipeAbandonedRead> bucket = table.GetOrCreateValue(reader);
-        lock (bucket)
+        List<IPipeAbandonedRead> entries = table.GetOrCreateValue(reader).Entries;
+        lock (entries)
         {
-            if (!bucket.Contains(read))
+            if (!entries.Contains(read))
             {
-                bucket.Add(read);
+                entries.Add(read);
                 _ = Interlocked.Increment(ref activeCount);
             }
         }
@@ -775,11 +840,12 @@ internal static class PipeAbandonedReadRegistry
 
     public static void Unregister(PipeReader reader, IPipeAbandonedRead read)
     {
-        if (table.TryGetValue(reader, out List<IPipeAbandonedRead>? bucket))
+        if (table.TryGetValue(reader, out Bucket? bucket))
         {
-            lock (bucket)
+            List<IPipeAbandonedRead> entries = bucket.Entries;
+            lock (entries)
             {
-                if (bucket.Remove(read))
+                if (entries.Remove(read))
                 {
                     _ = Interlocked.Decrement(ref activeCount);
                 }

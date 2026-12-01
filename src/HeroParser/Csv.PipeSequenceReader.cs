@@ -326,6 +326,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
     private const ushort FLAG_RETAINED_TRUSTED_TAIL = 1 << 8;
     private const ushort FLAG_PIPE_COMPLETED = 1 << 9;
     private const ushort FLAG_SUPPRESS_CLEANUP_FAILURE = 1 << 10;
+    private const ushort FLAG_LAST_MOVE_NEXT_RETRYABLE = 1 << 11;
 
     private sealed class AuxState
     {
@@ -439,6 +440,24 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         set => SetReaderFlag(FLAG_SUPPRESS_CLEANUP_FAILURE, value);
     }
 
+    private bool LastMoveNextRetryable
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => (readerFlags & FLAG_LAST_MOVE_NEXT_RETRYABLE) != 0;
+        set => SetReaderFlag(FLAG_LAST_MOVE_NEXT_RETRYABLE, value);
+    }
+
+    internal bool ConsumeLastMoveNextWasRetryable()
+    {
+        if (!LastMoveNextRetryable)
+        {
+            return false;
+        }
+
+        LastMoveNextRetryable = false;
+        return true;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void SetReaderFlag(ushort flag, bool value)
     {
@@ -542,6 +561,10 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         // including a call with an already-canceled token.
         HasCurrent = false;
         CurrentFromBatch = false;
+        if (LastMoveNextRetryable)
+        {
+            LastMoveNextRetryable = false;
+        }
 
         if (cancellationToken.IsCancellationRequested)
         {
@@ -1944,14 +1967,27 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             return reader.ReadAsync(cancellationToken);
         }
 
-        return PipeAbandonedReadRegistry.ReplayUnadvancedOrReadAsync(
-            reader,
-            ref unadvanced.HasUnadvancedRead,
-            ref unadvanced.UnadvancedConsumed,
-            ref unadvanced.UnadvancedExamined,
-            ref unadvanced.UnadvancedWasCompleted,
-            cancellationToken,
-            out completedWithoutRead);
+        if (cancellationToken.IsCancellationRequested)
+        {
+            LastMoveNextRetryable = true;
+        }
+
+        try
+        {
+            return PipeAbandonedReadRegistry.ReplayUnadvancedOrReadAsync(
+                reader,
+                ref unadvanced.HasUnadvancedRead,
+                ref unadvanced.UnadvancedConsumed,
+                ref unadvanced.UnadvancedExamined,
+                ref unadvanced.UnadvancedWasCompleted,
+                cancellationToken,
+                out completedWithoutRead);
+        }
+        catch
+        {
+            LastMoveNextRetryable = true;
+            throw;
+        }
     }
 
     private void AdvanceOrRetainUnadvancedRead(SequencePosition consumed, SequencePosition examined)
@@ -1967,6 +2003,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             state.UnadvancedConsumed = consumed;
             state.UnadvancedExamined = examined;
             state.UnadvancedWasCompleted = false;
+            LastMoveNextRetryable = true;
             throw;
         }
     }
@@ -2029,6 +2066,7 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
             state.UnadvancedConsumed = consumed;
             state.UnadvancedExamined = examined;
             state.UnadvancedWasCompleted = wasCompleted;
+            LastMoveNextRetryable = true;
             throw;
         }
     }

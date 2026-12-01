@@ -1040,7 +1040,7 @@ public sealed partial class StreamingAndPipeCleanupRegressionTests
     }
 
     [Fact(Timeout = 15_000)]
-    public async Task JsonlPipeLineReader_OversizedLineOnOpenPipe_ReopenedReaderReadsBufferedValidLineWithoutStalling()
+    public async Task JsonlPipeLineReader_OversizedLineOnOpenPipe_ReopenedReaderReadsBufferedAndSubsequentLines()
     {
         var ct = TestContext.Current.CancellationToken;
         var pipe = new Pipe();
@@ -1056,7 +1056,9 @@ public sealed partial class StreamingAndPipeCleanupRegressionTests
             Assert.Equal(JsonlErrorCode.LineTooLong, ex.ErrorCode);
         }
 
-        // pipe.Writer is still open; reopening immediately yields the buffered valid line without stalling.
+        // First reader marked the scanned bytes as examined to release writer backpressure; appending new data
+        // on the still-open pipe wakes the reopened reader and yields both the buffered valid line and the new one.
+        await pipe.Writer.WriteAsync("{\"Name\":\"Next\"}\n"u8.ToArray(), ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
         await using (IAsyncEnumerator<JsonlLine> second = Jsonl.ReadLinesAsync(
             pipe.Reader,
             new JsonlReadOptions { MaxLineSizeBytes = 64 },
@@ -1064,6 +1066,9 @@ public sealed partial class StreamingAndPipeCleanupRegressionTests
         {
             Assert.True(await second.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
             Assert.Equal("{\"Name\":\"Valid\"}", second.Current.ToString());
+
+            Assert.True(await second.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("{\"Name\":\"Next\"}", second.Current.ToString());
 
             await pipe.Writer.CompleteAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
             Assert.False(await second.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));

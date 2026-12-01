@@ -627,7 +627,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (takeResult == TakeBufferedResult.OversizedTerminated)
             {
                 Completed = true;
-                ReleaseBufferedReadSuppressingErrors(oversizedNextStart, oversizedNextStart);
+                ReleaseBufferedReadSuppressingErrors(oversizedNextStart, bufferedData.End);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
                     string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),
@@ -745,6 +745,13 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             {
                 RetainedTrustedTail = false;
                 bufferedData = default;
+                if (!markCompleted
+                    && (PipeAbandonedReadRegistry.IsSegmentAlreadyFreed(consumed)
+                        || PipeAbandonedReadRegistry.IsSegmentAlreadyFreed(examined)))
+                {
+                    throw;
+                }
+
                 ColdAsyncState cold = asyncState ??= new ColdAsyncState();
                 cold.HasUnadvancedRead = true;
                 cold.UnadvancedConsumed = consumed;
@@ -785,6 +792,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (prevLifecycle == STATE_DISPOSED)
             {
                 DrainAbandonedPendingReadIfCompleted();
+                ExceptionDispatchInfo? repeatReleaseFailure = null;
                 if (asyncState is { HasUnadvancedRead: true } repeatUnadvanced)
                 {
                     SequencePosition consumed = repeatUnadvanced.UnadvancedConsumed;
@@ -793,18 +801,34 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                     repeatUnadvanced.UnadvancedConsumed = default;
                     repeatUnadvanced.UnadvancedExamined = default;
                     repeatUnadvanced.UnadvancedWasCompleted = false;
-                    if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out _))
+                    if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? repeatReleaseError))
                     {
                         repeatUnadvanced.HasUnadvancedRead = true;
                         repeatUnadvanced.UnadvancedConsumed = consumed;
                         repeatUnadvanced.UnadvancedExamined = consumed;
                         repeatUnadvanced.UnadvancedWasCompleted = wasCompleted;
+                        if (!SuppressCleanupFailure && repeatReleaseError is not null)
+                        {
+                            repeatReleaseFailure = ExceptionDispatchInfo.Capture(repeatReleaseError);
+                        }
                     }
                 }
 
                 if (!PipeAbandonedReadRegistry.TryWaitForInFlightAdvance(reader, asyncState?.AbandonedPendingRead, out Task? inFlightDrainTask))
                 {
-                    return WaitForActiveDrainOnDisposeAsync(this, inFlightDrainTask!, releaseFailure: null);
+                    return WaitForActiveDrainOnDisposeAsync(this, inFlightDrainTask!, repeatReleaseFailure);
+                }
+
+                if (repeatReleaseFailure is not null)
+                {
+                    if (repeatReleaseFailure.SourceException is OperationCanceledException oce)
+                    {
+                        var cancelBuilder = AsyncValueTaskMethodBuilder.Create();
+                        cancelBuilder.SetException(oce);
+                        return cancelBuilder.Task;
+                    }
+
+                    return ValueTask.FromException(repeatReleaseFailure.SourceException);
                 }
 
                 return default;

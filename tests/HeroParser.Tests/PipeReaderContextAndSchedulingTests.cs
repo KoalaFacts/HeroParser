@@ -568,6 +568,7 @@ public class PipeReaderContextAndSchedulingTests
         Assert.Equal("advance-failure", disposeEx.Message);
         Assert.Null(bufField.GetValue(jsonlEnum));
         Assert.Throws<ObjectDisposedException>(() => _ = linkedCts.Token);
+        throwingAdvanceReader.ThrowOnAdvance = false;
 
         static async Task AssertDisposeContextIsolatedAsync<T>(
             AsyncLocal<string?> ambientLocal,

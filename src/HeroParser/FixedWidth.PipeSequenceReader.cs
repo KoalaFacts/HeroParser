@@ -1799,6 +1799,7 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
     private ValueTask RedrainOnRepeatDisposeCore()
     {
         DrainAbandonedPendingReadIfCompleted();
+        ExceptionDispatchInfo? releaseFailure = null;
         if (!PipeCompleted && auxState is { HasUnadvancedRead: true } repeatUnadvanced)
         {
             SequencePosition consumed = repeatUnadvanced.UnadvancedConsumed;
@@ -1807,18 +1808,34 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             repeatUnadvanced.UnadvancedConsumed = default;
             repeatUnadvanced.UnadvancedExamined = default;
             repeatUnadvanced.UnadvancedWasCompleted = false;
-            if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out _))
+            if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError))
             {
                 repeatUnadvanced.HasUnadvancedRead = true;
                 repeatUnadvanced.UnadvancedConsumed = consumed;
                 repeatUnadvanced.UnadvancedExamined = consumed;
                 repeatUnadvanced.UnadvancedWasCompleted = wasCompleted;
+                if (!SuppressCleanupFailure && releaseError is not null)
+                {
+                    releaseFailure = ExceptionDispatchInfo.Capture(releaseError);
+                }
             }
         }
 
         if (!PipeAbandonedReadRegistry.TryPrepareForDispose(reader, auxState?.AbandonedPendingRead, out Task? activeDrainTask))
         {
-            return WaitForActiveDrainAsync(this, activeDrainTask!);
+            return WaitForActiveDrainAsync(this, activeDrainTask!, releaseFailure);
+        }
+
+        if (releaseFailure is not null)
+        {
+            if (releaseFailure.SourceException is OperationCanceledException oce)
+            {
+                var cancelBuilder = AsyncValueTaskMethodBuilder.Create();
+                cancelBuilder.SetException(oce);
+                return cancelBuilder.Task;
+            }
+
+            return ValueTask.FromException(releaseFailure.SourceException);
         }
 
         return default;
@@ -1826,7 +1843,8 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
 
     private static async ValueTask WaitForActiveDrainAsync(
         FixedWidthPipeSequenceReader owner,
-        Task activeDrainTask)
+        Task activeDrainTask,
+        ExceptionDispatchInfo? releaseFailure = null)
     {
         Task? pendingDrain = activeDrainTask;
         while (pendingDrain is not null)
@@ -1836,6 +1854,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
             {
                 break;
             }
+        }
+
+        if (!owner.SuppressCleanupFailure)
+        {
+            releaseFailure?.Throw();
         }
     }
 
@@ -1898,12 +1921,18 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
+            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
+            if (PipeAbandonedReadRegistry.IsSegmentAlreadyFreed(consumed)
+                || PipeAbandonedReadRegistry.IsSegmentAlreadyFreed(examined))
+            {
+                throw;
+            }
+
             AuxState state = auxState ??= new AuxState();
             state.HasUnadvancedRead = true;
             state.UnadvancedConsumed = consumed;
             state.UnadvancedExamined = examined;
             state.UnadvancedWasCompleted = false;
-            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
             throw;
         }
     }
@@ -1954,12 +1983,19 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         {
             RetainedTrustedTail = false;
             bufferedData = default;
+            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
+            if (!markCompleted
+                && (PipeAbandonedReadRegistry.IsSegmentAlreadyFreed(consumed)
+                    || PipeAbandonedReadRegistry.IsSegmentAlreadyFreed(examined)))
+            {
+                throw;
+            }
+
             AuxState state = auxState ??= new AuxState();
             state.HasUnadvancedRead = true;
             state.UnadvancedConsumed = consumed;
             state.UnadvancedExamined = examined;
             state.UnadvancedWasCompleted = markCompleted;
-            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
             throw;
         }
     }

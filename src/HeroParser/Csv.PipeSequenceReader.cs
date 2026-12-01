@@ -1985,7 +1985,11 @@ public sealed class CsvPipeSequenceReader : IAsyncDisposable, IPipePendingReadHo
         }
         catch
         {
-            LastMoveNextRetryable = true;
+            if (unadvanced.HasUnadvancedRead)
+            {
+                LastMoveNextRetryable = true;
+            }
+
             throw;
         }
     }

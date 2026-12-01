@@ -659,7 +659,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             if (bufferedData.Length > options.MaxLineSizeBytes && !pendingCrLf)
             {
                 Completed = true;
-                ReleaseBufferedReadSuppressingErrors(bufferedData.Start, bufferedData.Start);
+                ReleaseBufferedReadSuppressingErrors(bufferedData.Start, bufferedData.End);
                 throw new JsonlException(
                     JsonlErrorCode.LineTooLong,
                     string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {options.MaxLineSizeBytes:N0} bytes."),

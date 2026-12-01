@@ -458,6 +458,11 @@ internal static class PipeAbandonedReadRegistry
             && seg.Next is null
             && position.GetInteger() == 0;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsSegmentAlreadyFreed(SequencePosition position)
+        => position.GetObject() is ReadOnlySequenceSegment<byte> seg
+            && seg.Memory.Length < position.GetInteger();
+
     public static bool TryReleaseUnadvancedRead(PipeReader reader, ref SequencePosition consumed, out Exception? error)
         => TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted: false, out error);
 
@@ -469,6 +474,9 @@ internal static class PipeAbandonedReadRegistry
     {
         SequencePosition savedConsumed = consumed;
         consumed = default;
+        // Sample before TryRead: if AdvanceTo already forwarded on Pipe.Reader and TryRead returns false,
+        // producer cannot flush new data until after that point, so preProbeSegmentFreed closes the reuse window.
+        bool preProbeSegmentFreed = IsSegmentAlreadyFreed(savedConsumed);
 
         bool gotProbe1;
         ReadResult probe1;
@@ -504,8 +512,7 @@ internal static class PipeAbandonedReadRegistry
         {
             // When prior AdvanceTo(End, End) already forwarded on Pipe.Reader or StreamPipeReader and later
             // data recycled the segment, do not replay stale SequencePositions.
-            bool segmentAlreadyFreed = savedConsumed.GetObject() is ReadOnlySequenceSegment<byte> seg
-                && seg.Memory.Length < savedConsumed.GetInteger();
+            bool segmentAlreadyFreed = preProbeSegmentFreed || IsSegmentAlreadyFreed(savedConsumed);
             if (!segmentAlreadyFreed)
             {
                 try
@@ -636,6 +643,7 @@ internal static class PipeAbandonedReadRegistry
         consumed = default;
         examined = default;
         wasCompleted = false;
+        bool preProbeSegmentFreed = IsSegmentAlreadyFreed(savedConsumed) || IsSegmentAlreadyFreed(savedExamined);
 
         bool gotProbe1;
         ReadResult probe1;
@@ -678,8 +686,9 @@ internal static class PipeAbandonedReadRegistry
 
         if (!gotProbe1)
         {
-            bool segmentAlreadyFreed = savedConsumed.GetObject() is ReadOnlySequenceSegment<byte> seg
-                && seg.Memory.Length < savedConsumed.GetInteger();
+            bool segmentAlreadyFreed = preProbeSegmentFreed
+                || IsSegmentAlreadyFreed(savedConsumed)
+                || IsSegmentAlreadyFreed(savedExamined);
             if (!segmentAlreadyFreed)
             {
                 try

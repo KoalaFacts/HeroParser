@@ -180,12 +180,12 @@ public sealed class FixedWidthAsyncStreamingRecordTests
             leaveOpen: true,
             cancellationToken: readTimeoutCts.Token).GetAsyncEnumerator(readTimeoutCts.Token);
 
-        ValueTask<bool> pendingMove = default;
+        Task<bool>? pendingMove = null;
         try
         {
-            pendingMove = enumerator.MoveNextAsync();
-            bool moved = await pendingMove;
-            pendingMove = default;
+            pendingMove = enumerator.MoveNextAsync().AsTask();
+            bool moved = await pendingMove.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            pendingMove = null;
             Assert.True(moved);
             Assert.Equal(1, enumerator.Current.Id);
             Assert.Equal("Alice", enumerator.Current.Name);
@@ -194,11 +194,11 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         finally
         {
             allowSecondRead.TrySetResult();
-            if (!pendingMove.IsCompleted)
+            if (pendingMove is { IsCompleted: false } inFlight)
             {
                 try
                 {
-                    await pendingMove;
+                    await inFlight.WaitAsync(TimeSpan.FromSeconds(5), ct);
                 }
                 catch
                 {
@@ -224,12 +224,12 @@ public sealed class FixedWidthAsyncStreamingRecordTests
             Encoding.Latin1,
             leaveOpen: true);
 
-        ValueTask<bool> pendingMove = default;
+        Task<bool>? pendingMove = null;
         try
         {
-            pendingMove = reader.MoveNextAsync(readTimeoutCts.Token);
-            bool moved = await pendingMove;
-            pendingMove = default;
+            pendingMove = reader.MoveNextAsync(readTimeoutCts.Token).AsTask();
+            bool moved = await pendingMove.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            pendingMove = null;
             Assert.True(moved);
             Assert.Equal("\0A", reader.Current.RawRecord.ToString());
             Assert.Equal(1, liveStream.ReadCount);
@@ -237,11 +237,11 @@ public sealed class FixedWidthAsyncStreamingRecordTests
         finally
         {
             allowSecondRead.TrySetResult();
-            if (!pendingMove.IsCompleted)
+            if (pendingMove is { IsCompleted: false } inFlight)
             {
                 try
                 {
-                    await pendingMove;
+                    await inFlight.WaitAsync(TimeSpan.FromSeconds(5), ct);
                 }
                 catch
                 {

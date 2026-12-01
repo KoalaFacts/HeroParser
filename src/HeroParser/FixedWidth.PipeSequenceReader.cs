@@ -1881,7 +1881,11 @@ internal sealed class FixedWidthPipeSequenceReader : IAsyncDisposable, IPipePend
         }
         catch
         {
-            Volatile.Write(ref lastMoveNextAbortedForRetry, true);
+            if (unadvanced.HasUnadvancedRead)
+            {
+                Volatile.Write(ref lastMoveNextAbortedForRetry, true);
+            }
+
             throw;
         }
     }

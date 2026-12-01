@@ -3305,9 +3305,140 @@ public class PipeReaderRegistrationAbortTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+    public async Task PipeReaders_ConcurrentWaiterDuringDrainAdvanceFaultTransition_DoesNotHang()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // Exercise a waiter hitting HANDOFF_ABORT_DRAINING -> HANDOFF_ABORT_UNADVANCED_DRAIN
+        // concurrently while drain AdvanceTo throws, verifying both DisposeAsync and subsequent
+        // MoveNextAsync wake and release the unadvanced read without hanging.
+        for (int iteration = 0; iteration < 10; iteration++)
+        {
+            using var pipe = new PausedThrowingDrainAdvancePipeReader("a,b\n"u8.ToArray(), "c,d\n"u8.ToArray(), ct);
+            var csv = Csv.CreatePipeSequenceReader(pipe, new CsvReadOptions());
+            try
+            {
+                Assert.True(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                var regEx = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                    await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("reg-fault", regEx.Message);
+
+                Task callbackTask = pipe.TriggerAbandonedCallbackAsync();
+                await pipe.EnteredDrainAdvance.WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+                Task<bool> retryTask = csv.MoveNextAsync(ct).AsTask();
+                pipe.ReleaseDrainAdvanceToThrow();
+
+                await callbackTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+                Assert.True(await retryTask.WaitAsync(TimeSpan.FromSeconds(5), ct));
+                Assert.Equal("c", csv.Current[0].ToString());
+                Assert.False(await csv.MoveNextAsync(ct).AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            }
+            finally
+            {
+                await csv.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct);
+            }
+        }
+    }
+
+    private sealed class PausedThrowingDrainAdvancePipeReader(
+        byte[] firstChunk,
+        byte[] thirdChunk,
+        CancellationToken testToken) : PipeReader, IValueTaskSource<ReadResult>, IDisposable
+    {
+        private readonly TaskCompletionSource enteredDrainAdvance = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly ManualResetEventSlim releaseDrainAdvance = new(initialState: false);
+        private int reads;
+        private int onCompletedCalls;
+        private int armedThrowCount;
+        private ManualResetValueTaskSourceCore<ReadResult> core;
+        private Action<object?>? storedContinuation;
+        private object? storedState;
+
+        public Task EnteredDrainAdvance => enteredDrainAdvance.Task;
+
+        public override void AdvanceTo(SequencePosition consumed) => AdvanceTo(consumed, consumed);
+
+        public override void AdvanceTo(SequencePosition consumed, SequencePosition examined)
+        {
+            if (Interlocked.Exchange(ref armedThrowCount, 0) == 1)
+            {
+                enteredDrainAdvance.TrySetResult();
+                Assert.True(releaseDrainAdvance.Wait(TimeSpan.FromSeconds(5), testToken));
+                throw new InvalidOperationException("drain-advance-boom");
+            }
+        }
+
+        public override void CancelPendingRead() { }
+        public override void Complete(Exception? exception = null) { }
+
+        public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
+        {
+            int call = Interlocked.Increment(ref reads);
+            if (call == 1)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(firstChunk), isCanceled: false, isCompleted: false));
+            }
+
+            if (call == 2)
+            {
+                core.Reset();
+                return new ValueTask<ReadResult>(this, core.Version);
+            }
+
+            if (call == 3)
+            {
+                return ValueTask.FromResult(new ReadResult(new ReadOnlySequence<byte>(thirdChunk), isCanceled: false, isCompleted: true));
+            }
+
+            return ValueTask.FromResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: true));
+        }
+
+        public override bool TryRead(out ReadResult result)
+        {
+            result = default;
+            return false;
+        }
+
+        public Task TriggerAbandonedCallbackAsync()
+        {
+            Volatile.Write(ref armedThrowCount, 1);
+            core.SetResult(new ReadResult(ReadOnlySequence<byte>.Empty, isCanceled: false, isCompleted: false));
+            Action<object?>? cb = Interlocked.Exchange(ref storedContinuation, null);
+            object? st = storedState;
+            storedState = null;
+            return cb is null ? Task.CompletedTask : Task.Run(() => cb(st), testToken);
+        }
+
+        public void ReleaseDrainAdvanceToThrow() => releaseDrainAdvance.Set();
+
+        public ReadResult GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+        {
+            if (Interlocked.Increment(ref onCompletedCalls) == 1)
+            {
+                throw new InvalidOperationException("reg-fault");
+            }
+
+            storedContinuation = continuation;
+            storedState = state;
+        }
+
+        public void Dispose()
+        {
+            releaseDrainAdvance.Set();
+            releaseDrainAdvance.Dispose();
+        }
+    }
+
     private sealed class CountingDrainPipeReader(byte[] firstChunk, bool throwOnAdvance) : PipeReader, IValueTaskSource<ReadResult>
     {
         private int reads;
+        private int onCompletedCalls;
         private int getResultCalls;
         private bool readingActive;
         private bool throwAdvanceArmed;
@@ -3383,7 +3514,17 @@ public class PipeReaderRegistrationAbortTests
         public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
 
         public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
-            => throw new InvalidOperationException("reg-fault");
+        {
+            if (Interlocked.Increment(ref onCompletedCalls) == 1)
+            {
+                throw new InvalidOperationException("reg-fault");
+            }
+
+            // Record registration attempt without throwing or wiring core so DrainOrDeferPendingAwaiter
+            // stays deterministically in HANDOFF_ABORT_DELAYED_DRAIN without spawning the fallback poller.
+            _ = continuation;
+            _ = state;
+        }
     }
 
     [Fact(Timeout = 15_000)]

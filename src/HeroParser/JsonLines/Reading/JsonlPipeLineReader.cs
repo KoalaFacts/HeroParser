@@ -51,6 +51,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
         public SequencePosition UnadvancedExamined;
         public JsonlLine DeferredLine;
         public bool HasUnadvancedRead;
+        public bool UnadvancedWasCompleted;
         public bool HasDeferredResult;
         public bool DeferredResult;
 
@@ -331,7 +332,12 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                             throw new InvalidOperationException("Cannot start a new PipeReader read before the previous abandoned read has completed.");
                         }
 
-                        ValueTask<ReadResult> readTask = ReplayUnadvancedOrReadAsync();
+                        ValueTask<ReadResult> readTask = ReplayUnadvancedOrReadAsync(out bool completedWithoutRead);
+                        if (completedWithoutRead)
+                        {
+                            Completed = true;
+                            return ValueTask.FromResult(false);
+                        }
                         if (!readTask.IsCompleted)
                         {
                             ColdAsyncState cold = asyncState ??= new ColdAsyncState();
@@ -600,7 +606,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                         lineNumber + 1);
                 }
 
-                ReleaseBufferedRead(bufferedData.End, bufferedData.End);
+                ReleaseBufferedRead(bufferedData.End, bufferedData.End, markCompleted: true);
                 Completed = true;
                 nextLine = default;
                 return BufferedStep.Completed;
@@ -625,55 +631,22 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             return BufferedStep.NeedMoreData;
         }
 
-        private ValueTask<ReadResult> ReplayUnadvancedOrReadAsync()
+        private ValueTask<ReadResult> ReplayUnadvancedOrReadAsync(out bool completedWithoutRead)
         {
             if (asyncState is not { HasUnadvancedRead: true } unadvanced)
             {
+                completedWithoutRead = false;
                 return reader.ReadAsync(cancellationToken);
             }
 
-            SequencePosition consumed = unadvanced.UnadvancedConsumed;
-            SequencePosition examined = unadvanced.UnadvancedExamined;
-            unadvanced.HasUnadvancedRead = false;
-            unadvanced.UnadvancedConsumed = default;
-            unadvanced.UnadvancedExamined = default;
-
-            // Probe ReadAsync first so we never replay stale SequencePositions onto a recycled Pipe
-            // segment when a wrapper forwarded the prior AdvanceTo before throwing.
-            try
-            {
-                ValueTask<ReadResult> probeTask = reader.ReadAsync(cancellationToken);
-                if (probeTask.IsCompleted && !probeTask.IsCompletedSuccessfully)
-                {
-                    _ = probeTask.GetAwaiter().GetResult();
-                }
-
-                return probeTask;
-            }
-            catch (InvalidOperationException)
-            {
-                // Inner PipeReader still has an active unadvanced read (AdvanceTo threw before forwarding).
-                try
-                {
-                    reader.AdvanceTo(consumed, examined);
-                }
-                catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
-                {
-                    unadvanced.HasUnadvancedRead = true;
-                    unadvanced.UnadvancedConsumed = consumed;
-                    unadvanced.UnadvancedExamined = examined;
-                    throw;
-                }
-
-                return reader.ReadAsync(cancellationToken);
-            }
-            catch (Exception)
-            {
-                unadvanced.HasUnadvancedRead = true;
-                unadvanced.UnadvancedConsumed = consumed;
-                unadvanced.UnadvancedExamined = examined;
-                throw;
-            }
+            return PipeAbandonedReadRegistry.ReplayUnadvancedOrReadAsync(
+                reader,
+                ref unadvanced.HasUnadvancedRead,
+                ref unadvanced.UnadvancedConsumed,
+                ref unadvanced.UnadvancedExamined,
+                ref unadvanced.UnadvancedWasCompleted,
+                cancellationToken,
+                out completedWithoutRead);
         }
 
         private void ReleaseOrRetainUnadvancedRead(SequencePosition position)
@@ -688,6 +661,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 cold.HasUnadvancedRead = true;
                 cold.UnadvancedConsumed = position;
                 cold.UnadvancedExamined = position;
+                cold.UnadvancedWasCompleted = false;
             }
         }
 
@@ -703,7 +677,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
             }
         }
 
-        private void ReleaseBufferedRead(SequencePosition consumed, SequencePosition examined)
+        private void ReleaseBufferedRead(SequencePosition consumed, SequencePosition examined, bool markCompleted = false)
         {
             if (!hasBufferedRead)
             {
@@ -735,6 +709,7 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 cold.HasUnadvancedRead = true;
                 cold.UnadvancedConsumed = consumed;
                 cold.UnadvancedExamined = examined;
+                cold.UnadvancedWasCompleted = markCompleted;
                 throw;
             }
         }
@@ -773,14 +748,17 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 if (asyncState is { HasUnadvancedRead: true } repeatUnadvanced)
                 {
                     SequencePosition consumed = repeatUnadvanced.UnadvancedConsumed;
+                    bool wasCompleted = repeatUnadvanced.UnadvancedWasCompleted;
                     repeatUnadvanced.HasUnadvancedRead = false;
                     repeatUnadvanced.UnadvancedConsumed = default;
                     repeatUnadvanced.UnadvancedExamined = default;
-                    if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, out _))
+                    repeatUnadvanced.UnadvancedWasCompleted = false;
+                    if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out _))
                     {
                         repeatUnadvanced.HasUnadvancedRead = true;
                         repeatUnadvanced.UnadvancedConsumed = consumed;
                         repeatUnadvanced.UnadvancedExamined = consumed;
+                        repeatUnadvanced.UnadvancedWasCompleted = wasCompleted;
                     }
                 }
 
@@ -830,14 +808,21 @@ internal readonly struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions
                 else if (asyncState is { HasUnadvancedRead: true } unadvanced)
                 {
                     SequencePosition consumed = unadvanced.UnadvancedConsumed;
+                    bool wasCompleted = unadvanced.UnadvancedWasCompleted;
                     unadvanced.HasUnadvancedRead = false;
                     unadvanced.UnadvancedConsumed = default;
                     unadvanced.UnadvancedExamined = default;
-                    if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, out _))
+                    unadvanced.UnadvancedWasCompleted = false;
+                    if (!PipeAbandonedReadRegistry.TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted, out Exception? releaseError))
                     {
                         unadvanced.HasUnadvancedRead = true;
                         unadvanced.UnadvancedConsumed = consumed;
                         unadvanced.UnadvancedExamined = consumed;
+                        unadvanced.UnadvancedWasCompleted = wasCompleted;
+                        if (!SuppressCleanupFailure && releaseError is not null)
+                        {
+                            releaseFailure = ExceptionDispatchInfo.Capture(releaseError);
+                        }
                     }
                 }
 

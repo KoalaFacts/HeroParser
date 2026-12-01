@@ -1,6 +1,7 @@
 using HeroParser.SeparatedValues;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Rows;
+using HeroParser.Tests.ConsoleUi;
 using Xunit;
 
 namespace HeroParser.Tests;
@@ -8,6 +9,7 @@ namespace HeroParser.Tests;
 /// <summary>
 /// Tests to verify that all code examples in README.md actually compile and work.
 /// </summary>
+[Collection(AnsiConsoleCurrentCollection.NAME)]
 public class ReadmeExamplesTests
 {
     [Fact]

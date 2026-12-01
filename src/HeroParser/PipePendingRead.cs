@@ -430,12 +430,22 @@ internal static class PipeAbandonedReadRegistry
     }
 
     public static bool TryReleaseUnadvancedRead(PipeReader reader, ref SequencePosition consumed, out Exception? error)
+        => TryReleaseUnadvancedRead(reader, ref consumed, wasCompleted: false, out error);
+
+    public static bool TryReleaseUnadvancedRead(
+        PipeReader reader,
+        ref SequencePosition consumed,
+        bool wasCompleted,
+        out Exception? error)
     {
-        bool gotProbe;
-        ReadResult probeResult;
+        SequencePosition savedConsumed = consumed;
+        consumed = default;
+
+        bool gotProbe1;
+        ReadResult probe1;
         try
         {
-            gotProbe = reader.TryRead(out probeResult);
+            gotProbe1 = reader.TryRead(out probe1);
         }
         catch (Exception probeEx) when (probeEx is InvalidOperationException or NotSupportedException)
         {
@@ -443,46 +453,309 @@ internal static class PipeAbandonedReadRegistry
             // before forwarding) or a custom PipeReader does not implement TryRead.
             try
             {
-                reader.AdvanceTo(consumed, consumed);
-                consumed = default;
+                reader.AdvanceTo(savedConsumed, savedConsumed);
                 error = null;
                 return true;
             }
             catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
             {
+                consumed = savedConsumed;
                 error = advanceEx;
                 return false;
             }
         }
         catch (Exception otherProbeEx) when (otherProbeEx is not StackOverflowException)
         {
+            consumed = savedConsumed;
             error = otherProbeEx;
             return false;
         }
 
-        if (!gotProbe)
+        if (!gotProbe1)
         {
-            // The prior AdvanceTo already forwarded to the inner PipeReader and no new read is active;
-            // do not replay stale SequencePositions that might target recycled Pipe segments.
-            consumed = default;
+            // When prior AdvanceTo already forwarded on Pipe.Reader or StreamPipeReader (non-EOF), TryRead
+            // returns false; only replay an EOF position if the StreamPipeReader segment has not been freed.
+            if (wasCompleted && savedConsumed.GetObject() is { } obj)
+            {
+                if (obj is ReadOnlySequenceSegment<byte> seg && seg.Memory.Length < savedConsumed.GetInteger())
+                {
+                    error = null;
+                    return true;
+                }
+
+                if (savedConsumed.GetInteger() > 0)
+                {
+                    try
+                    {
+                        reader.AdvanceTo(savedConsumed, savedConsumed);
+                    }
+                    catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+                    {
+                        consumed = savedConsumed;
+                        error = advanceEx;
+                        return false;
+                    }
+                }
+            }
+
             error = null;
             return true;
         }
 
-        SequencePosition freshStart = probeResult.Buffer.Start;
         try
         {
-            reader.AdvanceTo(freshStart, freshStart);
-            consumed = default;
+            // Pipe.Reader sets single-read active state on probe1 so a second TryRead immediately throws
+            // InvalidOperationException, whereas stateless readers such as StreamPipeReader return true again.
+            _ = reader.TryRead(out _);
+        }
+        catch (Exception probe2Ex) when (probe2Ex is InvalidOperationException or NotSupportedException)
+        {
+            SequencePosition freshStart = probe1.Buffer.Start;
+            SequencePosition freshExamined = wasCompleted && probe1.Buffer.IsEmpty
+                ? probe1.Buffer.End
+                : freshStart;
+            try
+            {
+                reader.AdvanceTo(freshStart, freshExamined);
+                error = null;
+                return true;
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                consumed = freshStart;
+                error = ex;
+                return false;
+            }
+        }
+        catch (Exception otherProbe2Ex) when (otherProbe2Ex is not StackOverflowException)
+        {
+            consumed = probe1.Buffer.Start;
+            error = otherProbe2Ex;
+            return false;
+        }
+
+        // Stateless reader (for example PipeReader.Create(Stream)): probe1 did not advance or recycle segments.
+        if (probe1.Buffer.IsEmpty)
+        {
+            if (probe1.Buffer.Start.GetObject() is not null)
+            {
+                try
+                {
+                    reader.AdvanceTo(probe1.Buffer.Start, probe1.Buffer.End);
+                }
+                catch (Exception ex) when (ex is not StackOverflowException)
+                {
+                    consumed = probe1.Buffer.Start;
+                    error = ex;
+                    return false;
+                }
+            }
+
+            error = null;
+            return true;
+        }
+
+        try
+        {
+            reader.AdvanceTo(savedConsumed, savedConsumed);
             error = null;
             return true;
         }
         catch (Exception ex) when (ex is not StackOverflowException)
         {
-            consumed = freshStart;
+            consumed = savedConsumed;
             error = ex;
             return false;
         }
+    }
+
+    public static ValueTask<ReadResult> ReplayUnadvancedOrReadAsync(
+        PipeReader reader,
+        ref bool hasUnadvancedRead,
+        ref SequencePosition consumed,
+        ref SequencePosition examined,
+        ref bool wasCompleted,
+        CancellationToken cancellationToken,
+        out bool completedWithoutRead)
+    {
+        if (!hasUnadvancedRead)
+        {
+            completedWithoutRead = false;
+            return reader.ReadAsync(cancellationToken);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            completedWithoutRead = false;
+            return ValueTask.FromCanceled<ReadResult>(cancellationToken);
+        }
+
+        SequencePosition savedConsumed = consumed;
+        SequencePosition savedExamined = examined;
+        bool savedWasCompleted = wasCompleted;
+        hasUnadvancedRead = false;
+        consumed = default;
+        examined = default;
+        wasCompleted = false;
+
+        bool gotProbe1;
+        ReadResult probe1;
+        try
+        {
+            gotProbe1 = reader.TryRead(out probe1);
+        }
+        catch (Exception probeEx) when (probeEx is InvalidOperationException or NotSupportedException)
+        {
+            try
+            {
+                reader.AdvanceTo(savedConsumed, savedExamined);
+            }
+            catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+            {
+                hasUnadvancedRead = true;
+                consumed = savedConsumed;
+                examined = savedExamined;
+                wasCompleted = savedWasCompleted;
+                throw;
+            }
+
+            if (savedWasCompleted)
+            {
+                completedWithoutRead = true;
+                return default;
+            }
+
+            completedWithoutRead = false;
+            return reader.ReadAsync(cancellationToken);
+        }
+        catch (Exception otherProbeEx) when (otherProbeEx is not StackOverflowException)
+        {
+            hasUnadvancedRead = true;
+            consumed = savedConsumed;
+            examined = savedExamined;
+            wasCompleted = savedWasCompleted;
+            throw;
+        }
+
+        if (!gotProbe1)
+        {
+            if (savedWasCompleted)
+            {
+                if (savedConsumed.GetObject() is { } obj
+                    && !(obj is ReadOnlySequenceSegment<byte> seg && seg.Memory.Length < savedConsumed.GetInteger())
+                    && (savedConsumed.GetInteger() > 0 || !savedConsumed.Equals(savedExamined)))
+                {
+                    try
+                    {
+                        reader.AdvanceTo(savedConsumed, savedExamined);
+                    }
+                    catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+                    {
+                        hasUnadvancedRead = true;
+                        consumed = savedConsumed;
+                        examined = savedExamined;
+                        wasCompleted = true;
+                        throw;
+                    }
+                }
+
+                completedWithoutRead = true;
+                return default;
+            }
+
+            completedWithoutRead = false;
+            return reader.ReadAsync(cancellationToken);
+        }
+
+        try
+        {
+            _ = reader.TryRead(out _);
+        }
+        catch (Exception probe2Ex) when (probe2Ex is InvalidOperationException or NotSupportedException)
+        {
+            if (savedWasCompleted)
+            {
+                SequencePosition freshExamined = probe1.Buffer.IsEmpty ? probe1.Buffer.End : probe1.Buffer.Start;
+                try
+                {
+                    reader.AdvanceTo(probe1.Buffer.Start, freshExamined);
+                }
+                catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+                {
+                    hasUnadvancedRead = true;
+                    consumed = probe1.Buffer.Start;
+                    examined = freshExamined;
+                    wasCompleted = probe1.IsCompleted && probe1.Buffer.IsEmpty;
+                    throw;
+                }
+
+                completedWithoutRead = true;
+                return default;
+            }
+
+            completedWithoutRead = false;
+            return ValueTask.FromResult(probe1);
+        }
+        catch (Exception otherProbe2Ex) when (otherProbe2Ex is not StackOverflowException)
+        {
+            hasUnadvancedRead = true;
+            consumed = probe1.Buffer.Start;
+            examined = probe1.Buffer.Start;
+            wasCompleted = false;
+            throw;
+        }
+
+        // Stateless reader (for example StreamPipeReader): prior AdvanceTo never forwarded, so advance saved
+        // positions now before reading further from the underlying stream.
+        if (probe1.Buffer.IsEmpty)
+        {
+            if (probe1.Buffer.Start.GetObject() is not null)
+            {
+                try
+                {
+                    reader.AdvanceTo(probe1.Buffer.Start, probe1.Buffer.End);
+                }
+                catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+                {
+                    hasUnadvancedRead = true;
+                    consumed = probe1.Buffer.Start;
+                    examined = probe1.Buffer.End;
+                    wasCompleted = savedWasCompleted || probe1.IsCompleted;
+                    throw;
+                }
+            }
+
+            if (savedWasCompleted || probe1.IsCompleted)
+            {
+                completedWithoutRead = true;
+                return default;
+            }
+
+            completedWithoutRead = false;
+            return reader.ReadAsync(cancellationToken);
+        }
+
+        try
+        {
+            reader.AdvanceTo(savedConsumed, savedExamined);
+        }
+        catch (Exception advanceEx) when (advanceEx is not StackOverflowException)
+        {
+            hasUnadvancedRead = true;
+            consumed = savedConsumed;
+            examined = savedExamined;
+            wasCompleted = savedWasCompleted;
+            throw;
+        }
+
+        if (savedWasCompleted)
+        {
+            completedWithoutRead = true;
+            return default;
+        }
+
+        completedWithoutRead = false;
+        return reader.ReadAsync(cancellationToken);
     }
 
     public static void Register(PipeReader reader, IPipeAbandonedRead read)
@@ -1065,7 +1338,7 @@ internal sealed class PipePendingRead<TOwner> : IValueTaskSource<bool>, IPipeAba
                     return true;
                 }
 
-                if (recheckState == HANDOFF_ABORT_DELAYED_DRAIN)
+                if (recheckState is HANDOFF_ABORT_DELAYED_DRAIN or HANDOFF_ABORT_UNADVANCED_DRAIN)
                 {
                     continue;
                 }

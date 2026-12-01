@@ -4,6 +4,7 @@ using System.Data;
 using System.IO.Pipelines;
 using System.Numerics;
 using System.Text;
+using System.Threading.Tasks.Sources;
 using HeroParser.FixedWidths;
 using HeroParser.Htbs;
 using HeroParser.Htbs.Reading;
@@ -599,5 +600,270 @@ public sealed class RecordBinderAndStreamingMemoryRegressionTests
             return Utf8Parser.TryParse(scratch[..col.Length], out long val, out _) ? val : 0;
         }
         return 0;
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task AsyncStreamReaders_FileAndSuspendingChunks_AllocateConstantO1Memory()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        const int smallRows = 1_000;
+        const int largeRows = 20_000;
+        const int deltaRows = largeRows - smallRows;
+        const int chunkSize = 4_096;
+
+        byte[] BuildCsvPayload(int rowCount)
+        {
+            var sb = new StringBuilder(rowCount * 16);
+            for (int r = 0; r < rowCount; r++)
+            {
+                sb.Append("100,200,300,400\n");
+            }
+
+            return Encoding.UTF8.GetBytes(sb.ToString());
+        }
+
+        byte[] BuildFixedWidthPayload(int rowCount)
+        {
+            var sb = new StringBuilder(rowCount * 17);
+            for (int r = 0; r < rowCount; r++)
+            {
+                sb.Append("0000010000000200\n");
+            }
+
+            return Encoding.UTF8.GetBytes(sb.ToString());
+        }
+
+        byte[] smallCsvBytes = BuildCsvPayload(smallRows);
+        byte[] largeCsvBytes = BuildCsvPayload(largeRows);
+        byte[] smallFwBytes = BuildFixedWidthPayload(smallRows);
+        byte[] largeFwBytes = BuildFixedWidthPayload(largeRows);
+
+        var csvOptions = new CsvReadOptions { MaxRowCount = 60_000, MaxColumnCount = 8 };
+        var fwOptions = new FixedWidthReadOptions { MaxRecordCount = 60_000 };
+        var fwFixedLengthOptions = new FixedWidthReadOptions { MaxRecordCount = 60_000, RecordLength = 17 };
+
+        async Task RunCsvSuspendingChunksAsync(byte[] payload, int expectedColumns)
+        {
+            await using var stream = new SuspendingChunkReadStream(payload, chunkSize);
+            await using var reader = Csv.CreateAsyncStreamReader(stream, csvOptions, leaveOpen: true);
+            long columns = 0;
+            while (await AdvanceNextAsync(reader.MoveNextAsync(ct), stream, ct))
+            {
+                columns += reader.Current.ColumnCount;
+            }
+
+            Assert.Equal(expectedColumns, columns);
+            Assert.True(stream.SuspendedReads >= payload.Length / chunkSize);
+        }
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunCsvSuspendingChunksAsync(smallCsvBytes, smallRows * 4),
+            () => RunCsvSuspendingChunksAsync(largeCsvBytes, largeRows * 4),
+            deltaRows,
+            scenario: "Csv.CreateAsyncStreamReader (suspending 4 KiB chunks)");
+
+        async Task RunFixedWidthSuspendingChunksAsync(byte[] payload, FixedWidthReadOptions options, int expectedRows)
+        {
+            await using var stream = new SuspendingChunkReadStream(payload, chunkSize);
+            await using var reader = FixedWidth.CreateAsyncStreamReader(stream, options, Encoding.UTF8, leaveOpen: true);
+            long rows = 0;
+            while (await AdvanceNextAsync(reader.MoveNextAsync(ct), stream, ct))
+            {
+                rows++;
+            }
+
+            Assert.Equal(expectedRows, rows);
+            Assert.True(stream.SuspendedReads >= payload.Length / chunkSize);
+        }
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunFixedWidthSuspendingChunksAsync(smallFwBytes, fwOptions, smallRows),
+            () => RunFixedWidthSuspendingChunksAsync(largeFwBytes, fwOptions, largeRows),
+            deltaRows,
+            scenario: "FixedWidth.CreateAsyncStreamReader line-based (suspending 4 KiB chunks)");
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunFixedWidthSuspendingChunksAsync(smallFwBytes, fwFixedLengthOptions, smallRows),
+            () => RunFixedWidthSuspendingChunksAsync(largeFwBytes, fwFixedLengthOptions, largeRows),
+            deltaRows,
+            scenario: "FixedWidth.CreateAsyncStreamReader fixed-length (suspending 4 KiB chunks)");
+
+        // Verify BridgePendingFileStreamReadAsync is never compiled as runtime-async (0x2000)
+        // and allocates O(1) across suspended reads on both net10.0 and net11.0.
+        System.Reflection.MethodInfo? csvBridgeMethod = typeof(HeroParser.SeparatedValues.Reading.Streaming.CsvAsyncStreamReader)
+            .GetMethod("BridgePendingFileStreamReadAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        Assert.NotNull(csvBridgeMethod);
+        Assert.Equal((System.Reflection.MethodImplAttributes)0, csvBridgeMethod.MethodImplementationFlags & (System.Reflection.MethodImplAttributes)0x2000);
+        var csvBridge = csvBridgeMethod.CreateDelegate<Func<ValueTask<int>, ValueTask<int>>>();
+
+        System.Reflection.MethodInfo? fwBridgeMethod = typeof(HeroParser.FixedWidths.Streaming.CountingReadStream)
+            .GetMethod("BridgePendingFileStreamReadAsync", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static);
+        Assert.NotNull(fwBridgeMethod);
+        Assert.Equal((System.Reflection.MethodImplAttributes)0, fwBridgeMethod.MethodImplementationFlags & (System.Reflection.MethodImplAttributes)0x2000);
+
+        byte[] scratch = new byte[chunkSize];
+        async Task RunBridgeLoopAsync(int reads, bool useCsvBridge)
+        {
+            await using var stream = new SuspendingChunkReadStream(largeCsvBytes, chunkSize: 16);
+            int total = 0;
+            for (int i = 0; i < reads; i++)
+            {
+                ValueTask<int> raw = stream.ReadAsync(scratch, ct);
+                ValueTask<int> bridged = useCsvBridge
+                    ? csvBridge(raw)
+                    : HeroParser.FixedWidths.Streaming.CountingReadStream.BridgePendingFileStreamReadAsync(raw);
+                if (!bridged.IsCompleted)
+                {
+                    Assert.True(stream.TryCompletePendingRead());
+                }
+
+                total += await bridged;
+            }
+
+            Assert.True(total > 0);
+        }
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunBridgeLoopAsync(200, useCsvBridge: true),
+            () => RunBridgeLoopAsync(2_000, useCsvBridge: true),
+            deltaRows: 1_800,
+            scenario: "CsvAsyncStreamReader.BridgePendingFileStreamReadAsync");
+
+        await AllocationMeter.AssertZeroPerRowGrowthAsync(
+            () => RunBridgeLoopAsync(200, useCsvBridge: false),
+            () => RunBridgeLoopAsync(2_000, useCsvBridge: false),
+            deltaRows: 1_800,
+            scenario: "CountingReadStream.BridgePendingFileStreamReadAsync");
+
+        // Exercise real sequential file handles end-to-end across 50,000 rows as well.
+        string csvPath = Path.Combine(Path.GetTempPath(), $"heroparser-csv-alloc-{Guid.NewGuid():N}.csv");
+        string fwPath = Path.Combine(Path.GetTempPath(), $"heroparser-fw-alloc-{Guid.NewGuid():N}.txt");
+        try
+        {
+            byte[] fileCsvBytes = BuildCsvPayload(50_000);
+            byte[] fileFwBytes = BuildFixedWidthPayload(50_000);
+            await File.WriteAllBytesAsync(csvPath, fileCsvBytes, ct);
+            await File.WriteAllBytesAsync(fwPath, fileFwBytes, ct);
+
+            {
+                await using var csvReader = Csv.CreateAsyncStreamReader(csvPath, csvOptions);
+                long columns = 0;
+                while (await csvReader.MoveNextAsync(ct))
+                {
+                    columns += csvReader.Current.ColumnCount;
+                }
+
+                Assert.Equal(200_000, columns);
+                Assert.Equal(fileCsvBytes.Length, csvReader.BytesRead);
+            }
+
+            {
+                await using var fwReader = FixedWidth.CreateAsyncStreamReader(fwPath, fwOptions);
+                long rows = 0;
+                while (await fwReader.MoveNextAsync(ct))
+                {
+                    rows++;
+                }
+
+                Assert.Equal(50_000, rows);
+                Assert.Equal(fileFwBytes.Length, fwReader.BytesRead);
+            }
+        }
+        finally
+        {
+            if (File.Exists(csvPath))
+            {
+                File.Delete(csvPath);
+            }
+
+            if (File.Exists(fwPath))
+            {
+                File.Delete(fwPath);
+            }
+        }
+    }
+
+    private static ValueTask<bool> AdvanceNextAsync(ValueTask<bool> next, SuspendingChunkReadStream stream, CancellationToken ct)
+    {
+        if (next.IsCompleted)
+        {
+            return next;
+        }
+
+        for (int i = 0; i < 8 && !next.IsCompleted; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            Assert.True(
+                stream.TryCompletePendingRead(),
+                "Reader remained incomplete even though no Stream.ReadAsync call is pending.");
+        }
+
+        Assert.True(
+            next.IsCompleted,
+            "Reader remained incomplete after bounded Stream.ReadAsync completions.");
+        return next;
+    }
+
+    private sealed class SuspendingChunkReadStream(byte[] payload, int chunkSize)
+        : Stream, IValueTaskSource<int>
+    {
+        private ManualResetValueTaskSourceCore<int> core; // RunContinuationsAsynchronously defaults to false
+        private Memory<byte> pendingDestination;
+        private int position;
+        private bool pending;
+
+        public int SuspendedReads { get; private set; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => payload.Length;
+        public override long Position
+        {
+            get => position;
+            set => throw new NotSupportedException();
+        }
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            core.Reset();
+            pendingDestination = buffer;
+            pending = true;
+            SuspendedReads++;
+            return new ValueTask<int>(this, core.Version);
+        }
+
+        public bool TryCompletePendingRead()
+        {
+            if (!pending)
+            {
+                return false;
+            }
+
+            pending = false;
+            int remaining = payload.Length - position;
+            int toCopy = Math.Min(remaining, Math.Min(chunkSize, pendingDestination.Length));
+            if (toCopy > 0)
+            {
+                payload.AsSpan(position, toCopy).CopyTo(pendingDestination.Span);
+                position += toCopy;
+            }
+
+            pendingDestination = default;
+            core.SetResult(toCopy);
+            return true;
+        }
+
+        public int GetResult(short token) => core.GetResult(token);
+        public ValueTaskSourceStatus GetStatus(short token) => core.GetStatus(token);
+        public void OnCompleted(Action<object?> continuation, object? state, short token, ValueTaskSourceOnCompletedFlags flags)
+            => core.OnCompleted(continuation, state, token, flags);
+
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

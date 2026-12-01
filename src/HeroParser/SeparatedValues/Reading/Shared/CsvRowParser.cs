@@ -325,7 +325,8 @@ internal readonly struct CsvRowParser(CsvReadOptions options)
             sourceLines,
             out int consumed,
             out int newlineCount,
-            out int errorRowStart);
+            out int errorRowStart,
+            out _);
 
         if (errorRowStart >= 0 || consumed == 0)
         {

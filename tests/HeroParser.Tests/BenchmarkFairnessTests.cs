@@ -403,16 +403,18 @@ public class BenchmarkFairnessTests
             Assert.IsType<long>(benchmark.ParseFromUtf8ByteSpan_AllFields()));
     }
 
-    [Theory]
+    [Theory(Timeout = 15_000)]
     [InlineData(1_000)]
     [InlineData(10_000)]
+    [InlineData(100_000)]
     public async Task JsonlPipeReaderBenchmarks_StreamAndPipeReturnSameByteCount(int rows)
     {
+        var ct = TestContext.Current.CancellationToken;
         var benchmark = new JsonlPipeReaderBenchmarks { Rows = rows };
         benchmark.Setup();
 
         long streamBytes = benchmark.ParseFromStream();
-        long pipeBytes = await benchmark.ParseFromPipeReader();
+        long pipeBytes = await benchmark.ParseFromPipeReader().WaitAsync(TimeSpan.FromSeconds(10), ct);
         Assert.Equal(streamBytes, pipeBytes);
         Assert.True(streamBytes > 0);
     }

@@ -227,7 +227,7 @@ public sealed class FixedWidthDataReader : TabularDataReader
         closed = true;
         if (disposing)
         {
-            reader.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            reader.Dispose();
         }
 
         base.Dispose(disposing);

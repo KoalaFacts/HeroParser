@@ -6,6 +6,7 @@ using HeroParser.FixedWidths.Records;
 using HeroParser.FixedWidths.Records.Binding;
 using HeroParser.FixedWidths.Streaming;
 using HeroParser.Internal;
+using HeroParser.SeparatedValues.Reading.Shared;
 
 namespace HeroParser;
 
@@ -216,6 +217,31 @@ public static partial class FixedWidth
         FixedWidthReadOptions? options = null,
         Encoding? encoding = null,
         int bufferSize = 16 * 1024)
+        => CreateAsyncStreamReaderCore(
+            path,
+            options,
+            encoding,
+            bufferSize,
+            FixedWidthAsyncStreamReader.ABSOLUTE_MAX_BUFFER_SIZE);
+
+    internal static FixedWidthAsyncStreamReader CreateDeserializationStreamReader(
+        string path,
+        FixedWidthReadOptions? options = null,
+        Encoding? encoding = null,
+        int bufferSize = 16 * 1024)
+        => CreateAsyncStreamReaderCore(
+            path,
+            options,
+            encoding,
+            bufferSize,
+            Array.MaxLength);
+
+    private static FixedWidthAsyncStreamReader CreateAsyncStreamReaderCore(
+        string path,
+        FixedWidthReadOptions? options,
+        Encoding? encoding,
+        int bufferSize,
+        int maxBufferSize)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         encoding ??= Encoding.UTF8;
@@ -225,13 +251,17 @@ public static partial class FixedWidth
         if (!file.IsCompressed)
             options.ValidateInputSize(new FileInfo(path).Length);
 
-        var stream = file.OpenRead(
-            bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var stream = file.OpenAsyncSequentialRead();
 
         try
         {
-            return new FixedWidthAsyncStreamReader(stream, options, encoding, leaveOpen: false, initialBufferSize: bufferSize);
+            return new FixedWidthAsyncStreamReader(
+                stream,
+                options,
+                encoding,
+                leaveOpen: false,
+                initialBufferSize: bufferSize,
+                maxBufferSize: maxBufferSize);
         }
         catch
         {
@@ -256,6 +286,35 @@ public static partial class FixedWidth
         Encoding? encoding = null,
         bool leaveOpen = true,
         int bufferSize = 16 * 1024)
+        => CreateAsyncStreamReaderCore(
+            stream,
+            options,
+            encoding,
+            leaveOpen,
+            bufferSize,
+            FixedWidthAsyncStreamReader.ABSOLUTE_MAX_BUFFER_SIZE);
+
+    internal static FixedWidthAsyncStreamReader CreateDeserializationStreamReader(
+        Stream stream,
+        FixedWidthReadOptions? options = null,
+        Encoding? encoding = null,
+        bool leaveOpen = true,
+        int bufferSize = 16 * 1024)
+        => CreateAsyncStreamReaderCore(
+            stream,
+            options,
+            encoding,
+            leaveOpen,
+            bufferSize,
+            Array.MaxLength);
+
+    private static FixedWidthAsyncStreamReader CreateAsyncStreamReaderCore(
+        Stream stream,
+        FixedWidthReadOptions? options,
+        Encoding? encoding,
+        bool leaveOpen,
+        int bufferSize,
+        int maxBufferSize)
     {
         ArgumentNullException.ThrowIfNull(stream);
         encoding ??= Encoding.UTF8;
@@ -266,7 +325,13 @@ public static partial class FixedWidth
             options.ValidateInputSize(stream.Length - stream.Position);
         }
 
-        return new FixedWidthAsyncStreamReader(stream, options, encoding, leaveOpen, initialBufferSize: bufferSize);
+        return new FixedWidthAsyncStreamReader(
+            stream,
+            options,
+            encoding,
+            leaveOpen,
+            initialBufferSize: bufferSize,
+            maxBufferSize: maxBufferSize);
     }
 
     /// <summary>
@@ -349,16 +414,33 @@ public static partial class FixedWidth
         options ??= FixedWidthReadOptions.Default;
         culture ??= CultureInfo.InvariantCulture;
 
-        var streamReader = CreateAsyncStreamReader(path, options, encoding);
+        var streamReader = CreateDeserializationStreamReader(path, options, encoding);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
-
-        await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
+        var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
             streamReader,
             culture,
             onError,
-            cancellationToken: cancellationToken).ConfigureAwait(false))
+            cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+        await using var recordEnumeratorDisposal = recordEnumerator.ConfigureAwait(false);
+        while (true)
         {
-            yield return record;
+            bool hasNext;
+            try
+            {
+                hasNext = await recordEnumerator.MoveNextAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                streamReader.SuppressCleanupFailureOnDispose();
+                throw;
+            }
+
+            if (!hasNext)
+            {
+                break;
+            }
+
+            yield return recordEnumerator.Current;
         }
     }
 
@@ -389,16 +471,33 @@ public static partial class FixedWidth
         options ??= FixedWidthReadOptions.Default;
         culture ??= CultureInfo.InvariantCulture;
 
-        var streamReader = CreateAsyncStreamReader(stream, options, encoding, leaveOpen);
+        var streamReader = CreateDeserializationStreamReader(stream, options, encoding, leaveOpen);
         await using var streamReaderDisposal = streamReader.ConfigureAwait(false);
-
-        await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
+        var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
             streamReader,
             culture,
             onError,
-            cancellationToken: cancellationToken).ConfigureAwait(false))
+            cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+        await using var recordEnumeratorDisposal = recordEnumerator.ConfigureAwait(false);
+        while (true)
         {
-            yield return record;
+            bool hasNext;
+            try
+            {
+                hasNext = await recordEnumerator.MoveNextAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                streamReader.SuppressCleanupFailureOnDispose();
+                throw;
+            }
+
+            if (!hasNext)
+            {
+                break;
+            }
+
+            yield return recordEnumerator.Current;
         }
     }
 
@@ -415,7 +514,8 @@ public static partial class FixedWidth
     /// <returns>An async enumerable of deserialized records.</returns>
     /// <remarks>
     /// This method streams records directly from <see cref="System.IO.Pipelines"/> sources without buffering
-    /// the entire payload in memory. Record framing on this path follows <see cref="ReadFromPipeReaderAsync(PipeReader, HeroParser.FixedWidths.FixedWidthReadOptions?, CancellationToken)"/>.
+    /// the entire payload in memory. Line-delimited inputs decode record boundaries using <paramref name="encoding"/>,
+    /// while fixed-length inputs frame records by byte count after optional preamble stripping.
     /// </remarks>
     public static async IAsyncEnumerable<T> DeserializeRecordsAsync<T>(
         PipeReader reader,
@@ -431,19 +531,125 @@ public static partial class FixedWidth
         encoding ??= Encoding.UTF8;
         culture ??= CultureInfo.InvariantCulture;
 
-        var sequenceReader = new FixedWidthPipeSequenceReader(reader, options);
-        await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
-        await foreach (var record in FixedWidthRecordBinder<T>.BindAsync(
-            sequenceReader,
-            options,
-            encoding,
-            culture,
-            onError,
-            cancellationToken: cancellationToken).ConfigureAwait(false))
+        bool readerOwnershipTransferred = false;
+        try
         {
-            yield return record;
+            if (!options.RecordLength.HasValue && !IsAsciiNewlineCompatible(encoding))
+            {
+                var cleanupScope = new PipeStreamCleanupScope(reader);
+                await using var cleanupScopeDisposal = cleanupScope.ConfigureAwait(false);
+                await PipeAbandonedReadRegistry.WaitOrThrowBeforeReadAsync(reader, cancellationToken).ConfigureAwait(false);
+                Stream pipeStream = cleanupScope.Open();
+                readerOwnershipTransferred = true;
+                IAsyncEnumerator<T> streamEnumerator;
+                try
+                {
+                    streamEnumerator = DeserializeRecordsAsync<T>(
+                        pipeStream,
+                        options,
+                        encoding,
+                        culture,
+                        onError,
+                        leaveOpen: true,
+                        cancellationToken).GetAsyncEnumerator(cancellationToken);
+                }
+                catch
+                {
+                    cleanupScope.PrimaryFaulted = true;
+                    throw;
+                }
+
+                await using (streamEnumerator.ConfigureAwait(false))
+                {
+                    while (true)
+                    {
+                        bool hasNext;
+                        try
+                        {
+                            hasNext = await streamEnumerator.MoveNextAsync().ConfigureAwait(false);
+                        }
+                        catch
+                        {
+                            cleanupScope.PrimaryFaulted = true;
+                            throw;
+                        }
+
+                        if (!hasNext)
+                        {
+                            break;
+                        }
+
+                        yield return streamEnumerator.Current;
+                    }
+                }
+
+                yield break;
+            }
+
+            var sequenceReader = new FixedWidthPipeSequenceReader(reader, options, encoding);
+            readerOwnershipTransferred = true;
+            await using var sequenceReaderDisposal = sequenceReader.ConfigureAwait(false);
+            var recordEnumerator = FixedWidthRecordBinder<T>.BindAsync(
+                sequenceReader,
+                options,
+                encoding,
+                culture,
+                onError,
+                cancellationToken: cancellationToken).GetAsyncEnumerator(cancellationToken);
+            await using var recordEnumeratorDisposal = recordEnumerator.ConfigureAwait(false);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await recordEnumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    sequenceReader.SuppressCleanupFailureOnDispose();
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                yield return recordEnumerator.Current;
+            }
+        }
+        finally
+        {
+            if (!readerOwnershipTransferred)
+            {
+                await CompletePipeOnExitAsync(reader, suppressCleanupFailure: true).ConfigureAwait(false);
+            }
         }
     }
+
+    internal static bool IsAsciiNewlineCompatible(Encoding encoding)
+    {
+        if (Utf8SpanParser.IsUtf8Encoding(encoding) || encoding == Encoding.ASCII || encoding == Encoding.Latin1)
+        {
+            return true;
+        }
+
+        try
+        {
+            Span<byte> lf = stackalloc byte[4];
+            Span<byte> cr = stackalloc byte[4];
+            return encoding.GetMaxByteCount(1) <= 4
+                && encoding.GetBytes("\n".AsSpan(), lf) == 1 && lf[0] == (byte)'\n'
+                && encoding.GetBytes("\r".AsSpan(), cr) == 1 && cr[0] == (byte)'\r';
+        }
+        catch (Exception ex) when (ex is not StackOverflowException)
+        {
+            return false;
+        }
+    }
+
+    private static ValueTask CompletePipeOnExitAsync(System.IO.Pipelines.PipeReader reader, bool suppressCleanupFailure)
+        => PipeAbandonedReadRegistry.CompletePipeSafelyAsync(reader, suppressCleanupFailure);
 
     internal static string ReadFileText(string path, FixedWidthReadOptions options, Encoding encoding)
     {

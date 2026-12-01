@@ -52,7 +52,7 @@ public static partial class FixedWidth
         {
             // Schema validation can fail after the reader has rented a pooled char buffer.
             // Dispose the failed handoff without changing the caller's stream ownership.
-            asyncReader.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            asyncReader.Dispose();
             throw;
         }
     }

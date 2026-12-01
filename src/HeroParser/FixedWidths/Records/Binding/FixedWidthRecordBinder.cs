@@ -6,6 +6,7 @@ using System.Numerics;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Unicode;
 using HeroParser.FixedWidths;
 using HeroParser.FixedWidths.Records;
 using HeroParser.FixedWidths.Streaming;
@@ -347,11 +348,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (binder.TryBind(reader.Current, out var record, errors: null))
-            {
-                yield return record;
-            }
-
+            bool bound = binder.TryBind(reader.Current, out var record, errors: null);
             recordsProcessed++;
 
             if (progress is not null && recordsProcessed % progressIntervalRows == 0)
@@ -361,12 +358,29 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     RecordsProcessed = recordsProcessed
                 });
             }
+
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (bound)
+            {
+                yield return record;
+            }
         }
 
         progress?.Report(new FixedWidthProgress
         {
             RecordsProcessed = recordsProcessed
         });
+    }
+
+    internal static Encoding ResolveEffectivePipeEncoding(Encoding encoding, bool utf8BomDetected, bool configuredHasUtf8Preamble)
+    {
+        if (!utf8BomDetected || configuredHasUtf8Preamble)
+        {
+            return encoding;
+        }
+
+        return Encoding.UTF8;
     }
 
     /// <summary>
@@ -389,9 +403,20 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
             Utf8SpanParser.IsUtf8Encoding(encoding) &&
             FixedWidthRecordBinderFactory.TryCreateGeneratedByteBinder<T>(culture, nullValues, out var generatedByteBinder))
         {
+            FixedWidthDescriptorBinder<T>? fallbackDescriptorBinder = null;
+            if (!Utf8SpanParser.SupportsDirectUtf8Bytes(encoding))
+            {
+                fallbackDescriptorBinder =
+                    FixedWidthRecordBinderFactory.TryCreateDescriptorBinder<T>(culture, nullValues, out var descriptorCharBinder)
+                        ? descriptorCharBinder as FixedWidthDescriptorBinder<T>
+                        : null;
+            }
+
             await foreach (var record in BindAsync(
                 reader,
                 generatedByteBinder!,
+                fallbackDescriptorBinder,
+                encoding,
                 progress,
                 progressIntervalRows,
                 cancellationToken).ConfigureAwait(false))
@@ -430,14 +455,19 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
     internal static async IAsyncEnumerable<T> BindAsync(
         FixedWidthPipeSequenceReader reader,
         IFixedWidthByteSourceBinder<T> binder,
+        FixedWidthDescriptorBinder<T>? fallbackDescriptorBinder,
+        Encoding encoding,
         IProgress<FixedWidthProgress>? progress = null,
         int progressIntervalRows = 1000,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(binder);
+        ArgumentNullException.ThrowIfNull(encoding);
 
         int recordsProcessed = 0;
+        Encoding? effectiveEncoding = null;
+        bool validateUtf8Fallback = false;
         byte[]? contiguousRowBuffer = null;
 
         try
@@ -447,31 +477,54 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                 cancellationToken.ThrowIfCancellationRequested();
                 var row = reader.Current;
 
-                if (row.TryGetContiguousRow(out var contiguousRow))
+                if (effectiveEncoding is null)
                 {
-                    if (binder.TryBind(contiguousRow, out var record, errors: null))
-                    {
-                        yield return record;
-                    }
+                    effectiveEncoding = ResolveEffectivePipeEncoding(encoding, reader.Utf8BomDetected, reader.ConfiguredHasUtf8Preamble);
+                    validateUtf8Fallback = !Utf8SpanParser.SupportsDirectUtf8Bytes(effectiveEncoding);
+                }
+
+                bool bound;
+                T record;
+                ReadOnlySpan<byte> rawSpan;
+                FixedWidthByteSpanRow contiguousRow;
+                if (row.TryGetContiguousRow(out var fastContiguousRow))
+                {
+                    contiguousRow = fastContiguousRow;
+                    rawSpan = fastContiguousRow.RawRecord;
                 }
                 else
                 {
                     int rowLength = row.Length;
                     if (contiguousRowBuffer is null || contiguousRowBuffer.Length < rowLength)
                     {
-                        if (contiguousRowBuffer is not null)
+                        if (contiguousRowBuffer is { } oldContiguous)
                         {
-                            ArrayPool<byte>.Shared.Return(contiguousRowBuffer);
+                            contiguousRowBuffer = null;
+                            ArrayPool<byte>.Shared.Return(oldContiguous);
                         }
 
                         contiguousRowBuffer = ArrayPool<byte>.Shared.Rent(rowLength);
                     }
 
                     row.CopyTo(contiguousRowBuffer);
-                    if (binder.TryBind(row.CreateContiguousRow(contiguousRowBuffer.AsSpan(0, rowLength)), out var record, errors: null))
+                    rawSpan = contiguousRowBuffer.AsSpan(0, rowLength);
+                    contiguousRow = row.CreateContiguousRow(rawSpan);
+                }
+
+                if (validateUtf8Fallback)
+                {
+                    if (!Utf8.IsValid(rawSpan))
                     {
-                        yield return record;
+                        _ = effectiveEncoding.GetCharCount(rawSpan);
                     }
+
+                    bound = fallbackDescriptorBinder is not null && !fallbackDescriptorBinder.AreAllFieldsValidUtf8(contiguousRow)
+                        ? fallbackDescriptorBinder.TryBindWithEncoding(contiguousRow, effectiveEncoding, out record, errors: null)
+                        : binder.TryBind(contiguousRow, out record, errors: null);
+                }
+                else
+                {
+                    bound = binder.TryBind(contiguousRow, out record, errors: null);
                 }
 
                 recordsProcessed++;
@@ -482,6 +535,13 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     {
                         RecordsProcessed = recordsProcessed
                     });
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (bound)
+                {
+                    yield return record;
                 }
             }
         }
@@ -520,6 +580,8 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
             await foreach (var record in BindAsync(
                 reader,
                 byteBinder,
+                fallbackDescriptorBinder: binder as FixedWidthDescriptorBinder<T>,
+                encoding,
                 progress,
                 progressIntervalRows,
                 cancellationToken).ConfigureAwait(false))
@@ -531,6 +593,7 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
         }
 
         int recordsProcessed = 0;
+        Encoding? effectiveEncoding = null;
         byte[]? contiguousRowBuffer = null;
         char[]? decodedBuffer = null;
 
@@ -551,9 +614,10 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     int rowLength = row.Length;
                     if (contiguousRowBuffer is null || contiguousRowBuffer.Length < rowLength)
                     {
-                        if (contiguousRowBuffer is not null)
+                        if (contiguousRowBuffer is { } oldContiguous)
                         {
-                            ArrayPool<byte>.Shared.Return(contiguousRowBuffer);
+                            contiguousRowBuffer = null;
+                            ArrayPool<byte>.Shared.Return(oldContiguous);
                         }
 
                         contiguousRowBuffer = ArrayPool<byte>.Shared.Rent(rowLength);
@@ -563,29 +627,27 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     rawRecord = contiguousRowBuffer.AsSpan(0, rowLength);
                 }
 
-                int charCount = encoding.GetCharCount(rawRecord);
+                effectiveEncoding ??= ResolveEffectivePipeEncoding(encoding, reader.Utf8BomDetected, reader.ConfiguredHasUtf8Preamble);
+                int charCount = effectiveEncoding.GetCharCount(rawRecord);
                 if (decodedBuffer is null || decodedBuffer.Length < charCount)
                 {
-                    if (decodedBuffer is not null)
+                    if (decodedBuffer is { } oldDecoded)
                     {
-                        ArrayPool<char>.Shared.Return(decodedBuffer);
+                        decodedBuffer = null;
+                        ArrayPool<char>.Shared.Return(oldDecoded);
                     }
 
                     decodedBuffer = ArrayPool<char>.Shared.Rent(charCount);
                 }
 
-                int charsWritten = encoding.GetChars(rawRecord, decodedBuffer);
+                int charsWritten = effectiveEncoding.GetChars(rawRecord, decodedBuffer);
                 var decodedRow = new FixedWidthCharSpanRow(
                     decodedBuffer.AsSpan(0, charsWritten),
                     row.RecordNumber,
                     row.SourceLineNumber,
                     options);
 
-                if (binder.TryBind(decodedRow, out var record, errors: null))
-                {
-                    yield return record;
-                }
-
+                bool bound = binder.TryBind(decodedRow, out var record, errors: null);
                 recordsProcessed++;
 
                 if (progress is not null && recordsProcessed % progressIntervalRows == 0)
@@ -594,6 +656,13 @@ internal sealed class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> whe
                     {
                         RecordsProcessed = recordsProcessed
                     });
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+
+                if (bound)
+                {
+                    yield return record;
                 }
             }
         }

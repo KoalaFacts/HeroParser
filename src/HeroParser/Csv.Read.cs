@@ -371,9 +371,7 @@ public static partial class Csv
         options ??= CsvReadOptions.Default;
         options.Validate();
 
-        var stream = new CompressedFile(path).OpenRead(
-            bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var stream = new CompressedFile(path).OpenAsyncSequentialRead();
 
         try
         {

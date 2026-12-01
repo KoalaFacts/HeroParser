@@ -44,17 +44,7 @@ internal readonly struct CompressedFile
 
         try
         {
-            return Format switch
-            {
-                FileCompressionFormat.GZip => new GZipStream(fileStream, CompressionMode.Decompress, leaveOpen: false),
-                FileCompressionFormat.Brotli => new BrotliStream(fileStream, CompressionMode.Decompress, leaveOpen: false),
-#if NET11_0_OR_GREATER
-                FileCompressionFormat.Zstandard => (OperatingSystem.IsBrowser() || OperatingSystem.IsWasi())
-                    ? throw new PlatformNotSupportedException("Transparent Zstandard (.zst) compression is not supported on browser or WASI platforms.")
-                    : new ZstandardStream(fileStream, CompressionMode.Decompress, leaveOpen: false),
-#endif
-                _ => throw new NotSupportedException($"Compression format '{Format}' is not supported.")
-            };
+            return WrapDecompressionStream(fileStream);
         }
         catch
         {
@@ -62,6 +52,46 @@ internal readonly struct CompressedFile
             throw;
         }
     }
+
+    internal Stream OpenAsyncSequentialRead()
+    {
+        EnsureSupported();
+        // Streaming readers manage their own 16 KiB+ ArrayPool buffers, so BufferSize = 0 bypasses
+        // BufferedFileStreamStrategy (its 4 KiB buffer and semaphore state) in favor of OSFileStreamStrategy's
+        // reusable handle-backed IValueTaskSource.
+        var fileStream = new FileStream(path, new FileStreamOptions
+        {
+            Mode = FileMode.Open,
+            Access = FileAccess.Read,
+            Share = FileShare.Read,
+            BufferSize = 0,
+            Options = FileOptions.Asynchronous | FileOptions.SequentialScan
+        });
+        if (Format == FileCompressionFormat.None)
+            return fileStream;
+
+        try
+        {
+            return WrapDecompressionStream(fileStream);
+        }
+        catch
+        {
+            fileStream.Dispose();
+            throw;
+        }
+    }
+
+    private Stream WrapDecompressionStream(FileStream fileStream) => Format switch
+    {
+        FileCompressionFormat.GZip => new GZipStream(fileStream, CompressionMode.Decompress, leaveOpen: false),
+        FileCompressionFormat.Brotli => new BrotliStream(fileStream, CompressionMode.Decompress, leaveOpen: false),
+#if NET11_0_OR_GREATER
+        FileCompressionFormat.Zstandard => (OperatingSystem.IsBrowser() || OperatingSystem.IsWasi())
+            ? throw new PlatformNotSupportedException("Transparent Zstandard (.zst) compression is not supported on browser or WASI platforms.")
+            : new ZstandardStream(fileStream, CompressionMode.Decompress, leaveOpen: false),
+#endif
+        _ => throw new NotSupportedException($"Compression format '{Format}' is not supported.")
+    };
 
     internal Stream OpenWrite(
         int bufferSize = 4096,

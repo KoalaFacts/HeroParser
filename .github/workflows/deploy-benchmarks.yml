@@ -67,7 +67,8 @@ jobs:
             VERSION="${TAG#v}"
           else
             # Fallback to extracting resolved MSBuild version property (from Directory.Build.props / csproj)
-            VERSION=$(dotnet msbuild src/HeroParser/HeroParser.csproj -getProperty:Version -nologo | tr -d '[:space:]')
+            VERSION_RAW=$(dotnet msbuild src/HeroParser/HeroParser.csproj -getProperty:Version -nologo)
+            VERSION=$(printf '%s' "$VERSION_RAW" | tr -d '[:space:]')
             if [ -z "${VERSION}" ]; then
               echo "Error: Could not determine project Version from MSBuild"
               exit 1

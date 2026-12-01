@@ -65,4 +65,52 @@ public class JsonlPipeBoundaryTests
             await pipe.Writer.CompleteAsync();
         }
     }
+
+    [Theory(Timeout = 15_000)]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadLinesAsync_AfterLineTooLong_EndsEnumerationWithoutStaleLineNumber(bool newlineTerminated)
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var pipe = new Pipe();
+        try
+        {
+            byte[] initialPayload = newlineTerminated
+                ? "{\"k\":1}\n12345678\n{\"k\":3}\n"u8.ToArray()
+                : "{\"k\":1}\n12345678"u8.ToArray();
+            await pipe.Writer.WriteAsync(initialPayload, ct);
+            if (!newlineTerminated)
+            {
+                await pipe.Writer.CompleteAsync();
+            }
+
+            await using var lines = Jsonl.ReadLinesAsync(
+                pipe.Reader,
+                new JsonlReadOptions { MaxLineSizeBytes = 7 },
+                ct).GetAsyncEnumerator(ct);
+
+            Assert.True(await lines.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal("{\"k\":1}", lines.Current.ToString());
+            Assert.Equal(1, lines.Current.LineNumber);
+
+            JsonlException error = await Assert.ThrowsAsync<JsonlException>(async () =>
+                await lines.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+            Assert.Equal(JsonlErrorCode.LineTooLong, error.ErrorCode);
+            Assert.Equal(2, error.LineNumber);
+
+            if (newlineTerminated)
+            {
+                await pipe.Writer.WriteAsync("{\"k\":4}\n"u8.ToArray(), ct);
+                await pipe.Writer.CompleteAsync();
+            }
+
+            // Enumeration must stay permanently completed rather than resuming with a stale LineNumber.
+            Assert.False(await lines.MoveNextAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5), ct));
+        }
+        finally
+        {
+            await pipe.Reader.CompleteAsync();
+            await pipe.Writer.CompleteAsync();
+        }
+    }
 }

@@ -91,92 +91,148 @@ public static partial class Jsonl
         bool completePipe,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        JsonlReadOptions effective = options ?? JsonlReadOptions.Default;
-        effective.Validate();
-        JsonSerializerOptions serializerOptions = JsonLines.BigIntegerJsonConverter.ResolveOptions(effective.SerializerOptions);
-        JsonLines.Reading.Binders.IJsonlSourceBinder<byte, T>? binder = null;
-        if (effective.SerializerOptions is null)
-            JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetByteBinder<T>(out binder);
-        JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out var validator);
-        long recordsRead = 0;
-        long recordIndex = 0;
-        int skipped = 0;
-
+        bool bodyFaulted = false;
         try
         {
-            await foreach (JsonlLine line in new JsonlPipeLineReader(reader, effective).ReadLinesAsync(cancellationToken).ConfigureAwait(false))
+            JsonlReadOptions effective;
+            JsonSerializerOptions serializerOptions;
+            JsonLines.Reading.Binders.IJsonlSourceBinder<byte, T>? binder = null;
+            JsonLines.Reading.Binders.IJsonlRecordValidator<T>? validator;
+            JsonlPipeLineReader.LineEnumerator lineEnumerator;
+            try
             {
-                if (!TryAdvance(in line, effective, ref skipped, ref recordsRead, out bool yieldNow))
-                    continue;
-                if (!yieldNow) continue;
+                effective = options ?? JsonlReadOptions.Default;
+                effective.Validate();
+                serializerOptions = JsonLines.BigIntegerJsonConverter.ResolveOptions(effective.SerializerOptions);
+                if (effective.SerializerOptions is null)
+                    JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetByteBinder<T>(out binder);
+                JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out validator);
+                lineEnumerator = new JsonlPipeLineReader(reader, effective).CreateEnumerator(cancellationToken);
+            }
+            catch
+            {
+                bodyFaulted = true;
+                throw;
+            }
 
+            long recordsRead = 0;
+            long recordIndex = 0;
+            int skipped = 0;
+            await using var lineEnumeratorDisposal = lineEnumerator.ConfigureAwait(false);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await lineEnumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    bodyFaulted = true;
+                    lineEnumerator.SuppressCleanupFailureOnDispose();
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                bool shouldYield;
                 T? value;
                 try
                 {
-                    ReadOnlySpan<byte> span = line.Utf8.Span;
-                    if (binder is not null && default(T) is null && new JsonLines.Reading.JsonlValidationHelper().IsJsonNullLiteral(span))
+                    JsonlLine line = lineEnumerator.Current;
+                    if (!TryAdvance(in line, effective, ref skipped, ref recordsRead, out bool yieldNow) || !yieldNow)
                     {
+                        shouldYield = false;
                         value = default;
-                    }
-                    else if (binder is JsonLines.Reading.Binders.IJsonlTryByteBinder<T> tryBinder && tryBinder.TryBind(span, out var bound))
-                    {
-                        value = bound;
-                    }
-                    else if (binder is not null && binder is not JsonLines.Reading.Binders.IJsonlTryByteBinder<T>)
-                    {
-                        value = binder.Bind(span);
                     }
                     else
                     {
-                        value = JsonSerializer.Deserialize<T>(span, serializerOptions);
-                        if (value is not null)
+                        shouldYield = true;
+                        try
                         {
-                            JsonlReadContractValidator.Instance.ValidateDeserialized(
-                                value,
-                                span,
-                                JsonlReadContractValidator.TryGetTypeInfo<T>(serializerOptions),
-                                validator,
-                                (int)Math.Min(line.LineNumber, int.MaxValue),
-                                effective.ValidationMode);
+                            ReadOnlySpan<byte> span = line.Utf8.Span;
+                            if (binder is not null && default(T) is null && new JsonLines.Reading.JsonlValidationHelper().IsJsonNullLiteral(span))
+                            {
+                                value = default;
+                            }
+                            else if (binder is JsonLines.Reading.Binders.IJsonlTryByteBinder<T> tryBinder && tryBinder.TryBind(span, out var bound))
+                            {
+                                value = bound;
+                            }
+                            else if (binder is not null && binder is not JsonLines.Reading.Binders.IJsonlTryByteBinder<T>)
+                            {
+                                value = binder.Bind(span);
+                            }
+                            else
+                            {
+                                value = JsonSerializer.Deserialize<T>(span, serializerOptions);
+                                if (value is not null)
+                                {
+                                    JsonlReadContractValidator.Instance.ValidateDeserialized(
+                                        value,
+                                        span,
+                                        JsonlReadContractValidator.TryGetTypeInfo<T>(serializerOptions),
+                                        validator,
+                                        (int)Math.Min(line.LineNumber, int.MaxValue),
+                                        effective.ValidationMode);
+                                }
+                            }
+
+                            recordIndex++;
+                            recordsRead++;
+                        }
+                        catch (Exception ex) when (effective.OnError is not null && ex is not (OutOfMemoryException or OperationCanceledException))
+                        {
+                            Exception reported = ex is Validation.ValidationException vex
+                                ? new JsonlValidationHelper().AttachLineNumber(vex, line.LineNumber)
+                                : ex;
+                            var ctx = BuildErrorContext<T>(in line, recordIndex);
+                            if (effective.OnError(ctx, reported) != JsonlDeserializeErrorAction.SkipRecord)
+                            {
+                                throw new JsonlException(JsonlErrorCode.DeserializeError, $"Failed to deserialize line: {reported.Message}", line.LineNumber, reported);
+                            }
+
+                            recordIndex++;
+                            shouldYield = false;
+                            value = default;
+                        }
+                        catch (Validation.ValidationException vex)
+                        {
+                            if (effective.ValidationMode != Validation.ValidationMode.Lenient)
+                            {
+                                throw new JsonlValidationHelper().AttachLineNumber(vex, line.LineNumber);
+                            }
+
+                            recordIndex++;
+                            shouldYield = false;
+                            value = default;
+                        }
+                        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException or JsonlException))
+                        {
+                            throw new JsonlException(JsonlErrorCode.DeserializeError, $"Failed to deserialize line: {ex.Message}", line.LineNumber, ex);
                         }
                     }
                 }
-                catch (Exception ex) when (effective.OnError is not null && ex is not (OutOfMemoryException or OperationCanceledException))
+                catch
                 {
-                    Exception reported = ex is Validation.ValidationException vex
-                        ? new JsonlValidationHelper().AttachLineNumber(vex, line.LineNumber)
-                        : ex;
-                    var ctx = BuildErrorContext<T>(in line, recordIndex);
-                    if (effective.OnError(ctx, reported) == JsonlDeserializeErrorAction.SkipRecord)
-                    {
-                        recordIndex++;
-                        continue;
-                    }
-                    throw new JsonlException(JsonlErrorCode.DeserializeError, $"Failed to deserialize line: {reported.Message}", line.LineNumber, reported);
-                }
-                catch (Validation.ValidationException vex)
-                {
-                    if (effective.ValidationMode == Validation.ValidationMode.Lenient)
-                    {
-                        recordIndex++;
-                        continue;
-                    }
-                    throw new JsonlValidationHelper().AttachLineNumber(vex, line.LineNumber);
-                }
-                catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException or JsonlException))
-                {
-                    throw new JsonlException(JsonlErrorCode.DeserializeError, $"Failed to deserialize line: {ex.Message}", line.LineNumber, ex);
+                    bodyFaulted = true;
+                    lineEnumerator.SuppressCleanupFailureOnDispose();
+                    throw;
                 }
 
-                recordIndex++;
-                recordsRead++;
-                yield return value!;
+                if (shouldYield)
+                {
+                    yield return value!;
+                }
             }
         }
         finally
         {
             if (completePipe)
-                await reader.CompleteAsync().ConfigureAwait(false);
+                await PipeAbandonedReadRegistry.CompletePipeSafelyAsync(reader, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
         }
     }
 
@@ -187,73 +243,128 @@ public static partial class Jsonl
         bool completePipe,
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
-        JsonlReadOptions effective = options ?? JsonlReadOptions.Default;
-        effective.Validate();
-        JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out var validator);
-        long recordsRead = 0;
-        long recordIndex = 0;
-        int skipped = 0;
-
+        bool bodyFaulted = false;
         try
         {
-            await foreach (JsonlLine line in new JsonlPipeLineReader(reader, effective).ReadLinesAsync(cancellationToken).ConfigureAwait(false))
+            JsonlReadOptions effective;
+            JsonLines.Reading.Binders.IJsonlRecordValidator<T>? validator;
+            JsonlPipeLineReader.LineEnumerator lineEnumerator;
+            try
             {
-                if (!TryAdvance(in line, effective, ref skipped, ref recordsRead, out bool yieldNow))
-                    continue;
-                if (!yieldNow) continue;
+                effective = options ?? JsonlReadOptions.Default;
+                effective.Validate();
+                JsonLines.Reading.Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out validator);
+                lineEnumerator = new JsonlPipeLineReader(reader, effective).CreateEnumerator(cancellationToken);
+            }
+            catch
+            {
+                bodyFaulted = true;
+                throw;
+            }
 
+            long recordsRead = 0;
+            long recordIndex = 0;
+            int skipped = 0;
+            await using var lineEnumeratorDisposal = lineEnumerator.ConfigureAwait(false);
+            while (true)
+            {
+                bool hasNext;
+                try
+                {
+                    hasNext = await lineEnumerator.MoveNextAsync().ConfigureAwait(false);
+                }
+                catch
+                {
+                    bodyFaulted = true;
+                    lineEnumerator.SuppressCleanupFailureOnDispose();
+                    throw;
+                }
+
+                if (!hasNext)
+                {
+                    break;
+                }
+
+                bool shouldYield;
                 T? value;
                 try
                 {
-                    ReadOnlySpan<byte> span = line.Utf8.Span;
-                    value = JsonSerializer.Deserialize(span, typeInfo);
-                    if (value is not null)
+                    JsonlLine line = lineEnumerator.Current;
+                    if (!TryAdvance(in line, effective, ref skipped, ref recordsRead, out bool yieldNow) || !yieldNow)
                     {
-                        JsonlReadContractValidator.Instance.ValidateDeserialized(
-                            value,
-                            span,
-                            typeInfo,
-                            validator,
-                            (int)Math.Min(line.LineNumber, int.MaxValue),
-                            effective.ValidationMode);
+                        shouldYield = false;
+                        value = default;
+                    }
+                    else
+                    {
+                        shouldYield = true;
+                        try
+                        {
+                            ReadOnlySpan<byte> span = line.Utf8.Span;
+                            value = JsonSerializer.Deserialize(span, typeInfo);
+                            if (value is not null)
+                            {
+                                JsonlReadContractValidator.Instance.ValidateDeserialized(
+                                    value,
+                                    span,
+                                    typeInfo,
+                                    validator,
+                                    (int)Math.Min(line.LineNumber, int.MaxValue),
+                                    effective.ValidationMode);
+                            }
+
+                            recordIndex++;
+                            recordsRead++;
+                        }
+                        catch (Exception ex) when (effective.OnError is not null && ex is not (OutOfMemoryException or OperationCanceledException))
+                        {
+                            Exception reported = ex is Validation.ValidationException vex
+                                ? new JsonlValidationHelper().AttachLineNumber(vex, line.LineNumber)
+                                : ex;
+                            var ctx = BuildErrorContext<T>(in line, recordIndex);
+                            if (effective.OnError(ctx, reported) != JsonlDeserializeErrorAction.SkipRecord)
+                            {
+                                throw new JsonlException(JsonlErrorCode.DeserializeError, $"Failed to deserialize line: {reported.Message}", line.LineNumber, reported);
+                            }
+
+                            recordIndex++;
+                            shouldYield = false;
+                            value = default;
+                        }
+                        catch (Validation.ValidationException vex)
+                        {
+                            if (effective.ValidationMode != Validation.ValidationMode.Lenient)
+                            {
+                                throw new JsonlValidationHelper().AttachLineNumber(vex, line.LineNumber);
+                            }
+
+                            recordIndex++;
+                            shouldYield = false;
+                            value = default;
+                        }
+                        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException or JsonlException))
+                        {
+                            throw new JsonlException(JsonlErrorCode.DeserializeError, $"Failed to deserialize line: {ex.Message}", line.LineNumber, ex);
+                        }
                     }
                 }
-                catch (Exception ex) when (effective.OnError is not null && ex is not (OutOfMemoryException or OperationCanceledException))
+                catch
                 {
-                    Exception reported = ex is Validation.ValidationException vex
-                        ? new JsonlValidationHelper().AttachLineNumber(vex, line.LineNumber)
-                        : ex;
-                    var ctx = BuildErrorContext<T>(in line, recordIndex);
-                    if (effective.OnError(ctx, reported) == JsonlDeserializeErrorAction.SkipRecord)
-                    {
-                        recordIndex++;
-                        continue;
-                    }
-                    throw new JsonlException(JsonlErrorCode.DeserializeError, $"Failed to deserialize line: {reported.Message}", line.LineNumber, reported);
-                }
-                catch (Validation.ValidationException vex)
-                {
-                    if (effective.ValidationMode == Validation.ValidationMode.Lenient)
-                    {
-                        recordIndex++;
-                        continue;
-                    }
-                    throw new JsonlValidationHelper().AttachLineNumber(vex, line.LineNumber);
-                }
-                catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException or JsonlException))
-                {
-                    throw new JsonlException(JsonlErrorCode.DeserializeError, $"Failed to deserialize line: {ex.Message}", line.LineNumber, ex);
+                    bodyFaulted = true;
+                    lineEnumerator.SuppressCleanupFailureOnDispose();
+                    throw;
                 }
 
-                recordIndex++;
-                recordsRead++;
-                yield return value!;
+                if (shouldYield)
+                {
+                    yield return value!;
+                }
             }
         }
         finally
         {
             if (completePipe)
-                await reader.CompleteAsync().ConfigureAwait(false);
+                await PipeAbandonedReadRegistry.CompletePipeSafelyAsync(reader, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
         }
     }
 

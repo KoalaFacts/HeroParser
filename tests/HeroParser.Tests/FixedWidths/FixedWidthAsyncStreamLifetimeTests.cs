@@ -1,5 +1,6 @@
 using System.Text;
 using HeroParser.FixedWidths;
+using HeroParser.FixedWidths.Reading.Data;
 using Xunit;
 
 namespace HeroParser.Tests.FixedWidths;
@@ -80,5 +81,94 @@ public sealed class FixedWidthAsyncStreamLifetimeTests
         Assert.Throws<ObjectDisposedException>(() => Assert.Equal(1, reader.Current.RecordNumber));
         await Assert.ThrowsAsync<ObjectDisposedException>(
             () => reader.MoveNextAsync(TestContext.Current.CancellationToken).AsTask());
+    }
+
+    [Fact(Timeout = 15_000)]
+    public void FixedWidthDataReader_SyncDispose_UsesSyncDisposeWithoutAsyncYieldDeadlock()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        ct.ThrowIfCancellationRequested();
+        var priorSyncCtx = SynchronizationContext.Current;
+        var deadlockingCtx = new NonPumpingSynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(deadlockingCtx);
+        try
+        {
+            using var stream = new AsyncYieldDisposeTrackingStream("ALICE     00030\n");
+            var readerOptions = new FixedWidthDataReaderOptions
+            {
+                Columns =
+                [
+                    new FixedWidthDataReaderColumn { Name = "Name", Start = 0, Length = 10 },
+                    new FixedWidthDataReaderColumn { Name = "Age", Start = 10, Length = 5 }
+                ]
+            };
+
+            using var dataReader = FixedWidth.CreateDataReader(stream, readerOptions: readerOptions, leaveOpen: false);
+            dataReader.Dispose();
+
+            Assert.Equal(1, stream.SyncDisposeCount);
+            Assert.Equal(0, stream.AsyncDisposeCount);
+            Assert.Equal(0, deadlockingCtx.PostCount);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(priorSyncCtx);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public void FixedWidthCreateDataReader_ValidationFailure_UsesSyncDisposeWithoutAsyncYieldDeadlock()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        ct.ThrowIfCancellationRequested();
+        var priorSyncCtx = SynchronizationContext.Current;
+        var deadlockingCtx = new NonPumpingSynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(deadlockingCtx);
+        try
+        {
+            using var stream = new AsyncYieldDisposeTrackingStream("ALICE     00030\n");
+            Assert.Throws<FixedWidthException>(() =>
+                FixedWidth.CreateDataReader(stream, readerOptions: FixedWidthDataReaderOptions.Default, leaveOpen: false));
+
+            Assert.Equal(1, stream.SyncDisposeCount);
+            Assert.Equal(0, stream.AsyncDisposeCount);
+            Assert.Equal(0, deadlockingCtx.PostCount);
+        }
+        finally
+        {
+            SynchronizationContext.SetSynchronizationContext(priorSyncCtx);
+        }
+    }
+
+    private sealed class NonPumpingSynchronizationContext : SynchronizationContext
+    {
+        public int PostCount { get; private set; }
+
+        public override void Post(SendOrPostCallback d, object? state)
+            => PostCount++;
+    }
+
+    private sealed class AsyncYieldDisposeTrackingStream(string payload) : MemoryStream(Encoding.UTF8.GetBytes(payload), writable: false)
+    {
+        public int SyncDisposeCount { get; private set; }
+        public int AsyncDisposeCount { get; private set; }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                SyncDisposeCount++;
+            }
+
+            base.Dispose(disposing);
+        }
+
+        public override async ValueTask DisposeAsync()
+        {
+            AsyncDisposeCount++;
+            // Captures SynchronizationContext.Current intentionally so sync-over-async deadlocks if invoked.
+            await Task.Yield();
+            await base.DisposeAsync().ConfigureAwait(false);
+        }
     }
 }

@@ -472,8 +472,8 @@ public class CsvRowBatchScannerTests
         var lines = new int[1];
         var scanner = new CsvRowBatchScanner(options);
         int rows = options.EnableQuotedFields
-            ? scanner.Scan<byte, TrackLineNumbers, QuotesEnabled>(utf8, 0, 0, true, true, ends, rowStarts, lines, out int next, out int line, out int error)
-            : scanner.Scan<byte, TrackLineNumbers, QuotesDisabled>(utf8, 0, 0, true, true, ends, rowStarts, lines, out next, out line, out error);
+            ? scanner.Scan<byte, TrackLineNumbers, QuotesEnabled>(utf8, 0, 0, true, true, ends, rowStarts, lines, out int next, out int line, out int error, out _)
+            : scanner.Scan<byte, TrackLineNumbers, QuotesDisabled>(utf8, 0, 0, true, true, ends, rowStarts, lines, out next, out line, out error, out _);
         return new SingleScan(rows, next, line, error, ends, rowStarts);
     }
 

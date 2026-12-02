@@ -17,18 +17,18 @@ public static partial class Jsonl
     /// <summary>
     /// Streams rows from an <see cref="IDataReader"/> into a <see cref="Stream"/> as UTF-8 JSONL objects without reflection.
     /// </summary>
-    /// <param name="reader">The data reader providing columns and rows.</param>
     /// <param name="stream">The destination writable stream.</param>
+    /// <param name="reader">The data reader providing columns and rows.</param>
     /// <param name="options">Optional JSONL writer options; defaults to <see cref="JsonlWriteOptions.Default"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
     public static void WriteFromDataReader(
-        IDataReader reader,
         Stream stream,
+        IDataReader reader,
         JsonlWriteOptions? options = null,
         bool leaveOpen = true)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(reader);
 
         try
         {
@@ -124,7 +124,7 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(reader);
 
         using var stream = new CompressedFile(path).OpenWrite();
-        WriteFromDataReader(reader, stream, options, leaveOpen: false);
+        WriteFromDataReader(stream, reader, options, leaveOpen: false);
     }
 
     /// <summary>
@@ -140,27 +140,27 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(reader);
 
         using var stream = new MemoryStream();
-        WriteFromDataReader(reader, stream, options, leaveOpen: true);
+        WriteFromDataReader(stream, reader, options, leaveOpen: true);
         return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
     }
 
     /// <summary>
     /// Asynchronously streams rows from a <see cref="DbDataReader"/> into a <see cref="Stream"/> as UTF-8 JSONL objects without reflection.
     /// </summary>
-    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
     /// <param name="stream">The destination writable stream.</param>
+    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
     /// <param name="options">Optional JSONL writer options; defaults to <see cref="JsonlWriteOptions.Default"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
     public static async ValueTask WriteFromDataReaderAsync(
-        DbDataReader reader,
         Stream stream,
+        DbDataReader reader,
         JsonlWriteOptions? options = null,
         bool leaveOpen = true,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(reader);
 
         try
         {
@@ -275,7 +275,7 @@ public static partial class Jsonl
             FileOptions.Asynchronous);
         await using (stream.ConfigureAwait(false))
         {
-            await WriteFromDataReaderAsync(reader, stream, options, leaveOpen: false, cancellationToken).ConfigureAwait(false);
+            await WriteFromDataReaderAsync(stream, reader, options, leaveOpen: false, cancellationToken).ConfigureAwait(false);
         }
     }
 

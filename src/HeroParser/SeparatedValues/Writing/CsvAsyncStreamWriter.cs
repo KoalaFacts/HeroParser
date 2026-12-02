@@ -60,6 +60,7 @@ public sealed class CsvAsyncStreamWriter : IAsyncDisposable
     private int charBufferPosition;
     private byte[] byteBuffer;
     private bool isFirstFieldInRow;
+    private bool haveWrittenPreamble;
     private bool disposed;
     private long totalCharsWritten;
     private int currentRowColumnCount;
@@ -131,6 +132,7 @@ public sealed class CsvAsyncStreamWriter : IAsyncDisposable
         // Note: byteBuffer doesn't need clearing as it's overwritten during encoding
         charBufferPosition = 0;
         isFirstFieldInRow = true;
+        haveWrittenPreamble = this.encoding.Preamble.IsEmpty;
         totalCharsWritten = 0;
         currentRowColumnCount = 0;
     }
@@ -1808,6 +1810,27 @@ public sealed class CsvAsyncStreamWriter : IAsyncDisposable
         }
     }
 
+    private ValueTask EnsurePreambleWrittenAsync(CancellationToken cancellationToken)
+    {
+        if (haveWrittenPreamble)
+            return ValueTask.CompletedTask;
+
+        haveWrittenPreamble = true;
+        var preamble = encoding.Preamble;
+        if (preamble.IsEmpty)
+            return ValueTask.CompletedTask;
+
+        if (preamble.Length > byteBuffer.Length)
+        {
+            var oldByteBuffer = byteBuffer;
+            byteBuffer = RentByteBuffer(preamble.Length);
+            ReturnByteBuffer(oldByteBuffer);
+        }
+
+        preamble.CopyTo(byteBuffer);
+        return stream.WriteAsync(byteBuffer.AsMemory(0, preamble.Length), cancellationToken);
+    }
+
 #if NET6_0_OR_GREATER
     [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
 #endif
@@ -1815,6 +1838,11 @@ public sealed class CsvAsyncStreamWriter : IAsyncDisposable
     {
         if (charBufferPosition > 0)
         {
+            if (!haveWrittenPreamble)
+            {
+                await EnsurePreambleWrittenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
             // Track total output size for DoS protection
             totalCharsWritten += charBufferPosition;
             if (maxOutputSize.HasValue && totalCharsWritten > maxOutputSize.Value)

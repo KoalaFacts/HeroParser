@@ -66,19 +66,19 @@ public class CsvMapTests
     }
 
     [Fact]
-    public void Map_WithFormat_BuildsWriteTemplates_WithFormat()
+    public void Map_WithFormat_BuildsWriteColumns_WithFormat()
     {
         var map = new CsvMap<Trade>();
         map.Map(t => t.Symbol, c => c.Name("Symbol"))
            .Map(t => t.Price, c => c.Name("Price").Format("F2"))
            .Map(t => t.Date, c => c.Name("Date").Format("yyyy-MM-dd"));
 
-        var templates = map.BuildWriteTemplates();
+        var columns = map.BuildWriteColumns();
 
-        Assert.Equal(3, templates.Length);
-        Assert.Null(templates[0].Format);
-        Assert.Equal("F2", templates[1].Format);
-        Assert.Equal("yyyy-MM-dd", templates[2].Format);
+        Assert.Equal(3, columns.Length);
+        Assert.Null(columns[0].Format);
+        Assert.Equal("F2", columns[1].Format);
+        Assert.Equal("yyyy-MM-dd", columns[2].Format);
     }
 
     [Fact]
@@ -126,8 +126,8 @@ public class CsvMapTests
         Assert.Equal(3, descriptor.Properties.Length);
         Assert.Equal("Ticker", descriptor.Properties[0].Name);
 
-        var templates = map.BuildWriteTemplates();
-        Assert.Equal(3, templates.Length);
-        Assert.Equal("F2", templates[1].Format);
+        var columns = map.BuildWriteColumns();
+        Assert.Equal(3, columns.Length);
+        Assert.Equal("F2", columns[1].Format);
     }
 }

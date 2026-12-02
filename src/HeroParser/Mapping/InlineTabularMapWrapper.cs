@@ -3,39 +3,37 @@ using System.Globalization;
 using System.Linq.Expressions;
 using System.Reflection;
 using HeroParser.SeparatedValues.Mapping;
-using HeroParser.SeparatedValues.Reading.Shared;
 
-namespace HeroParser.SeparatedValues.Reading.Records;
+namespace HeroParser.Mapping;
 
 /// <summary>
-/// Lightweight inline mapping wrapper that builds <see cref="CsvRecordDescriptor{T}"/> directly,
-/// avoiding the <c>class</c> constraint on <see cref="CsvMap{T}"/>.
-/// Property mutation correctness for value types is the caller's responsibility;
-/// the <see cref="CsvRecordReaderBuilder{T}.Map{TProperty}"/> method documents this constraint.
+/// Lightweight inline mapping wrapper that builds <see cref="TabularRecordDescriptor{T}"/> directly,
+/// avoiding the <c>class</c> constraint on <see cref="TabularMap{T}"/>.
+/// Property mutation correctness for value types is the caller's responsibility.
 /// </summary>
 [RequiresUnreferencedCode("Inline mapping uses reflection and expression compilation.")]
 [RequiresDynamicCode("Inline mapping uses expression compilation.")]
-internal sealed class InlineCsvMapWrapper<T> : ICsvReadMapSource<T> where T : new()
+internal sealed class InlineTabularMapWrapper<T> : ITabularReadMapSource<T> where T : new()
 {
     private readonly List<MappedEntry> entries = [];
 
-    public void Map<TProperty>(Expression<Func<T, TProperty>> property, Action<CsvColumnBuilder>? configure)
+    public void Map<TProperty>(Expression<Func<T, TProperty>> property, Action<TabularColumnBuilder>? configure)
     {
         var propertyInfo = ExtractPropertyInfo(property);
 
         if (entries.Exists(e => e.Name == propertyInfo.Name))
             throw new InvalidOperationException($"Property '{propertyInfo.Name}' has already been mapped.");
 
-        var builder = new CsvColumnBuilder();
+        var builder = new TabularColumnBuilder();
         configure?.Invoke(builder);
 
         var setter = CreateSetter<TProperty>(propertyInfo);
         entries.Add(new MappedEntry(propertyInfo.Name, builder, setter));
     }
 
-    public CsvRecordDescriptor<T> BuildReadDescriptor()
+    public TabularRecordDescriptor<T> BuildReadDescriptor()
     {
-        var descriptors = new CsvPropertyDescriptor<T>[entries.Count];
+        var descriptors = new TabularPropertyDescriptor<T>[entries.Count];
 
         for (int i = 0; i < entries.Count; i++)
         {
@@ -45,7 +43,7 @@ internal sealed class InlineCsvMapWrapper<T> : ICsvReadMapSource<T> where T : ne
             var columnIndex = b.ColumnIndex ?? -1;
             var validation = b.BuildValidation();
 
-            descriptors[i] = new CsvPropertyDescriptor<T>(
+            descriptors[i] = new TabularPropertyDescriptor<T>(
                 name,
                 columnIndex,
                 entry.Setter,
@@ -53,7 +51,7 @@ internal sealed class InlineCsvMapWrapper<T> : ICsvReadMapSource<T> where T : ne
                 validation);
         }
 
-        return new CsvRecordDescriptor<T>(descriptors, static () => new T());
+        return new TabularRecordDescriptor<T>(descriptors, static () => new T());
     }
 
     private static PropertyInfo ExtractPropertyInfo<TProperty>(Expression<Func<T, TProperty>> expression)
@@ -67,7 +65,7 @@ internal sealed class InlineCsvMapWrapper<T> : ICsvReadMapSource<T> where T : ne
         throw new ArgumentException("Expression must select a property.", nameof(expression));
     }
 
-    private static CsvPropertySetter<T> CreateSetter<TProperty>(PropertyInfo propertyInfo)
+    private static TabularPropertySetter<T> CreateSetter<TProperty>(PropertyInfo propertyInfo)
     {
         var instanceParam = Expression.Parameter(typeof(T), "instance");
         var valueParam = Expression.Parameter(typeof(TProperty), "value");
@@ -86,10 +84,10 @@ internal sealed class InlineCsvMapWrapper<T> : ICsvReadMapSource<T> where T : ne
         return Setter;
     }
 
-    private sealed class MappedEntry(string name, CsvColumnBuilder builder, CsvPropertySetter<T> setter)
+    private sealed class MappedEntry(string name, TabularColumnBuilder builder, TabularPropertySetter<T> setter)
     {
         public string Name { get; } = name;
-        public CsvColumnBuilder Builder { get; } = builder;
-        public CsvPropertySetter<T> Setter { get; } = setter;
+        public TabularColumnBuilder Builder { get; } = builder;
+        public TabularPropertySetter<T> Setter { get; } = setter;
     }
 }

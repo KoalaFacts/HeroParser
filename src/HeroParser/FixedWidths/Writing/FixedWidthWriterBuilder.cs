@@ -1,6 +1,9 @@
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
+using HeroParser.Conversion;
 using HeroParser.FixedWidths.Mapping;
 using HeroParser.Internal;
 using HeroParser.Validation;
@@ -13,6 +16,7 @@ namespace HeroParser.FixedWidths.Writing;
 /// <typeparam name="T">The record type to write.</typeparam>
 public sealed class FixedWidthWriterBuilder<T>
 {
+    private bool writeHeader;
     private string newLine = "\r\n";
     private char defaultPadChar = ' ';
     private FieldAlignment defaultAlignment = FieldAlignment.Left;
@@ -225,6 +229,28 @@ public sealed class FixedWidthWriterBuilder<T>
     public FixedWidthWriterBuilder<T> WithMaxRows(int? maxRows)
     {
         maxRowCount = maxRows;
+        cachedOptions = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Enables writing a header row.
+    /// </summary>
+    /// <returns>This builder for method chaining.</returns>
+    public FixedWidthWriterBuilder<T> WithHeader()
+    {
+        writeHeader = true;
+        cachedOptions = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Disables writing a header row (default).
+    /// </summary>
+    /// <returns>This builder for method chaining.</returns>
+    public FixedWidthWriterBuilder<T> WithoutHeader()
+    {
+        writeHeader = false;
         cachedOptions = null;
         return this;
     }
@@ -515,6 +541,7 @@ public sealed class FixedWidthWriterBuilder<T>
     {
         return cachedOptions ??= new FixedWidthWriteOptions
         {
+            WriteHeader = writeHeader,
             NewLine = newLine,
             DefaultPadChar = defaultPadChar,
             DefaultAlignment = defaultAlignment,
@@ -535,10 +562,11 @@ public sealed class FixedWidthWriterBuilder<T>
 }
 
 /// <summary>
-/// Non-generic builder for manual row-by-row fixed-width writing.
+/// Non-generic builder for manual row-by-row fixed-width writing and <see cref="IDataReader"/> export.
 /// </summary>
 public sealed class FixedWidthWriterBuilder
 {
+    private bool writeHeader;
     private string newLine = "\r\n";
     private char defaultPadChar = ' ';
     private FieldAlignment defaultAlignment = FieldAlignment.Left;
@@ -550,6 +578,7 @@ public sealed class FixedWidthWriterBuilder
     private string? timeSpanFormat;
     private string? numberFormat;
     private Encoding encoding = Encoding.UTF8;
+    private int? maxRowCount;
     private OverflowBehavior overflowBehavior = OverflowBehavior.Truncate;
     private long? maxOutputSize;
 
@@ -740,6 +769,72 @@ public sealed class FixedWidthWriterBuilder
     }
 
     /// <summary>
+    /// Enables writing a header row when exporting from an <see cref="IDataReader"/>.
+    /// </summary>
+    public FixedWidthWriterBuilder WithHeader()
+    {
+        writeHeader = true;
+        cachedOptions = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Disables writing a header row when exporting from an <see cref="IDataReader"/> (default).
+    /// </summary>
+    public FixedWidthWriterBuilder WithoutHeader()
+    {
+        writeHeader = false;
+        cachedOptions = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the maximum number of data rows to write (DoS protection).
+    /// </summary>
+    public FixedWidthWriterBuilder WithMaxRows(int? maxRows)
+    {
+        maxRowCount = maxRows;
+        cachedOptions = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Streams rows from an <see cref="IDataReader"/> into a <see cref="TextWriter"/> in fixed-width format without reflection.
+    /// </summary>
+    public void ToWriter(TextWriter writer, IDataReader reader, IReadOnlyList<FixedWidthFieldDefinition> columns, bool leaveOpen = true)
+        => FixedWidth.WriteFromDataReader(writer, reader, columns, GetOptions(), leaveOpen);
+
+    /// <summary>
+    /// Streams rows from an <see cref="IDataReader"/> into a <see cref="Stream"/> in fixed-width format without reflection.
+    /// </summary>
+    public void ToStream(Stream stream, IDataReader reader, IReadOnlyList<FixedWidthFieldDefinition> columns, bool leaveOpen = true)
+        => FixedWidth.WriteFromDataReader(stream, reader, columns, GetOptions(), encoding, leaveOpen);
+
+    /// <summary>
+    /// Streams rows from an <see cref="IDataReader"/> directly to a fixed-width file without reflection.
+    /// </summary>
+    public void ToFile(string path, IDataReader reader, IReadOnlyList<FixedWidthFieldDefinition> columns)
+        => FixedWidth.WriteFromDataReaderToFile(path, reader, columns, GetOptions(), encoding);
+
+    /// <summary>
+    /// Serializes rows from an <see cref="IDataReader"/> into a fixed-width string without reflection.
+    /// </summary>
+    public string ToText(IDataReader reader, IReadOnlyList<FixedWidthFieldDefinition> columns)
+        => FixedWidth.WriteFromDataReaderToText(reader, columns, GetOptions());
+
+    /// <summary>
+    /// Asynchronously streams rows from a <see cref="DbDataReader"/> into a <see cref="Stream"/> in fixed-width format without reflection.
+    /// </summary>
+    public ValueTask ToStreamAsync(Stream stream, DbDataReader reader, IReadOnlyList<FixedWidthFieldDefinition> columns, bool leaveOpen = true, CancellationToken cancellationToken = default)
+        => FixedWidth.WriteFromDataReaderAsync(stream, reader, columns, GetOptions(), encoding, leaveOpen, cancellationToken);
+
+    /// <summary>
+    /// Asynchronously streams rows from a <see cref="DbDataReader"/> directly to a fixed-width file without reflection.
+    /// </summary>
+    public ValueTask ToFileAsync(string path, DbDataReader reader, IReadOnlyList<FixedWidthFieldDefinition> columns, CancellationToken cancellationToken = default)
+        => FixedWidth.WriteFromDataReaderToFileAsync(path, reader, columns, GetOptions(), encoding, cancellationToken);
+
+    /// <summary>
     /// Creates a writer for manual row-by-row writing.
     /// </summary>
     /// <param name="textWriter">The TextWriter to write to.</param>
@@ -793,6 +888,7 @@ public sealed class FixedWidthWriterBuilder
     {
         return cachedOptions ??= new FixedWidthWriteOptions
         {
+            WriteHeader = writeHeader,
             NewLine = newLine,
             DefaultPadChar = defaultPadChar,
             DefaultAlignment = defaultAlignment,
@@ -803,6 +899,7 @@ public sealed class FixedWidthWriterBuilder
             TimeOnlyFormat = timeOnlyFormat,
             TimeSpanFormat = timeSpanFormat,
             NumberFormat = numberFormat,
+            MaxRowCount = maxRowCount,
             OverflowBehavior = overflowBehavior,
             MaxOutputSize = maxOutputSize
         };

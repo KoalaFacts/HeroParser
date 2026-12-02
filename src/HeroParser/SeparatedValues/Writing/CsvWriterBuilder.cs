@@ -1,7 +1,10 @@
+using System.Data;
+using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Text;
 using HeroParser.Internal;
+using HeroParser.Mapping;
 using HeroParser.SeparatedValues.Mapping;
 using HeroParser.Validation;
 
@@ -48,7 +51,7 @@ public sealed class CsvWriterBuilder<T>
     private CsvWriteOptions? cachedOptions;
 
     // Map-based writing
-    private ICsvWriteMapSource<T>? writeMapSource;
+    private ITabularWriteMapSource<T>? writeMapSource;
 
     internal CsvWriterBuilder() { }
 
@@ -401,7 +404,7 @@ public sealed class CsvWriterBuilder<T>
     /// <returns>This builder for method chaining.</returns>
     [RequiresUnreferencedCode("Fluent mapping uses reflection. Use [GenerateBinder] attribute for AOT/trimming support.")]
     [RequiresDynamicCode("Fluent mapping uses expression compilation. Use [GenerateBinder] attribute for AOT/trimming support.")]
-    public CsvWriterBuilder<T> WithMap(ICsvWriteMapSource<T> map)
+    public CsvWriterBuilder<T> WithMap(ITabularWriteMapSource<T> map)
     {
         ArgumentNullException.ThrowIfNull(map);
         writeMapSource = map;
@@ -609,9 +612,25 @@ public sealed class CsvWriterBuilder<T>
     [RequiresDynamicCode("Fluent mapping uses expression compilation. Use [GenerateBinder] attribute for AOT/trimming support.")]
     private CsvRecordWriter<T> GetRecordWriter(CsvWriteOptions options)
     {
-        return writeMapSource is not null
-            ? CsvRecordWriter<T>.CreateFromTemplates(options, writeMapSource.BuildWriteTemplates())
-            : CsvRecordWriterFactory.GetWriter<T>(options);
+        if (writeMapSource is null)
+            return CsvRecordWriterFactory.GetWriter<T>(options);
+
+        var columns = writeMapSource.BuildWriteColumns();
+        var templates = new CsvRecordWriter<T>.WriterTemplate[columns.Length];
+        for (int i = 0; i < columns.Length; i++)
+        {
+            var col = columns[i];
+            templates[i] = new CsvRecordWriter<T>.WriterTemplate(
+                col.MemberName,
+                col.SourceType,
+                col.HeaderName,
+                col.ColumnIndex,
+                col.Format,
+                col.Getter,
+                col.ExcludeFromWriteIfAllEmpty,
+                col.Validation);
+        }
+        return CsvRecordWriter<T>.CreateFromTemplates(options, templates);
     }
 
     private CsvWriteOptions GetOptions()
@@ -654,6 +673,7 @@ public sealed class CsvWriterBuilder
     private char quote = '"';
     private string newLine = "\r\n";
     private QuoteStyle quoteStyle = QuoteStyle.WhenNeeded;
+    private bool writeHeader = true;
     private CultureInfo culture = CultureInfo.InvariantCulture;
     private string nullValue = "";
     private string? dateTimeFormat;
@@ -662,6 +682,7 @@ public sealed class CsvWriterBuilder
     private string? timeSpanFormat;
     private string? numberFormat;
     private Encoding encoding = Encoding.UTF8;
+    private int? maxRowCount;
 
     // Security and DoS protection
     private CsvInjectionProtection injectionProtection = CsvInjectionProtection.EscapeWithQuote;
@@ -900,6 +921,93 @@ public sealed class CsvWriterBuilder
     }
 
     /// <summary>
+    /// Enables writing a header row when exporting from an <see cref="IDataReader"/> (default).
+    /// </summary>
+    /// <returns>This builder for method chaining.</returns>
+    public CsvWriterBuilder WithHeader()
+    {
+        writeHeader = true;
+        cachedOptions = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Disables writing a header row when exporting from an <see cref="IDataReader"/>.
+    /// </summary>
+    /// <returns>This builder for method chaining.</returns>
+    public CsvWriterBuilder WithoutHeader()
+    {
+        writeHeader = false;
+        cachedOptions = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Sets the maximum number of data rows to write (DoS protection).
+    /// </summary>
+    /// <param name="maxRows">The maximum rows, or null for unlimited.</param>
+    /// <returns>This builder for method chaining.</returns>
+    public CsvWriterBuilder WithMaxRows(int? maxRows)
+    {
+        maxRowCount = maxRows;
+        cachedOptions = null;
+        return this;
+    }
+
+    /// <summary>
+    /// Streams rows from an <see cref="IDataReader"/> into a <see cref="TextWriter"/> without reflection.
+    /// </summary>
+    /// <param name="writer">The destination text writer.</param>
+    /// <param name="reader">The data reader providing columns and rows.</param>
+    /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="writer"/> open after writing completes.</param>
+    public void ToWriter(TextWriter writer, IDataReader reader, bool leaveOpen = true)
+        => Csv.WriteFromDataReader(writer, reader, GetOptions(), leaveOpen);
+
+    /// <summary>
+    /// Streams rows from an <see cref="IDataReader"/> into a <see cref="Stream"/> without reflection.
+    /// </summary>
+    /// <param name="stream">The destination writable stream.</param>
+    /// <param name="reader">The data reader providing columns and rows.</param>
+    /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
+    public void ToStream(Stream stream, IDataReader reader, bool leaveOpen = true)
+        => Csv.WriteFromDataReader(stream, reader, GetOptions(), encoding, leaveOpen);
+
+    /// <summary>
+    /// Streams rows from an <see cref="IDataReader"/> directly to a CSV file without reflection.
+    /// </summary>
+    /// <param name="path">Destination file path.</param>
+    /// <param name="reader">The data reader providing columns and rows.</param>
+    public void ToFile(string path, IDataReader reader)
+        => Csv.WriteFromDataReaderToFile(path, reader, GetOptions(), encoding);
+
+    /// <summary>
+    /// Serializes rows from an <see cref="IDataReader"/> into a CSV string without reflection.
+    /// </summary>
+    /// <param name="reader">The data reader providing columns and rows.</param>
+    /// <returns>The serialized CSV text.</returns>
+    public string ToText(IDataReader reader)
+        => Csv.WriteFromDataReaderToText(reader, GetOptions());
+
+    /// <summary>
+    /// Asynchronously streams rows from a <see cref="DbDataReader"/> into a <see cref="Stream"/> without reflection.
+    /// </summary>
+    /// <param name="stream">The destination writable stream.</param>
+    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
+    /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    public ValueTask ToStreamAsync(Stream stream, DbDataReader reader, bool leaveOpen = true, CancellationToken cancellationToken = default)
+        => Csv.WriteFromDataReaderAsync(stream, reader, GetOptions(), encoding, leaveOpen, cancellationToken);
+
+    /// <summary>
+    /// Asynchronously streams rows from a <see cref="DbDataReader"/> directly to a CSV file without reflection.
+    /// </summary>
+    /// <param name="path">Destination file path.</param>
+    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    public ValueTask ToFileAsync(string path, DbDataReader reader, CancellationToken cancellationToken = default)
+        => Csv.WriteFromDataReaderToFileAsync(path, reader, GetOptions(), encoding, cancellationToken);
+
+    /// <summary>
     /// Creates a writer for manual row-by-row writing.
     /// </summary>
     /// <param name="textWriter">The TextWriter to write to.</param>
@@ -955,7 +1063,7 @@ public sealed class CsvWriterBuilder
             Quote = quote,
             NewLine = newLine,
             QuoteStyle = quoteStyle,
-            WriteHeader = false, // Manual writing doesn't auto-write headers
+            WriteHeader = writeHeader,
             Culture = culture,
             NullValue = nullValue,
             DateTimeFormat = dateTimeFormat,
@@ -963,6 +1071,7 @@ public sealed class CsvWriterBuilder
             TimeOnlyFormat = timeOnlyFormat,
             TimeSpanFormat = timeSpanFormat,
             NumberFormat = numberFormat,
+            MaxRowCount = maxRowCount,
             InjectionProtection = injectionProtection,
             AdditionalDangerousChars = additionalDangerousChars,
             MaxOutputSize = maxOutputSize,

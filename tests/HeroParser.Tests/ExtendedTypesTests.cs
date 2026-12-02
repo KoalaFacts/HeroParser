@@ -1330,7 +1330,7 @@ public class ExtendedTypesTests
         htbStream.Position = 0;
         using (var srcReader = HeroParser.Htb.CreateDataReader(htbStream, leaveOpen: true))
         {
-            HeroParser.Htb.WriteFromDataReader(srcReader, exportedFromReader, leaveOpen: true);
+            HeroParser.Htb.WriteFromDataReader(exportedFromReader, srcReader, leaveOpen: true);
         }
         exportedFromReader.Position = 0;
         var exportedRecords = HeroParser.Htb.Read<HtbExtendedRecord>().FromStream(exportedFromReader).ToList();
@@ -2149,7 +2149,7 @@ public class ExtendedTypesTests
                 new(nameof(FixedWidthByteArrayGeneratedRecord.OptionalBytes), 12)
             };
             using var fwSw = new StringWriter();
-            FixedWidth.WriteFromDataReader(dr2, fwSw, fwCols);
+            FixedWidth.WriteFromDataReader(fwSw, dr2, fwCols);
             AssertFwByteArrayGeneratedRecords([.. FixedWidth.DeserializeRecords<FixedWidthByteArrayGeneratedRecord>(fwSw.ToString())]);
         }
 

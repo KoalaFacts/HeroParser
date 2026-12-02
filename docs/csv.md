@@ -757,6 +757,10 @@ table.Rows.Add(1, new DateOnly(2026, 1, 15));
 using var tableReader = table.CreateDataReader();
 string exportedCsv = Csv.WriteFromDataReaderToText(tableReader);
 
+// Or configure export options via the non-generic fluent builder:
+using var builderReader = table.CreateDataReader();
+string noHeaderCsv = Csv.Write().WithoutHeader().ToText(builderReader);
+
 // Also supports files (including .gz/.br/.zst), streams, and async DbDataReader
 using var fileSourceReader = table.CreateDataReader();
 Csv.WriteFromDataReaderToFile("export.csv.gz", fileSourceReader);
@@ -1663,7 +1667,7 @@ public class Trade
 | Configuration | Attributes or fluent map at design time | Fluent map at runtime |
 | SIMD path | UTF-8 byte path | Char path (no SIMD) |
 
-Use `[GenerateBinder]` for production code paths. Use fluent maps (`CsvMap<T>`) when the schema is known only at runtime.
+Use `[GenerateBinder]` for production code paths. Use fluent maps (`TabularMap<T>` / `CsvMap<T>`) when the schema is known only at runtime.
 
 ---
 
@@ -1711,7 +1715,7 @@ while (reader.MoveNext())
 
 ## 8. Fluent Mapping
 
-Define column-to-property mappings at runtime using `CsvMap<T>` — no attributes required. Maps are reusable objects that work with both the read and write builders.
+Define column-to-property mappings at runtime using format-agnostic `TabularMap<T>` (`HeroParser.Mapping`) or `CsvMap<T>` (subclass of `TabularMap<T>`) — no attributes required. Maps are reusable objects that work with both CSV and Excel read/write builders (`ITabularReadMapSource<T>`, `ITabularWriteMapSource<T>`, configured via `TabularColumnBuilder`).
 
 ### 8.1 WithMap() for read
 

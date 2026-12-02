@@ -223,8 +223,14 @@ using var reader = table.CreateDataReader();
 string output = FixedWidth.WriteFromDataReaderToText(
     reader,
     columns,
-    new FixedWidthWriteOptions { DateOnlyFormat = "yyyy-MM-dd" },
-    writeHeader: true);
+    new FixedWidthWriteOptions { DateOnlyFormat = "yyyy-MM-dd", WriteHeader = true });
+
+// Or use the non-generic fluent builder:
+using var builderReader = table.CreateDataReader();
+string fluentOutput = FixedWidth.Write()
+    .WithHeader()
+    .WithDateOnlyFormat("yyyy-MM-dd")
+    .ToText(builderReader, columns);
 ```
 
 ### ForEach (Object Reuse)

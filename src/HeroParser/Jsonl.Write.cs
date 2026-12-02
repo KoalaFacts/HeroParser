@@ -14,6 +14,11 @@ public static partial class Jsonl
     public static JsonlWriterBuilder<T> Write<T>() => new();
 
     /// <summary>
+    /// Creates a non-generic fluent writer builder for exporting an <see cref="System.Data.IDataReader"/> without reflection.
+    /// </summary>
+    public static JsonlWriterBuilder Write() => new();
+
+    /// <summary>
     /// Serializes records to a JSONL string using reflection.
     /// </summary>
     [RequiresUnreferencedCode("JSONL serialization without a JsonTypeInfo<T> uses reflection. Use the JsonTypeInfo<T> overload for AOT.")]

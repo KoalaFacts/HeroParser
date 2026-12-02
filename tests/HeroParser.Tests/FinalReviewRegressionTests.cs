@@ -78,7 +78,7 @@ public class FinalReviewRegressionTests
 
             await using var drAsync = new UtcFractionalDbDataReader(record);
             await using var asyncMs = new MemoryStream();
-            await HeroParser.Excel.WriteFromDataReaderAsync(drAsync, asyncMs, opts, leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Excel.WriteFromDataReaderAsync(asyncMs, drAsync, opts, leaveOpen: true, cancellationToken: ct);
             AssertWallClockPreserved(asyncMs.ToArray(), utcFractional, utcWhole, localFractional);
         }
     }

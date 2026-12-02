@@ -280,7 +280,7 @@ public sealed partial class CsvRecordReaderBuilder<T>
     private CsvRecordReader<char, T> FromTextWithMap(string csvText)
     {
         var (parserOptions, recordOptions) = GetOptions();
-        var descriptor = mapSource!.BuildReadDescriptor();
+        var descriptor = mapSource!.BuildReadDescriptor().ToCsvRecordDescriptor();
         var binder = new CsvDescriptorBinder<T>(descriptor, recordOptions);
         var rowReader = Csv.ReadFromCharSpan(csvText.AsSpan(), parserOptions);
         return new CsvRecordReader<char, T>(rowReader, binder, recordOptions.SkipRows,

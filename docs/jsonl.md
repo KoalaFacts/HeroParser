@@ -207,6 +207,10 @@ table.Rows.Add(7, new DateOnly(2026, 4, 1));
 using var reader = table.CreateDataReader();
 string jsonlOutput = Jsonl.WriteFromDataReaderToText(reader);
 
+// Or configure options via the non-generic fluent builder:
+using var builderReader = table.CreateDataReader();
+string formattedJsonl = Jsonl.Write().WithFinalNewline().ToText(builderReader);
+
 // Also supports compressed files (.gz, .br, .zst/.zstd), streams, and async DbDataReader
 using var fileReader = table.CreateDataReader();
 Jsonl.WriteFromDataReaderToFile("export.jsonl.gz", fileReader);

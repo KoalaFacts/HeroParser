@@ -139,6 +139,11 @@ public sealed class FixedWidthRecordWriter<T>
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentNullException.ThrowIfNull(records);
 
+        if (options.WriteHeader)
+        {
+            WriteHeaderRow(writer);
+        }
+
         int rowCount = 0;
         foreach (var record in records)
         {
@@ -169,6 +174,12 @@ public sealed class FixedWidthRecordWriter<T>
     {
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentNullException.ThrowIfNull(records);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (options.WriteHeader)
+        {
+            WriteHeaderRow(writer);
+        }
 
         int rowCount = 0;
         await foreach (var record in records.WithCancellation(cancellationToken).ConfigureAwait(false))
@@ -200,6 +211,12 @@ public sealed class FixedWidthRecordWriter<T>
     {
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentNullException.ThrowIfNull(records);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        if (options.WriteHeader)
+        {
+            WriteHeaderRow(writer);
+        }
 
         int rowCount = 0;
         foreach (var record in records)
@@ -223,6 +240,41 @@ public sealed class FixedWidthRecordWriter<T>
         }
 
         return ValueTask.CompletedTask;
+    }
+
+    private void WriteHeaderRow(FixedWidthStreamWriter writer)
+    {
+        if (fields.Length == 0)
+            return;
+
+        char[]? rentedBuffer = null;
+        Span<char> recordBuffer = RecordLength <= 256
+            ? stackalloc char[RecordLength]
+            : (rentedBuffer = System.Buffers.ArrayPool<char>.Shared.Rent(RecordLength));
+
+        try
+        {
+            var recordSpan = recordBuffer[..RecordLength];
+            recordSpan.Fill(options.DefaultPadChar);
+
+            for (int i = 0; i < fields.Length; i++)
+            {
+                var field = fields[i];
+                var fieldSpan = recordSpan.Slice(field.Start, field.Length);
+                fieldSpan.Fill(field.PadChar);
+                WriteAligned(fieldSpan, field.Name.AsSpan(), field.Alignment, field.PadChar);
+            }
+
+            writer.WriteField(recordSpan, RecordLength);
+            writer.EndRow();
+        }
+        finally
+        {
+            if (rentedBuffer is not null)
+            {
+                System.Buffers.ArrayPool<char>.Shared.Return(rentedBuffer);
+            }
+        }
     }
 
     private bool WriteRecord(FixedWidthStreamWriter writer, T record, int rowNumber)

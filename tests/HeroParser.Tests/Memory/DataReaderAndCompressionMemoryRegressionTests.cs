@@ -38,7 +38,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
         void Run(int rows)
         {
             reader.Reset(rows);
-            Csv.WriteFromDataReader(reader, TextWriter.Null, leaveOpen: true);
+            Csv.WriteFromDataReader(TextWriter.Null, reader, leaveOpen: true);
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");
         }
@@ -59,7 +59,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
         async Task RunAsync(int rows)
         {
             reader.Reset(rows);
-            await Csv.WriteFromDataReaderAsync(reader, Stream.Null, leaveOpen: true, cancellationToken: ct);
+            await Csv.WriteFromDataReaderAsync(Stream.Null, reader, leaveOpen: true, cancellationToken: ct);
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");
         }
@@ -80,7 +80,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
         void RunSync(int rows)
         {
             reader.Reset(rows);
-            FixedWidth.WriteFromDataReader(reader, TextWriter.Null, fixedWidthColumns, leaveOpen: true);
+            FixedWidth.WriteFromDataReader(TextWriter.Null, reader, fixedWidthColumns, leaveOpen: true);
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");
         }
@@ -94,7 +94,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
         async Task RunAsync(int rows)
         {
             reader.Reset(rows);
-            await FixedWidth.WriteFromDataReaderAsync(reader, Stream.Null, fixedWidthColumns, leaveOpen: true, cancellationToken: ct);
+            await FixedWidth.WriteFromDataReaderAsync(Stream.Null, reader, fixedWidthColumns, leaveOpen: true, cancellationToken: ct);
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");
         }
@@ -115,7 +115,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
         void RunSync(int rows)
         {
             reader.Reset(rows);
-            global::HeroParser.Htb.WriteFromDataReader(reader, Stream.Null, leaveOpen: true);
+            global::HeroParser.Htb.WriteFromDataReader(Stream.Null, reader, leaveOpen: true);
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");
         }
@@ -129,7 +129,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
         async Task RunAsync(int rows)
         {
             reader.Reset(rows);
-            await global::HeroParser.Htb.WriteFromDataReaderAsync(reader, Stream.Null, leaveOpen: true, cancellationToken: ct);
+            await global::HeroParser.Htb.WriteFromDataReaderAsync(Stream.Null, reader, leaveOpen: true, cancellationToken: ct);
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");
         }
@@ -150,7 +150,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
         void RunSync(int rows)
         {
             reader.Reset(rows);
-            Jsonl.WriteFromDataReader(reader, Stream.Null, leaveOpen: true);
+            Jsonl.WriteFromDataReader(Stream.Null, reader, leaveOpen: true);
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");
         }
@@ -164,7 +164,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
         async Task RunAsync(int rows)
         {
             reader.Reset(rows);
-            await Jsonl.WriteFromDataReaderAsync(reader, Stream.Null, leaveOpen: true, cancellationToken: ct);
+            await Jsonl.WriteFromDataReaderAsync(Stream.Null, reader, leaveOpen: true, cancellationToken: ct);
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");
         }
@@ -188,7 +188,7 @@ public sealed class DataReaderAndCompressionMemoryRegressionTests
             reusableMs.Position = 0;
             reusableMs.SetLength(0);
             reader.Reset(rows);
-            global::HeroParser.Excel.WriteFromDataReader(reader, reusableMs, leaveOpen: true);
+            global::HeroParser.Excel.WriteFromDataReader(reusableMs, reader, leaveOpen: true);
             bytesWritten = reusableMs.Length;
             if (reader.BoxedValueTypeGetValueCallCount != 0 || reader.GetValuesCallCount != 0)
                 throw new InvalidOperationException("DataReaderColumnPlan unexpectedly boxed via GetValue/GetValues.");

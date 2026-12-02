@@ -54,7 +54,7 @@ public class DataReaderExportBenchmarks
 
         using var htbMs = new MemoryStream();
         using (var source = table.CreateDataReader())
-            Htb.WriteFromDataReader(source, htbMs, leaveOpen: true);
+            Htb.WriteFromDataReader(htbMs, source, leaveOpen: true);
         htbBytes = htbMs.ToArray();
 
         ValidateOutputs();
@@ -87,7 +87,7 @@ public class DataReaderExportBenchmarks
     {
         using var reader = table.CreateDataReader();
         using var ms = new MemoryStream(capacity: Rows * 64);
-        Csv.WriteFromDataReader(reader, ms, leaveOpen: true);
+        Csv.WriteFromDataReader(ms, reader, leaveOpen: true);
         return ms.Length;
     }
 
@@ -96,7 +96,7 @@ public class DataReaderExportBenchmarks
     {
         using var reader = table.CreateDataReader();
         using var ms = new MemoryStream(capacity: Rows * 48);
-        FixedWidth.WriteFromDataReader(reader, ms, fixedColumns, leaveOpen: true);
+        FixedWidth.WriteFromDataReader(ms, reader, fixedColumns, leaveOpen: true);
         return ms.Length;
     }
 
@@ -105,7 +105,7 @@ public class DataReaderExportBenchmarks
     {
         using var reader = table.CreateDataReader();
         using var ms = new MemoryStream(capacity: Rows * 128);
-        Jsonl.WriteFromDataReader(reader, ms, leaveOpen: true);
+        Jsonl.WriteFromDataReader(ms, reader, leaveOpen: true);
         return ms.Length;
     }
 
@@ -114,7 +114,7 @@ public class DataReaderExportBenchmarks
     {
         using var reader = table.CreateDataReader();
         using var ms = new MemoryStream(capacity: Rows * 64);
-        Htb.WriteFromDataReader(reader, ms, leaveOpen: true);
+        Htb.WriteFromDataReader(ms, reader, leaveOpen: true);
         return ms.Length;
     }
 
@@ -123,7 +123,7 @@ public class DataReaderExportBenchmarks
     {
         using var reader = table.CreateDataReader();
         using var ms = new MemoryStream(capacity: Rows * 48);
-        Excel.WriteFromDataReader(reader, ms, leaveOpen: true);
+        Excel.WriteFromDataReader(ms, reader, leaveOpen: true);
         return ms.Length;
     }
 

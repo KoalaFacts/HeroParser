@@ -73,7 +73,8 @@ using HeroParser.Excels.Core;
 using HeroParser.Excels.Reading;
 using HeroParser.Excels.Reading.Data;
 using HeroParser.Excels.Writing;
-using HeroParser.SeparatedValues.Mapping; // CsvMap<T>, shared with CSV
+using HeroParser.Mapping; // TabularMap<T>, shared with CSV
+using HeroParser.SeparatedValues.Mapping; // CsvMap<T> (inherits TabularMap<T>)
 using HeroParser.Validation;
 ```
 
@@ -308,7 +309,7 @@ List<OrderRecord> orders = Excel.Read<OrderRecord>()
 Use `WithMap` or inline `Map()` calls to configure column bindings without attributes:
 
 ```csharp
-var map = new CsvMap<OrderRecord>()
+var map = new TabularMap<OrderRecord>()
     .Map(o => o.Id, col => col.Index(0))
     .Map(o => o.CustomerName, col => col.Name("Customer Name"))
     .Map(o => o.Amount, col => col.Name("Total"));
@@ -373,6 +374,13 @@ table.Rows.Add(1001, new DateOnly(2026, 2, 10));
 
 using var reader = table.CreateDataReader();
 byte[] xlsxBytes = Excel.WriteFromDataReaderToBytes(reader, sheetName: "Orders");
+
+// Or configure options fluently via Excel.Write() (AOT-safe, returns ValueTask on async overloads)
+using var builderReader = table.CreateDataReader();
+byte[] fluentBytes = Excel.Write()
+    .WithSheetName("Orders")
+    .WithDateOnlyFormat("yyyy-MM-dd")
+    .ToBytes(builderReader);
 ```
 
 ---
@@ -551,10 +559,10 @@ Excel.Write<OrderRecord>()
 
 ### Fluent Column Mapping (Writing)
 
-Override the default attribute-based mapping with a `CsvMap<T>` or compatible `ICsvWriteMapSource<T>`:
+Override the default attribute-based mapping with a `TabularMap<T>`, `CsvMap<T>`, or custom `ITabularWriteMapSource<T>`:
 
 ```csharp
-var map = new CsvMap<OrderRecord>()
+var map = new TabularMap<OrderRecord>()
     .Map(o => o.Id, col => col.Name("Order ID"))
     .Map(o => o.CustomerName, col => col.Name("Customer"));
 

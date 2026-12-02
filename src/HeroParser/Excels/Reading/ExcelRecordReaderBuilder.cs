@@ -4,7 +4,7 @@ using System.Linq.Expressions;
 using System.Runtime.CompilerServices;
 using HeroParser.Excels.Core;
 using HeroParser.Excels.Xlsx;
-using HeroParser.SeparatedValues.Mapping;
+using HeroParser.Mapping;
 using HeroParser.SeparatedValues.Reading.Binders;
 using HeroParser.SeparatedValues.Reading.Records;
 using HeroParser.SeparatedValues.Reading.Shared;
@@ -32,7 +32,7 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
     private ValidationMode validationMode = ValidationMode.Strict;
     private ExcelDeserializeErrorHandler? onDeserializeError;
     private List<Func<CsvRecordOptions, CsvRecordOptions>>? converterRegistrations;
-    private ICsvReadMapSource<T>? mapSource;
+    private ITabularReadMapSource<T>? mapSource;
 
     internal ExcelRecordReaderBuilder() { }
 
@@ -153,14 +153,14 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
     }
 
     /// <summary>
-    /// Configures the builder to use a fluent <see cref="CsvMap{T}"/> for column mapping.
+    /// Configures the builder to use a fluent <see cref="TabularMap{T}"/> for column mapping.
     /// When set, terminal methods use descriptor binding instead of attribute/source-generator binding.
     /// </summary>
-    /// <param name="map">The pre-configured CSV map instance.</param>
+    /// <param name="map">The pre-configured tabular map instance.</param>
     /// <returns>This builder for method chaining.</returns>
     [RequiresUnreferencedCode("Fluent mapping uses reflection. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Fluent mapping uses expression compilation. Use [GenerateBinder] for AOT support.")]
-    public ExcelRecordReaderBuilder<T> WithMap(ICsvReadMapSource<T> map)
+    public ExcelRecordReaderBuilder<T> WithMap(ITabularReadMapSource<T> map)
     {
         ArgumentNullException.ThrowIfNull(map);
         mapSource = map;
@@ -168,7 +168,7 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
     }
 
     /// <summary>
-    /// Maps a property to an Excel column inline, creating a <see cref="CsvMap{T}"/> if one has not been set.
+    /// Maps a property to an Excel column inline, creating a fluent map if one has not been set.
     /// Cannot be mixed with <see cref="WithMap"/>; use one approach or the other.
     /// </summary>
     /// <typeparam name="TProperty">The property type.</typeparam>
@@ -180,25 +180,25 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
     [RequiresDynamicCode("Fluent mapping uses expression compilation. Use [GenerateBinder] for AOT support.")]
     public ExcelRecordReaderBuilder<T> Map<TProperty>(
         Expression<Func<T, TProperty>> property,
-        Action<CsvColumnBuilder>? configure = null)
+        Action<TabularColumnBuilder>? configure = null)
     {
-        if (mapSource is not null and not InlineCsvMapWrapper<T>)
+        if (mapSource is not null and not InlineTabularMapWrapper<T>)
         {
             throw new InvalidOperationException(
                 "Cannot call Map() after WithMap(). Either use WithMap() with a fully configured map, " +
                 "or use Map() calls exclusively for inline mapping.");
         }
 
-        var wrapper = (mapSource as InlineCsvMapWrapper<T>) ?? CreateInlineWrapper();
+        var wrapper = (mapSource as InlineTabularMapWrapper<T>) ?? CreateInlineWrapper();
         wrapper.Map(property, configure);
         return this;
     }
 
     [RequiresUnreferencedCode("Fluent mapping uses reflection.")]
     [RequiresDynamicCode("Fluent mapping uses expression compilation.")]
-    private InlineCsvMapWrapper<T> CreateInlineWrapper()
+    private InlineTabularMapWrapper<T> CreateInlineWrapper()
     {
-        var wrapper = new InlineCsvMapWrapper<T>();
+        var wrapper = new InlineTabularMapWrapper<T>();
         mapSource = wrapper;
         return wrapper;
     }
@@ -393,7 +393,7 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
         ICsvSourceBinder<char, T> binder;
         if (mapSource is not null)
         {
-            var descriptor = mapSource.BuildReadDescriptor();
+            var descriptor = mapSource.BuildReadDescriptor().ToCsvRecordDescriptor();
             binder = new CsvDescriptorBinder<T>(descriptor, recordOptions);
         }
         else

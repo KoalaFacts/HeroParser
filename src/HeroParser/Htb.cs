@@ -26,6 +26,11 @@ public static partial class Htb
     public static HtbRecordWriterBuilder<T> Write<T>() where T : new() => new();
 
     /// <summary>
+    /// Creates a non-generic fluent writer builder for exporting an <see cref="System.Data.IDataReader"/> into the HTB binary format without reflection.
+    /// </summary>
+    public static HtbWriterBuilder Write() => new();
+
+    /// <summary>
     /// Converts a CSV file directly to the HTB binary format.
     /// </summary>
     public static void ConvertFromCsv(string csvPath, string htbPath, HtbSchema schema, CsvToHtbOptions? options = null)

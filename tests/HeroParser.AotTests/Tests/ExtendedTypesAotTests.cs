@@ -213,7 +213,7 @@ public static class ExtendedTypesAotTests
         using var exportMs = new MemoryStream();
         using (var dr = Htb.CreateDataReader(ms, leaveOpen: true))
         {
-            Htb.WriteFromDataReader(dr, exportMs, leaveOpen: true);
+            Htb.WriteFromDataReader(exportMs, dr, leaveOpen: true);
         }
 
         exportMs.Position = 0;

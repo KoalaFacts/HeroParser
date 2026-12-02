@@ -4,7 +4,7 @@ using System.Linq.Expressions;
 using System.Reflection;
 using HeroParser.Excels.Core;
 using HeroParser.Excels.Xlsx;
-using HeroParser.SeparatedValues.Mapping;
+using HeroParser.Mapping;
 using HeroParser.Validation;
 
 namespace HeroParser.Excels.Writing;
@@ -31,7 +31,7 @@ public sealed class ExcelWriterBuilder<T> where T : new()
     private long? maxOutputSize;
     private IProgress<ExcelWriteProgress>? writeProgress;
     private int writeProgressIntervalRows = 1000;
-    private ICsvWriteMapSource<T>? writeMapSource;
+    private ITabularWriteMapSource<T>? writeMapSource;
     private ExcelStyle? headerStyle;
     private readonly Dictionary<string, ExcelStyle> columnStyles = new(StringComparer.Ordinal);
     private readonly List<ExcelMergeRange> mergedCellRanges = [];
@@ -254,7 +254,7 @@ public sealed class ExcelWriterBuilder<T> where T : new()
     /// <returns>This builder for method chaining.</returns>
     [RequiresUnreferencedCode("Fluent mapping uses reflection-based template building.")]
     [RequiresDynamicCode("Fluent mapping requires dynamic code for expression compilation.")]
-    public ExcelWriterBuilder<T> WithMap(ICsvWriteMapSource<T> mapSource)
+    public ExcelWriterBuilder<T> WithMap(ITabularWriteMapSource<T> mapSource)
     {
         ArgumentNullException.ThrowIfNull(mapSource);
         writeMapSource = mapSource;
@@ -564,19 +564,19 @@ public sealed class ExcelWriterBuilder<T> where T : new()
         if (writeMapSource is null)
             return ExcelRecordWriterFactory.GetWriter<T>(options);
 
-        // Convert CSV WriterTemplate[] → Excel WriterTemplate[]
-        var csvTemplates = writeMapSource.BuildWriteTemplates();
-        var excelTemplates = new ExcelRecordWriter<T>.WriterTemplate[csvTemplates.Length];
-        for (int i = 0; i < csvTemplates.Length; i++)
+        // Convert format-agnostic TabularWriteColumn[] → Excel WriterTemplate[]
+        var columns = writeMapSource.BuildWriteColumns();
+        var excelTemplates = new ExcelRecordWriter<T>.WriterTemplate[columns.Length];
+        for (int i = 0; i < columns.Length; i++)
         {
-            var csv = csvTemplates[i];
+            var col = columns[i];
             excelTemplates[i] = new ExcelRecordWriter<T>.WriterTemplate(
-                csv.MemberName,
-                csv.SourceType,
-                csv.HeaderName,
-                csv.Format,
-                csv.Getter,
-                csv.Validation);
+                col.MemberName,
+                col.SourceType,
+                col.HeaderName,
+                col.Format,
+                col.Getter,
+                col.Validation);
         }
         return ExcelRecordWriter<T>.CreateFromTemplates(options, excelTemplates);
     }

@@ -22,20 +22,20 @@ public static partial class Excel
     /// <summary>
     /// Streams rows from an <see cref="IDataReader"/> into an Excel (.xlsx) <see cref="Stream"/> without reflection.
     /// </summary>
-    /// <param name="reader">The data reader providing columns and rows.</param>
     /// <param name="stream">The writable destination stream.</param>
+    /// <param name="reader">The data reader providing columns and rows.</param>
     /// <param name="options">Optional Excel writer configuration; defaults to <see cref="ExcelWriteOptions.Default"/>.</param>
     /// <param name="sheetName">Worksheet name; defaults to <c>"Sheet1"</c>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
     public static void WriteFromDataReader(
-        IDataReader reader,
         Stream stream,
+        IDataReader reader,
         ExcelWriteOptions? options = null,
         string sheetName = "Sheet1",
         bool leaveOpen = true)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(reader);
         ArgumentException.ThrowIfNullOrEmpty(sheetName);
 
         bool streamOwnedByWriter = false;
@@ -135,7 +135,7 @@ public static partial class Excel
         ArgumentException.ThrowIfNullOrEmpty(sheetName);
 
         using var fileStream = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None);
-        WriteFromDataReader(reader, fileStream, options, sheetName, leaveOpen: false);
+        WriteFromDataReader(fileStream, reader, options, sheetName, leaveOpen: false);
     }
 
     /// <summary>
@@ -154,29 +154,29 @@ public static partial class Excel
         ArgumentException.ThrowIfNullOrEmpty(sheetName);
 
         using var ms = new MemoryStream();
-        WriteFromDataReader(reader, ms, options, sheetName, leaveOpen: true);
+        WriteFromDataReader(ms, reader, options, sheetName, leaveOpen: true);
         return ms.ToArray();
     }
 
     /// <summary>
     /// Asynchronously streams rows from a <see cref="DbDataReader"/> into an Excel (.xlsx) <see cref="Stream"/> without reflection.
     /// </summary>
-    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
     /// <param name="stream">The writable destination stream.</param>
+    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
     /// <param name="options">Optional Excel writer configuration; defaults to <see cref="ExcelWriteOptions.Default"/>.</param>
     /// <param name="sheetName">Worksheet name; defaults to <c>"Sheet1"</c>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
-    public static async Task WriteFromDataReaderAsync(
-        DbDataReader reader,
+    public static async ValueTask WriteFromDataReaderAsync(
         Stream stream,
+        DbDataReader reader,
         ExcelWriteOptions? options = null,
         string sheetName = "Sheet1",
         bool leaveOpen = true,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(reader);
         ArgumentException.ThrowIfNullOrEmpty(sheetName);
 
         try
@@ -306,7 +306,7 @@ public static partial class Excel
     /// <param name="options">Optional Excel writer configuration; defaults to <see cref="ExcelWriteOptions.Default"/>.</param>
     /// <param name="sheetName">Worksheet name; defaults to <c>"Sheet1"</c>.</param>
     /// <param name="cancellationToken">A cancellation token.</param>
-    public static async Task WriteFromDataReaderToFileAsync(
+    public static async ValueTask WriteFromDataReaderToFileAsync(
         string path,
         DbDataReader reader,
         ExcelWriteOptions? options = null,
@@ -333,6 +333,28 @@ public static partial class Excel
             await WriteDataReaderToXlsxAsync(reader, fileStream, options, sheetName, cancellationToken).ConfigureAwait(false);
             await fileStream.FlushAsync(cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Asynchronously serializes rows from a <see cref="DbDataReader"/> into an in-memory Excel (.xlsx) byte array without reflection.
+    /// </summary>
+    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
+    /// <param name="options">Optional Excel writer configuration; defaults to <see cref="ExcelWriteOptions.Default"/>.</param>
+    /// <param name="sheetName">Worksheet name; defaults to <c>"Sheet1"</c>.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A <see cref="ValueTask{TResult}"/> resolving to the generated .xlsx file payload.</returns>
+    public static async ValueTask<byte[]> WriteFromDataReaderToBytesAsync(
+        DbDataReader reader,
+        ExcelWriteOptions? options = null,
+        string sheetName = "Sheet1",
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+        ArgumentException.ThrowIfNullOrEmpty(sheetName);
+
+        using var ms = new MemoryStream();
+        await WriteFromDataReaderAsync(ms, reader, options, sheetName, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+        return ms.ToArray();
     }
 
     private static void WriteDataReaderRowToSheet(

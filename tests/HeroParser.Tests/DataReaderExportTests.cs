@@ -63,8 +63,7 @@ public class DataReaderExportTests
 
         string csv = Csv.WriteFromDataReaderToText(
             reader,
-            new CsvWriteOptions { NullValue = "NULL", NewLine = "\n" },
-            writeHeader: true);
+            new CsvWriteOptions { NullValue = "NULL", NewLine = "\n" });
 
         var lines = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries);
         Assert.Equal(3, lines.Length);
@@ -84,10 +83,9 @@ public class DataReaderExportTests
         await using (var reader = table.CreateDataReader())
         {
             await Csv.WriteFromDataReaderAsync(
-                reader,
                 ms,
-                new CsvWriteOptions { NewLine = "\n" },
-                writeHeader: false,
+                reader,
+                new CsvWriteOptions { NewLine = "\n", WriteHeader = false },
                 leaveOpen: true,
                 cancellationToken: ct);
         }
@@ -120,11 +118,11 @@ public class DataReaderExportTests
         table.Clear();
 
         using var r1 = table.CreateDataReader();
-        string withHeader = Csv.WriteFromDataReaderToText(r1, new CsvWriteOptions { NewLine = "\n" }, writeHeader: true);
+        string withHeader = Csv.WriteFromDataReaderToText(r1, new CsvWriteOptions { NewLine = "\n" });
         Assert.Equal("Id,Name,Score,Active,CreatedAt,Token\n", withHeader);
 
         using var r2 = table.CreateDataReader();
-        string noHeader = Csv.WriteFromDataReaderToText(r2, new CsvWriteOptions { NewLine = "\n" }, writeHeader: false);
+        string noHeader = Csv.WriteFromDataReaderToText(r2, new CsvWriteOptions { NewLine = "\n", WriteHeader = false });
         Assert.Equal(string.Empty, noHeader);
     }
 
@@ -208,8 +206,8 @@ public class DataReaderExportTests
         await using (var reader2 = table.CreateDataReader())
         {
             await Jsonl.WriteFromDataReaderAsync(
-                reader2,
                 outStream,
+                reader2,
                 new JsonlWriteOptions { WriteFinalNewline = false },
                 leaveOpen: true,
                 cancellationToken: ct);
@@ -243,7 +241,7 @@ public class DataReaderExportTests
         string text;
         using (var reader = table.CreateDataReader())
         {
-            text = FixedWidth.WriteFromDataReaderToText(reader, columns, writeOptions, writeHeader: true);
+            text = FixedWidth.WriteFromDataReaderToText(reader, columns, writeOptions with { WriteHeader = true });
         }
 
         string[] lines = text.Split('\n', StringSplitOptions.RemoveEmptyEntries);
@@ -256,11 +254,10 @@ public class DataReaderExportTests
         await using (var reader2 = table.CreateDataReader())
         {
             await FixedWidth.WriteFromDataReaderAsync(
-                reader2,
                 outStream,
+                reader2,
                 columns,
                 writeOptions,
-                writeHeader: false,
                 leaveOpen: true,
                 cancellationToken: ct);
         }
@@ -277,11 +274,11 @@ public class DataReaderExportTests
         {
             string brPath = Path.Combine(dir, "sync.dat.br");
             using (var reader3 = table.CreateDataReader())
-                FixedWidth.WriteFromDataReaderToFile(brPath, reader3, columns, writeOptions, writeHeader: false);
+                FixedWidth.WriteFromDataReaderToFile(brPath, reader3, columns, writeOptions);
 
             string gzPath = Path.Combine(dir, "async.dat.gz");
             await using (var reader4 = table.CreateDataReader())
-                await FixedWidth.WriteFromDataReaderToFileAsync(gzPath, reader4, columns, writeOptions, writeHeader: false, cancellationToken: ct);
+                await FixedWidth.WriteFromDataReaderToFileAsync(gzPath, reader4, columns, writeOptions, cancellationToken: ct);
 
             foreach (string path in (string[])[brPath, gzPath])
             {
@@ -322,7 +319,7 @@ public class DataReaderExportTests
         await using var stream = new MemoryStream();
         await using (var sourceReader = table.CreateDataReader())
         {
-            await HeroParser.Htb.WriteFromDataReaderAsync(sourceReader, stream, leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Htb.WriteFromDataReaderAsync(stream, sourceReader, leaveOpen: true, cancellationToken: ct);
         }
 
         Assert.True(stream.CanRead);
@@ -378,7 +375,7 @@ public class DataReaderExportTests
         table.Clear();
         await using var emptyStream = new MemoryStream();
         using (var emptySource = table.CreateDataReader())
-            HeroParser.Htb.WriteFromDataReader(emptySource, emptyStream, leaveOpen: true);
+            HeroParser.Htb.WriteFromDataReader(emptyStream, emptySource, leaveOpen: true);
         emptyStream.Position = 0;
         using (var emptyDr = HeroParser.Htb.CreateDataReader(emptyStream))
         {
@@ -423,7 +420,7 @@ public class DataReaderExportTests
         using (var r1 = table.CreateDataReader())
         await using (var s1 = new MemoryStream())
         {
-            var ex = Assert.Throws<JsonlException>(() => Jsonl.WriteFromDataReader(r1, s1, unicodeOptions));
+            var ex = Assert.Throws<JsonlException>(() => Jsonl.WriteFromDataReader(s1, r1, unicodeOptions));
             Assert.Equal(JsonlErrorCode.InvalidOptions, ex.ErrorCode);
         }
 
@@ -437,7 +434,7 @@ public class DataReaderExportTests
         await using (var s3 = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<JsonlException>(
-                () => Jsonl.WriteFromDataReaderAsync(r3, s3, unicodeOptions, cancellationToken: ct).AsTask());
+                () => Jsonl.WriteFromDataReaderAsync(s3, r3, unicodeOptions, cancellationToken: ct).AsTask());
             Assert.Equal(JsonlErrorCode.InvalidOptions, ex.ErrorCode);
         }
 
@@ -469,7 +466,7 @@ public class DataReaderExportTests
         await using (var sSyncSmall = new MemoryStream())
         {
             var ex = Assert.Throws<JsonlException>(() =>
-                Jsonl.WriteFromDataReader(rSyncSmall, sSyncSmall, new JsonlWriteOptions { MaxOutputSize = 5 }));
+                Jsonl.WriteFromDataReader(sSyncSmall, rSyncSmall, new JsonlWriteOptions { MaxOutputSize = 5 }));
             Assert.Equal(JsonlErrorCode.OutputSizeExceeded, ex.ErrorCode);
             Assert.Equal(0, sSyncSmall.Length);
         }
@@ -478,7 +475,7 @@ public class DataReaderExportTests
         await using (var sAsyncSmall = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<JsonlException>(() =>
-                Jsonl.WriteFromDataReaderAsync(rAsyncSmall, sAsyncSmall, new JsonlWriteOptions { MaxOutputSize = 5 }, cancellationToken: ct).AsTask());
+                Jsonl.WriteFromDataReaderAsync(sAsyncSmall, rAsyncSmall, new JsonlWriteOptions { MaxOutputSize = 5 }, cancellationToken: ct).AsTask());
             Assert.Equal(JsonlErrorCode.OutputSizeExceeded, ex.ErrorCode);
             Assert.Equal(0, sAsyncSmall.Length);
         }
@@ -491,7 +488,7 @@ public class DataReaderExportTests
         await using (var sSyncExact = new MemoryStream())
         {
             var ex = Assert.Throws<JsonlException>(() =>
-                Jsonl.WriteFromDataReader(rSyncExact, sSyncExact, new JsonlWriteOptions { MaxOutputSize = row1Len, NewLine = "\n" }));
+                Jsonl.WriteFromDataReader(sSyncExact, rSyncExact, new JsonlWriteOptions { MaxOutputSize = row1Len, NewLine = "\n" }));
             Assert.Equal(JsonlErrorCode.OutputSizeExceeded, ex.ErrorCode);
             Assert.Equal(row1, Encoding.UTF8.GetString(sSyncExact.ToArray()));
         }
@@ -500,7 +497,7 @@ public class DataReaderExportTests
         await using (var sAsyncExact = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<JsonlException>(() =>
-                Jsonl.WriteFromDataReaderAsync(rAsyncExact, sAsyncExact, new JsonlWriteOptions { MaxOutputSize = row1Len, NewLine = "\n" }, cancellationToken: ct).AsTask());
+                Jsonl.WriteFromDataReaderAsync(sAsyncExact, rAsyncExact, new JsonlWriteOptions { MaxOutputSize = row1Len, NewLine = "\n" }, cancellationToken: ct).AsTask());
             Assert.Equal(JsonlErrorCode.OutputSizeExceeded, ex.ErrorCode);
             Assert.Equal(row1, Encoding.UTF8.GetString(sAsyncExact.ToArray()));
         }
@@ -515,7 +512,7 @@ public class DataReaderExportTests
         await using (var sSyncFinal = new MemoryStream())
         {
             var ex = Assert.Throws<JsonlException>(() =>
-                Jsonl.WriteFromDataReader(rSyncFinal, sSyncFinal, new JsonlWriteOptions { MaxOutputSize = row1Len, NewLine = "\n", WriteFinalNewline = true }));
+                Jsonl.WriteFromDataReader(sSyncFinal, rSyncFinal, new JsonlWriteOptions { MaxOutputSize = row1Len, NewLine = "\n", WriteFinalNewline = true }));
             Assert.Equal(JsonlErrorCode.OutputSizeExceeded, ex.ErrorCode);
             Assert.Equal(row1, Encoding.UTF8.GetString(sSyncFinal.ToArray()));
         }
@@ -524,7 +521,7 @@ public class DataReaderExportTests
         await using (var sAsyncFinal = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<JsonlException>(() =>
-                Jsonl.WriteFromDataReaderAsync(rAsyncFinal, sAsyncFinal, new JsonlWriteOptions { MaxOutputSize = row1Len, NewLine = "\n", WriteFinalNewline = true }, cancellationToken: ct).AsTask());
+                Jsonl.WriteFromDataReaderAsync(sAsyncFinal, rAsyncFinal, new JsonlWriteOptions { MaxOutputSize = row1Len, NewLine = "\n", WriteFinalNewline = true }, cancellationToken: ct).AsTask());
             Assert.Equal(JsonlErrorCode.OutputSizeExceeded, ex.ErrorCode);
             Assert.Equal(row1, Encoding.UTF8.GetString(sAsyncFinal.ToArray()));
         }
@@ -534,7 +531,7 @@ public class DataReaderExportTests
         using (var failingSyncReader = new ThrowingRowDbDataReader(failAtRowIndex: 1))
         await using (var outSync = new MemoryStream())
         {
-            Jsonl.WriteFromDataReader(failingSyncReader, outSync, new JsonlWriteOptions
+            Jsonl.WriteFromDataReader(outSync, failingSyncReader, new JsonlWriteOptions
             {
                 NewLine = "\n",
                 OnError = (ctx, _) =>
@@ -551,7 +548,7 @@ public class DataReaderExportTests
         await using (var failingAsyncReader = new ThrowingRowDbDataReader(failAtRowIndex: 1))
         await using (var outAsync = new MemoryStream())
         {
-            await Jsonl.WriteFromDataReaderAsync(failingAsyncReader, outAsync, new JsonlWriteOptions
+            await Jsonl.WriteFromDataReaderAsync(outAsync, failingAsyncReader, new JsonlWriteOptions
             {
                 NewLine = "\n",
                 OnError = (ctx, _) =>
@@ -569,7 +566,7 @@ public class DataReaderExportTests
         await using (var outThrowSync = new MemoryStream())
         {
             var ex = Assert.Throws<JsonlException>(() =>
-                Jsonl.WriteFromDataReader(throwSyncReader, outThrowSync, new JsonlWriteOptions
+                Jsonl.WriteFromDataReader(outThrowSync, throwSyncReader, new JsonlWriteOptions
                 {
                     OnError = (_, _) => JsonlSerializeErrorAction.Throw
                 }));
@@ -581,7 +578,7 @@ public class DataReaderExportTests
         await using (var outThrowAsync = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<JsonlException>(() =>
-                Jsonl.WriteFromDataReaderAsync(throwAsyncReader, outThrowAsync, cancellationToken: ct).AsTask());
+                Jsonl.WriteFromDataReaderAsync(outThrowAsync, throwAsyncReader, cancellationToken: ct).AsTask());
             Assert.Equal(JsonlErrorCode.SerializeError, ex.ErrorCode);
             Assert.Equal(2, ex.LineNumber);
         }
@@ -615,7 +612,7 @@ public class DataReaderExportTests
         await using (var nonSyncStream = new NonSyncWriteStream(backingStream))
         await using (var sourceReader = table.CreateDataReader())
         {
-            await HeroParser.Htb.WriteFromDataReaderAsync(sourceReader, nonSyncStream, leaveOpen: false, cancellationToken: ct);
+            await HeroParser.Htb.WriteFromDataReaderAsync(nonSyncStream, sourceReader, leaveOpen: false, cancellationToken: ct);
         }
 
         backingStream.Position = 0;
@@ -653,13 +650,13 @@ public class DataReaderExportTests
         await using var syncOut = new MemoryStream();
         using (var seqReader = new SequentialAccessDataReader(table.CreateDataReader()))
         {
-            HeroParser.Htb.WriteFromDataReader(seqReader, syncOut, leaveOpen: true);
+            HeroParser.Htb.WriteFromDataReader(syncOut, seqReader, leaveOpen: true);
         }
 
         await using var asyncOut = new MemoryStream();
         await using (var seqAsyncReader = new SequentialAccessDataReader(table.CreateDataReader()))
         {
-            await HeroParser.Htb.WriteFromDataReaderAsync(seqAsyncReader, asyncOut, leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Htb.WriteFromDataReaderAsync(asyncOut, seqAsyncReader, leaveOpen: true, cancellationToken: ct);
         }
 
         foreach (MemoryStream stream in (MemoryStream[])[syncOut, asyncOut])
@@ -752,18 +749,18 @@ public class DataReaderExportTests
 
         using var sw = new StringWriter();
         using (var r2 = table.CreateDataReader())
-            Csv.WriteFromDataReader(r2, sw, options, leaveOpen: true);
+            Csv.WriteFromDataReader(sw, r2, options, leaveOpen: true);
         Assert.Equal(textCsv, sw.ToString());
 
         using var msSync = new MemoryStream();
         using (var r3 = table.CreateDataReader())
-            Csv.WriteFromDataReader(r3, msSync, options, leaveOpen: true);
+            Csv.WriteFromDataReader(msSync, r3, options, leaveOpen: true);
         Assert.Equal(textCsv, Encoding.UTF8.GetString(msSync.ToArray()).TrimStart('\uFEFF'));
 
         await using var msAsync = new MemoryStream();
         await using (var r4 = table.CreateDataReader())
-            await Csv.WriteFromDataReaderAsync(r4, msAsync, options, leaveOpen: true, cancellationToken: ct);
-        Assert.Equal(textCsv, Encoding.UTF8.GetString(msAsync.ToArray()));
+            await Csv.WriteFromDataReaderAsync(msAsync, r4, options, leaveOpen: true, cancellationToken: ct);
+        Assert.Equal(textCsv, Encoding.UTF8.GetString(msAsync.ToArray()).TrimStart('\uFEFF'));
     }
 
     private sealed class SequentialAccessDataReader(DbDataReader inner) : DbDataReader
@@ -937,7 +934,7 @@ public class DataReaderExportTests
         await using (var dr = Jsonl.CreateDataReader(inStream, leaveOpen: true))
         await using (var outMs = new MemoryStream())
         {
-            await Csv.WriteFromDataReaderAsync(dr, outMs, cancellationToken: ct);
+            await Csv.WriteFromDataReaderAsync(outMs, dr, cancellationToken: ct);
             string csv = Encoding.UTF8.GetString(outMs.ToArray());
             Assert.Contains("Alice", csv);
             Assert.Contains("Bob", csv);
@@ -953,8 +950,8 @@ public class DataReaderExportTests
         await using (var dr = Jsonl.CreateDataReader(inStream, readerOptions: new JsonlDataReaderOptions { Columns = explicitColumns }, leaveOpen: true))
         await using (var outMs = new MemoryStream())
         {
-            await Csv.WriteFromDataReaderAsync(dr, outMs, cancellationToken: ct);
-            string csv = Encoding.UTF8.GetString(outMs.ToArray());
+            await Csv.WriteFromDataReaderAsync(outMs, dr, cancellationToken: ct);
+            string csv = Encoding.UTF8.GetString(outMs.ToArray()).TrimStart('\uFEFF');
             Assert.StartsWith("Id,Name", csv);
         }
 
@@ -963,7 +960,7 @@ public class DataReaderExportTests
         await using (var dr = HeroParser.Htb.CreateDataReader(inStream, leaveOpen: true))
         await using (var outMs = new MemoryStream())
         {
-            await Csv.WriteFromDataReaderAsync(dr, outMs, cancellationToken: ct);
+            await Csv.WriteFromDataReaderAsync(outMs, dr, cancellationToken: ct);
             Assert.Contains("Alice", Encoding.UTF8.GetString(outMs.ToArray()));
         }
 
@@ -971,7 +968,7 @@ public class DataReaderExportTests
         await using (var dr = HeroParser.Htb.CreateDataReader(inStream, leaveOpen: true))
         await using (var outMs = new MemoryStream())
         {
-            await Jsonl.WriteFromDataReaderAsync(dr, outMs, cancellationToken: ct);
+            await Jsonl.WriteFromDataReaderAsync(outMs, dr, cancellationToken: ct);
             Assert.Contains("\"Name\":\"Alice\"", Encoding.UTF8.GetString(outMs.ToArray()));
         }
 
@@ -980,7 +977,7 @@ public class DataReaderExportTests
         await using (var outMs = new MemoryStream())
         {
             IReadOnlyList<FixedWidthFieldDefinition> fwCols = [new("Name", 8), new("Id", 4)];
-            await FixedWidth.WriteFromDataReaderAsync(dr, outMs, fwCols, writeHeader: true, leaveOpen: true, cancellationToken: ct);
+            await FixedWidth.WriteFromDataReaderAsync(outMs, dr, fwCols, new FixedWidthWriteOptions { WriteHeader = true }, leaveOpen: true, cancellationToken: ct);
             Assert.Contains("Alice", Encoding.UTF8.GetString(outMs.ToArray()));
         }
 
@@ -988,7 +985,7 @@ public class DataReaderExportTests
         await using (var dr = HeroParser.Htb.CreateDataReader(inStream, leaveOpen: true))
         await using (var outMs = new MemoryStream())
         {
-            await HeroParser.Excel.WriteFromDataReaderAsync(dr, outMs, leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Excel.WriteFromDataReaderAsync(outMs, dr, leaveOpen: true, cancellationToken: ct);
             outMs.Position = 0;
             var excelRows = HeroParser.Excel.Read().WithoutHeader().FromSheet("Sheet1").FromStream(outMs);
             Assert.Equal(3, excelRows.Count);
@@ -999,7 +996,7 @@ public class DataReaderExportTests
         await using (var dr = HeroParser.Htb.CreateDataReader(inStream, leaveOpen: true))
         await using (var outMs = new MemoryStream())
         {
-            await HeroParser.Htb.WriteFromDataReaderAsync(dr, outMs, leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Htb.WriteFromDataReaderAsync(outMs, dr, leaveOpen: true, cancellationToken: ct);
             outMs.Position = 0;
             using var checkDr = HeroParser.Htb.CreateDataReader(outMs, leaveOpen: true);
             Assert.Equal(2, checkDr.FieldCount);
@@ -1020,7 +1017,7 @@ public class DataReaderExportTests
         using (var src = table.CreateDataReader())
         using (var outMs = new MemoryStream())
         {
-            var ex = Assert.Throws<HtbException>(() => HeroParser.Htb.WriteFromDataReader(src, outMs, schema: strictSchema, leaveOpen: true));
+            var ex = Assert.Throws<HtbException>(() => HeroParser.Htb.WriteFromDataReader(outMs, src, schema: strictSchema, leaveOpen: true));
             Assert.Equal(HtbErrorCode.SerializationError, ex.ErrorCode);
         }
 
@@ -1028,7 +1025,7 @@ public class DataReaderExportTests
         await using (var outMs = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<HtbException>(() =>
-                HeroParser.Htb.WriteFromDataReaderAsync(asyncSrc, outMs, schema: strictSchema, leaveOpen: true, cancellationToken: ct).AsTask());
+                HeroParser.Htb.WriteFromDataReaderAsync(outMs, asyncSrc, schema: strictSchema, leaveOpen: true, cancellationToken: ct).AsTask());
             Assert.Equal(HtbErrorCode.SerializationError, ex.ErrorCode);
         }
     }
@@ -1048,7 +1045,7 @@ public class DataReaderExportTests
         using (var reader = table.CreateDataReader())
         using (var outMs = new MemoryStream())
         {
-            HeroParser.Excel.WriteFromDataReader(reader, outMs, excelOptions, leaveOpen: true);
+            HeroParser.Excel.WriteFromDataReader(outMs, reader, excelOptions, leaveOpen: true);
             Assert.True(reader.Read());
             Assert.Equal(2, reader.GetInt32(0));
 
@@ -1061,7 +1058,7 @@ public class DataReaderExportTests
         await using (var asyncReader = table.CreateDataReader())
         await using (var outMs = new MemoryStream())
         {
-            await HeroParser.Excel.WriteFromDataReaderAsync(asyncReader, outMs, excelOptions, leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Excel.WriteFromDataReaderAsync(outMs, asyncReader, excelOptions, leaveOpen: true, cancellationToken: ct);
             Assert.True(await asyncReader.ReadAsync(ct));
             Assert.Equal(2, asyncReader.GetInt32(0));
 
@@ -1124,14 +1121,14 @@ public class DataReaderExportTests
         using (var reader = table.CreateDataReader())
         using (var outMs = new MemoryStream())
         {
-            Assert.Throws<ExcelException>(() => HeroParser.Excel.WriteFromDataReader(reader, outMs, options, leaveOpen: true));
+            Assert.Throws<ExcelException>(() => HeroParser.Excel.WriteFromDataReader(outMs, reader, options, leaveOpen: true));
         }
 
         await using (var asyncReader = table.CreateDataReader())
         await using (var outMs = new MemoryStream())
         {
             await Assert.ThrowsAsync<ExcelException>(async () =>
-                await HeroParser.Excel.WriteFromDataReaderAsync(asyncReader, outMs, options, leaveOpen: true, cancellationToken: ct));
+                await HeroParser.Excel.WriteFromDataReaderAsync(outMs, asyncReader, options, leaveOpen: true, cancellationToken: ct));
         }
 
         // Empty headerless export must still enforce MaxOutputSize after Close() writes worksheet XML footer.
@@ -1143,14 +1140,14 @@ public class DataReaderExportTests
         using (var outMs = new MemoryStream())
         {
             Assert.Throws<ExcelException>(() =>
-                HeroParser.Excel.WriteFromDataReader(emptyReader, outMs, headerlessTinyOptions, leaveOpen: true));
+                HeroParser.Excel.WriteFromDataReader(outMs, emptyReader, headerlessTinyOptions, leaveOpen: true));
         }
 
         await using (var asyncEmptyReader = emptyTable.CreateDataReader())
         await using (var outMs = new MemoryStream())
         {
             await Assert.ThrowsAsync<ExcelException>(async () =>
-                await HeroParser.Excel.WriteFromDataReaderAsync(asyncEmptyReader, outMs, headerlessTinyOptions, leaveOpen: true, cancellationToken: ct));
+                await HeroParser.Excel.WriteFromDataReaderAsync(outMs, asyncEmptyReader, headerlessTinyOptions, leaveOpen: true, cancellationToken: ct));
         }
     }
 
@@ -1176,7 +1173,7 @@ public class DataReaderExportTests
         using (var syncOut = new MemoryStream())
         {
             var ex = Assert.Throws<HeroParser.JsonLines.JsonlException>(() =>
-                Jsonl.WriteFromDataReader(syncDr, syncOut, leaveOpen: true));
+                Jsonl.WriteFromDataReader(syncOut, syncDr, leaveOpen: true));
             Assert.Equal(HeroParser.JsonLines.JsonlErrorCode.SerializeError, ex.ErrorCode);
             Assert.Equal(0, syncOut.Length);
         }
@@ -1193,7 +1190,7 @@ public class DataReaderExportTests
         await using var asyncDr = HeroParser.Htb.CreateDataReader(htbStream, leaveOpen: true);
         await using var asyncOut = new MemoryStream();
         var asyncEx = await Assert.ThrowsAsync<HeroParser.JsonLines.JsonlException>(async () =>
-            await Jsonl.WriteFromDataReaderAsync(asyncDr, asyncOut, leaveOpen: true, cancellationToken: ct));
+            await Jsonl.WriteFromDataReaderAsync(asyncOut, asyncDr, leaveOpen: true, cancellationToken: ct));
         Assert.Equal(HeroParser.JsonLines.JsonlErrorCode.SerializeError, asyncEx.ErrorCode);
         Assert.Equal(0, asyncOut.Length);
     }
@@ -1217,7 +1214,7 @@ public class DataReaderExportTests
         using (var reader = table.CreateDataReader())
         using (var outMs = new MemoryStream())
         {
-            HeroParser.Excel.WriteFromDataReader(reader, outMs, syncOptions, sheetName: "Metrics", leaveOpen: true);
+            HeroParser.Excel.WriteFromDataReader(outMs, reader, syncOptions, sheetName: "Metrics", leaveOpen: true);
         }
         Assert.Equal([2, 4, 5], [.. syncReports.Select(r => r.RowsWritten)]);
         Assert.All(syncReports, r => Assert.Equal("Metrics", r.SheetName));
@@ -1232,7 +1229,7 @@ public class DataReaderExportTests
         await using (var asyncReader = table.CreateDataReader())
         await using (var outMs = new MemoryStream())
         {
-            await HeroParser.Excel.WriteFromDataReaderAsync(asyncReader, outMs, asyncOptions, sheetName: "Metrics", leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Excel.WriteFromDataReaderAsync(outMs, asyncReader, asyncOptions, sheetName: "Metrics", leaveOpen: true, cancellationToken: ct);
         }
         Assert.Equal([2, 4, 5], [.. asyncReports.Select(r => r.RowsWritten)]);
         Assert.All(asyncReports, r => Assert.Equal("Metrics", r.SheetName));
@@ -1249,7 +1246,7 @@ public class DataReaderExportTests
         await using (var reader = new CancelingDbDataReader())
         {
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-                await HeroParser.Excel.WriteFromDataReaderAsync(reader, excelStream, leaveOpen: false, cancellationToken: canceledCts.Token));
+                await HeroParser.Excel.WriteFromDataReaderAsync(excelStream, reader, leaveOpen: false, cancellationToken: canceledCts.Token));
         }
         Assert.True(excelStream.IsDisposed);
 
@@ -1257,7 +1254,7 @@ public class DataReaderExportTests
         await using (var reader = new CancelingDbDataReader())
         {
             await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-                await HeroParser.Htb.WriteFromDataReaderAsync(reader, htbStream, leaveOpen: false, cancellationToken: canceledCts.Token));
+                await HeroParser.Htb.WriteFromDataReaderAsync(htbStream, reader, leaveOpen: false, cancellationToken: canceledCts.Token));
         }
         Assert.True(htbStream.IsDisposed);
 
@@ -1267,7 +1264,7 @@ public class DataReaderExportTests
         var mismatchedSchema = new HtbSchema([new HtbColumn("A", HtbDataType.Int32, false), new HtbColumn("B", HtbDataType.Int32, false)]);
         using (var reader = singleColTable.CreateDataReader())
         {
-            Assert.Throws<HtbException>(() => HeroParser.Htb.WriteFromDataReader(reader, htbSyncStream, schema: mismatchedSchema, leaveOpen: false));
+            Assert.Throws<HtbException>(() => HeroParser.Htb.WriteFromDataReader(htbSyncStream, reader, schema: mismatchedSchema, leaveOpen: false));
         }
         Assert.True(htbSyncStream.IsDisposed);
 
@@ -1275,7 +1272,7 @@ public class DataReaderExportTests
         using (var reader = singleColTable.CreateDataReader())
         {
             Assert.Throws<ExcelException>(() =>
-                HeroParser.Excel.WriteFromDataReader(reader, excelSyncStream, new ExcelWriteOptions { MaxRowCount = -1 }, leaveOpen: false));
+                HeroParser.Excel.WriteFromDataReader(excelSyncStream, reader, new ExcelWriteOptions { MaxRowCount = -1 }, leaveOpen: false));
         }
         Assert.True(excelSyncStream.IsDisposed);
     }
@@ -1291,8 +1288,8 @@ public class DataReaderExportTests
         await using (var sourceReader = table.CreateDataReader())
         {
             await HeroParser.Excel.WriteFromDataReaderAsync(
-                sourceReader,
                 nonSyncStream,
+                sourceReader,
                 sheetName: "AsyncSheet",
                 leaveOpen: false,
                 cancellationToken: ct);
@@ -1424,7 +1421,7 @@ public class DataReaderExportTests
         using var csvStream = new MemoryStream(Encoding.UTF8.GetBytes("Id,Payload\n1,\n2,base64:\n3,AQID\n4,\"\"\n"));
         using var csvDr = Csv.CreateDataReader(csvStream, leaveOpen: true);
         using var bytesHtb = new MemoryStream();
-        HeroParser.Htb.WriteFromDataReader(csvDr, bytesHtb, schema: byteSchema, leaveOpen: true);
+        HeroParser.Htb.WriteFromDataReader(bytesHtb, csvDr, schema: byteSchema, leaveOpen: true);
 
         bytesHtb.Position = 0;
         using (var readBack = HeroParser.Htb.CreateDataReader(bytesHtb, leaveOpen: true))
@@ -1459,7 +1456,7 @@ public class DataReaderExportTests
         using var strHtb = new MemoryStream();
         using (var htbDr = HeroParser.Htb.CreateDataReader(srcStream, leaveOpen: true))
         {
-            HeroParser.Htb.WriteFromDataReader(htbDr, strHtb, schema: stringSchema, leaveOpen: true);
+            HeroParser.Htb.WriteFromDataReader(strHtb, htbDr, schema: stringSchema, leaveOpen: true);
         }
 
         strHtb.Position = 0;
@@ -1536,7 +1533,7 @@ public class DataReaderExportTests
         await using (var nonSyncStream = new NonSyncWriteStream(backingStream))
         await using (var sourceReader = table.CreateDataReader())
         {
-            await HeroParser.Excel.WriteFromDataReaderAsync(sourceReader, nonSyncStream, leaveOpen: false, cancellationToken: ct);
+            await HeroParser.Excel.WriteFromDataReaderAsync(nonSyncStream, sourceReader, leaveOpen: false, cancellationToken: ct);
         }
 
         Assert.True(backingStream.Length > SpillToFileBufferStream.DEFAULT_MEMORY_THRESHOLD);
@@ -1582,7 +1579,7 @@ public class DataReaderExportTests
         using (var baselineStream = new MemoryStream())
         using (var baselineReader = baselineTable.CreateDataReader())
         {
-            HeroParser.Htb.WriteFromDataReader(baselineReader, baselineStream, leaveOpen: true);
+            HeroParser.Htb.WriteFromDataReader(baselineStream, baselineReader, leaveOpen: true);
             row1TotalBytes = baselineStream.Length;
         }
 
@@ -1593,7 +1590,7 @@ public class DataReaderExportTests
         using (var dr = table.CreateDataReader())
         {
             var ex = Assert.Throws<HtbException>(() =>
-                HeroParser.Htb.WriteFromDataReader(dr, syncOut, options, leaveOpen: true));
+                HeroParser.Htb.WriteFromDataReader(syncOut, dr, options, leaveOpen: true));
             Assert.Equal(HtbErrorCode.LimitExceeded, ex.ErrorCode);
         }
         Assert.Equal(row1TotalBytes, syncOut.Length);
@@ -1610,7 +1607,7 @@ public class DataReaderExportTests
         await using (var asyncDr = table.CreateDataReader())
         {
             var ex = await Assert.ThrowsAsync<HtbException>(async () =>
-                await HeroParser.Htb.WriteFromDataReaderAsync(asyncDr, asyncOut, options, leaveOpen: true, cancellationToken: ct));
+                await HeroParser.Htb.WriteFromDataReaderAsync(asyncOut, asyncDr, options, leaveOpen: true, cancellationToken: ct));
             Assert.Equal(HtbErrorCode.LimitExceeded, ex.ErrorCode);
         }
         Assert.Equal(row1TotalBytes, asyncOut.Length);
@@ -1651,12 +1648,12 @@ public class DataReaderExportTests
             if (useAsync)
             {
                 await using var reader = new OnErrorTestDbDataReader();
-                await HeroParser.Htb.WriteFromDataReaderAsync(reader, output, options, strictSchema, leaveOpen: true, cancellationToken: ct);
+                await HeroParser.Htb.WriteFromDataReaderAsync(output, reader, options, strictSchema, leaveOpen: true, cancellationToken: ct);
             }
             else
             {
                 using var reader = new OnErrorTestDbDataReader();
-                HeroParser.Htb.WriteFromDataReader(reader, output, options, strictSchema, leaveOpen: true);
+                HeroParser.Htb.WriteFromDataReader(output, reader, options, strictSchema, leaveOpen: true);
             }
 
             Assert.Equal(2, errors.Count);
@@ -1697,7 +1694,7 @@ public class DataReaderExportTests
         using (var output = new MemoryStream())
         {
             Assert.Throws<HtbException>(() =>
-                HeroParser.Htb.WriteFromDataReader(reader, output, throwOptions, strictSchema, leaveOpen: true));
+                HeroParser.Htb.WriteFromDataReader(output, reader, throwOptions, strictSchema, leaveOpen: true));
         }
     }
 
@@ -1802,11 +1799,11 @@ public class DataReaderExportTests
 
         using var syncStream = new MemoryStream();
         using (var dr = table.CreateDataReader())
-            HeroParser.Excel.WriteFromDataReader(dr, syncStream, leaveOpen: true);
+            HeroParser.Excel.WriteFromDataReader(syncStream, dr, leaveOpen: true);
 
         await using var asyncStream = new MemoryStream();
         await using (var asyncDr = table.CreateDataReader())
-            await HeroParser.Excel.WriteFromDataReaderAsync(asyncDr, asyncStream, leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Excel.WriteFromDataReaderAsync(asyncStream, asyncDr, leaveOpen: true, cancellationToken: ct);
 
         foreach (MemoryStream ms in (MemoryStream[])[syncStream, asyncStream])
         {
@@ -1840,7 +1837,7 @@ public class DataReaderExportTests
         var customOpts = new ExcelWriteOptions { TimeOnlyFormat = "HH:mm:ss" };
         using var customStream = new MemoryStream();
         using (var dr = table.CreateDataReader())
-            HeroParser.Excel.WriteFromDataReader(dr, customStream, customOpts, leaveOpen: true);
+            HeroParser.Excel.WriteFromDataReader(customStream, dr, customOpts, leaveOpen: true);
         customStream.Position = 0;
         var customRows = HeroParser.Excel.Read().FromStream(customStream);
         Assert.Equal("12:34:56", customRows[0][0]);
@@ -1901,7 +1898,7 @@ public class DataReaderExportTests
 
         await using var asyncOut = new MemoryStream();
         await using (var dr = table.CreateDataReader())
-            await HeroParser.Excel.WriteFromDataReaderAsync(dr, asyncOut, leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Excel.WriteFromDataReaderAsync(asyncOut, dr, leaveOpen: true, cancellationToken: ct);
 
         asyncOut.Position = 0;
         var roundTrip = HeroParser.Excel.Read().FromStream(asyncOut);
@@ -1923,7 +1920,7 @@ public class DataReaderExportTests
         using (var ms = new MemoryStream())
         {
             using (var dr = table.CreateDataReader())
-                HeroParser.Htb.WriteFromDataReader(dr, ms, leaveOpen: true);
+                HeroParser.Htb.WriteFromDataReader(ms, dr, leaveOpen: true);
             htbBytes = ms.ToArray();
         }
 
@@ -1956,7 +1953,7 @@ public class DataReaderExportTests
 
         using var drStream = new MemoryStream();
         using (var dr = table.CreateDataReader())
-            HeroParser.Excel.WriteFromDataReader(dr, drStream, leaveOpen: true);
+            HeroParser.Excel.WriteFromDataReader(drStream, dr, leaveOpen: true);
         Assert15DigitExcelSheet(drStream.ToArray(), over15UInt.ToString(CultureInfo.InvariantCulture));
 
         GeneratedExcel15DigitRow[] genRows = [new() { Max15 = max15Int, Over15 = over15Int, Over15U = over15UInt }];
@@ -2089,7 +2086,7 @@ public class DataReaderExportTests
 
         await using var asyncMs = new MemoryStream();
         await using (var dr = table.CreateDataReader())
-            await Csv.WriteFromDataReaderAsync(dr, asyncMs, leaveOpen: true, cancellationToken: ct);
+            await Csv.WriteFromDataReaderAsync(asyncMs, dr, leaveOpen: true, cancellationToken: ct);
         string asyncCsv = Encoding.UTF8.GetString(asyncMs.ToArray());
         Assert.Contains("base64:+A==", asyncCsv, StringComparison.Ordinal);
         Assert.DoesNotContain("'+A==", asyncCsv, StringComparison.Ordinal);
@@ -2155,14 +2152,14 @@ public class DataReaderExportTests
 
         using var htbStream = new MemoryStream();
         using (var sourceReader = table.CreateDataReader())
-            HeroParser.Htb.WriteFromDataReader(sourceReader, htbStream, leaveOpen: true);
+            HeroParser.Htb.WriteFromDataReader(htbStream, sourceReader, leaveOpen: true);
 
         htbStream.Position = 0;
         string syncJsonl;
         using (var dr = HeroParser.Htb.CreateDataReader(htbStream, leaveOpen: true))
         using (var outMs = new MemoryStream())
         {
-            Jsonl.WriteFromDataReader(dr, outMs, new JsonlWriteOptions { NewLine = "\n", WriteFinalNewline = false }, leaveOpen: true);
+            Jsonl.WriteFromDataReader(outMs, dr, new JsonlWriteOptions { NewLine = "\n", WriteFinalNewline = false }, leaveOpen: true);
             syncJsonl = Encoding.UTF8.GetString(outMs.ToArray());
         }
 
@@ -2178,7 +2175,7 @@ public class DataReaderExportTests
         await using (var dr = HeroParser.Htb.CreateDataReader(htbStream, leaveOpen: true))
         await using (var outMs = new MemoryStream())
         {
-            await Jsonl.WriteFromDataReaderAsync(dr, outMs, new JsonlWriteOptions { NewLine = "\n", WriteFinalNewline = false }, leaveOpen: true, cancellationToken: ct);
+            await Jsonl.WriteFromDataReaderAsync(outMs, dr, new JsonlWriteOptions { NewLine = "\n", WriteFinalNewline = false }, leaveOpen: true, cancellationToken: ct);
             asyncJsonl = Encoding.UTF8.GetString(outMs.ToArray());
         }
 
@@ -2229,12 +2226,12 @@ public class DataReaderExportTests
         await using (var dr = table.CreateDataReader())
         await using (var ms = new MemoryStream())
         {
-            await Csv.WriteFromDataReaderAsync(dr, ms, new CsvWriteOptions
+            await Csv.WriteFromDataReaderAsync(ms, dr, new CsvWriteOptions
             {
                 QuoteStyle = QuoteStyle.Always,
                 NewLine = "\n"
             }, leaveOpen: true, cancellationToken: ct);
-            Assert.Equal("\"Flag\"\n\"True\"\n\"False\"\n", Encoding.UTF8.GetString(ms.ToArray()));
+            Assert.Equal("\"Flag\"\n\"True\"\n\"False\"\n", Encoding.UTF8.GetString(ms.ToArray()).TrimStart('\uFEFF'));
         }
 
         using (var dr = table.CreateDataReader())
@@ -2257,7 +2254,7 @@ public class DataReaderExportTests
         using (var dr = table.CreateDataReader())
         {
             var ex = Assert.Throws<CsvException>(() =>
-                Csv.WriteFromDataReaderToText(dr, new CsvWriteOptions { MaxFieldSize = 3 }, writeHeader: false));
+                Csv.WriteFromDataReaderToText(dr, new CsvWriteOptions { MaxFieldSize = 3, WriteHeader = false }));
             Assert.Equal(CsvErrorCode.FieldSizeExceeded, ex.ErrorCode);
         }
 
@@ -2265,7 +2262,7 @@ public class DataReaderExportTests
         await using (var ms = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<CsvException>(() =>
-                Csv.WriteFromDataReaderAsync(dr, ms, new CsvWriteOptions { MaxFieldSize = 3 }, writeHeader: false, leaveOpen: true, cancellationToken: ct).AsTask());
+                Csv.WriteFromDataReaderAsync(ms, dr, new CsvWriteOptions { MaxFieldSize = 3, WriteHeader = false }, leaveOpen: true, cancellationToken: ct).AsTask());
             Assert.Equal(CsvErrorCode.FieldSizeExceeded, ex.ErrorCode);
         }
     }
@@ -2344,7 +2341,7 @@ public class DataReaderExportTests
 
         using var ms = new MemoryStream();
         using (var dr = table.CreateDataReader())
-            HeroParser.Excel.WriteFromDataReader(dr, ms, leaveOpen: true);
+            HeroParser.Excel.WriteFromDataReader(ms, dr, leaveOpen: true);
 
         ms.Position = 0;
         var rows = HeroParser.Excel.Read().WithoutHeader().FromStream(ms);
@@ -2553,7 +2550,7 @@ public class DataReaderExportTests
 
         string syncOutput;
         using (var reader = table.CreateDataReader())
-            syncOutput = FixedWidth.WriteFromDataReaderToText(reader, columns, writeHeader: false);
+            syncOutput = FixedWidth.WriteFromDataReaderToText(reader, columns);
 
         Assert.Equal("  123  456\r\n", syncOutput);
 
@@ -2561,10 +2558,9 @@ public class DataReaderExportTests
         await using (var asyncReader = table.CreateDataReader())
         {
             await FixedWidth.WriteFromDataReaderAsync(
-                asyncReader,
                 asyncStream,
+                asyncReader,
                 columns,
-                writeHeader: false,
                 leaveOpen: true,
                 cancellationToken: ct);
         }
@@ -2577,16 +2573,15 @@ public class DataReaderExportTests
 
         using var ambiguousSyncReader = table.CreateDataReader();
         Assert.Throws<InvalidOperationException>(() =>
-            FixedWidth.WriteFromDataReaderToText(ambiguousSyncReader, ambiguousColumns, writeHeader: false));
+            FixedWidth.WriteFromDataReaderToText(ambiguousSyncReader, ambiguousColumns));
 
         await using var ambiguousAsyncStream = new MemoryStream();
         await using var ambiguousAsyncReader = table.CreateDataReader();
         await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             await FixedWidth.WriteFromDataReaderAsync(
-                ambiguousAsyncReader,
                 ambiguousAsyncStream,
+                ambiguousAsyncReader,
                 ambiguousColumns,
-                writeHeader: false,
                 leaveOpen: true,
                 cancellationToken: ct));
     }
@@ -2689,8 +2684,7 @@ public class DataReaderExportTests
             string syncOut = FixedWidth.WriteFromDataReaderToText(
                 syncSeq,
                 reorderedAndDuplicate,
-                new FixedWidthWriteOptions { NewLine = "\n" },
-                writeHeader: false);
+                new FixedWidthWriteOptions { NewLine = "\n" });
             Assert.Equal("Bob  0042__Bob\n", syncOut);
         }
 
@@ -2698,11 +2692,10 @@ public class DataReaderExportTests
         {
             await using var asyncSeq = new SequentialAccessDataReader(table.CreateDataReader());
             await FixedWidth.WriteFromDataReaderAsync(
-                asyncSeq,
                 ms,
+                asyncSeq,
                 reorderedAndDuplicate,
                 new FixedWidthWriteOptions { NewLine = "\n" },
-                writeHeader: false,
                 leaveOpen: true,
                 cancellationToken: ct);
             Assert.Equal("Bob  0042__Bob\n", Encoding.UTF8.GetString(ms.ToArray()));
@@ -2721,18 +2714,17 @@ public class DataReaderExportTests
 
         using (var syncReader = table.CreateDataReader())
         {
-            string syncHex = FixedWidth.WriteFromDataReaderToText(syncReader, shortHexColumns, hexOptions, writeHeader: false);
+            string syncHex = FixedWidth.WriteFromDataReaderToText(syncReader, shortHexColumns, hexOptions);
             Assert.Equal("FFFF\n", syncHex);
         }
 
         await using var asyncHexMs = new MemoryStream();
         await using var asyncReader = table.CreateDataReader();
         await FixedWidth.WriteFromDataReaderAsync(
-            asyncReader,
             asyncHexMs,
+            asyncReader,
             shortHexColumns,
             hexOptions,
-            writeHeader: false,
             leaveOpen: true,
             cancellationToken: ct);
         Assert.Equal("FFFF\n", Encoding.UTF8.GetString(asyncHexMs.ToArray()));
@@ -2749,14 +2741,14 @@ public class DataReaderExportTests
         using (var syncStream = new MemoryStream())
         {
             Assert.Throws<JsonlException>(() =>
-                Jsonl.WriteFromDataReader(syncReader, syncStream, invalidOptions, leaveOpen: false));
+                Jsonl.WriteFromDataReader(syncStream, syncReader, invalidOptions, leaveOpen: false));
             Assert.False(syncStream.CanWrite);
         }
 
         await using var asyncReader = table.CreateDataReader();
         await using var asyncStream = new MemoryStream();
         await Assert.ThrowsAsync<JsonlException>(async () =>
-            await Jsonl.WriteFromDataReaderAsync(asyncReader, asyncStream, invalidOptions, leaveOpen: false, cancellationToken: ct));
+            await Jsonl.WriteFromDataReaderAsync(asyncStream, asyncReader, invalidOptions, leaveOpen: false, cancellationToken: ct));
         Assert.False(asyncStream.CanWrite);
     }
 
@@ -2776,21 +2768,21 @@ public class DataReaderExportTests
         var csvOpts = new CsvWriteOptions { MaxRowCount = 1, NewLine = "\n" };
         using (var r1 = oneRowTable.CreateDataReader())
         {
-            string csv = Csv.WriteFromDataReaderToText(r1, csvOpts, writeHeader: true);
+            string csv = Csv.WriteFromDataReaderToText(r1, csvOpts);
             Assert.Equal("Id,Name\n1,Alice\n", csv);
         }
 
         await using (var ms = new MemoryStream())
         {
             await using var ar1 = oneRowTable.CreateDataReader();
-            await Csv.WriteFromDataReaderAsync(ar1, ms, csvOpts, writeHeader: true, leaveOpen: true, cancellationToken: ct);
-            Assert.Equal("Id,Name\n1,Alice\n", Encoding.UTF8.GetString(ms.ToArray()));
+            await Csv.WriteFromDataReaderAsync(ms, ar1, csvOpts, leaveOpen: true, cancellationToken: ct);
+            Assert.Equal("Id,Name\n1,Alice\n", Encoding.UTF8.GetString(ms.ToArray()).TrimStart('\uFEFF'));
         }
 
         // 2 rows fails in CSV sync + async
         using (var r2 = twoRowTable.CreateDataReader())
         {
-            var ex = Assert.Throws<CsvException>(() => Csv.WriteFromDataReaderToText(r2, csvOpts, writeHeader: true));
+            var ex = Assert.Throws<CsvException>(() => Csv.WriteFromDataReaderToText(r2, csvOpts));
             Assert.Equal(CsvErrorCode.TooManyRows, ex.ErrorCode);
         }
 
@@ -2798,7 +2790,7 @@ public class DataReaderExportTests
         {
             await using var ar2 = twoRowTable.CreateDataReader();
             var ex = await Assert.ThrowsAsync<CsvException>(async () =>
-                await Csv.WriteFromDataReaderAsync(ar2, ms2, csvOpts, writeHeader: true, leaveOpen: true, cancellationToken: ct));
+                await Csv.WriteFromDataReaderAsync(ms2, ar2, csvOpts, leaveOpen: true, cancellationToken: ct));
             Assert.Equal(CsvErrorCode.TooManyRows, ex.ErrorCode);
         }
 
@@ -2808,25 +2800,25 @@ public class DataReaderExportTests
             new FixedWidthFieldDefinition("Id", 3, FieldAlignment.Right, ' '),
             new FixedWidthFieldDefinition("Name", 6, FieldAlignment.Left, ' ')
         ];
-        var fwOpts = new FixedWidthWriteOptions { MaxRowCount = 1, NewLine = "\n" };
+        var fwOpts = new FixedWidthWriteOptions { WriteHeader = true, MaxRowCount = 1, NewLine = "\n" };
 
         using (var r1 = oneRowTable.CreateDataReader())
         {
-            string fw = FixedWidth.WriteFromDataReaderToText(r1, fwCols, fwOpts, writeHeader: true);
+            string fw = FixedWidth.WriteFromDataReaderToText(r1, fwCols, fwOpts);
             Assert.Equal(" IdName  \n  1Alice \n", fw);
         }
 
         await using (var fwMs = new MemoryStream())
         {
             await using var ar1 = oneRowTable.CreateDataReader();
-            await FixedWidth.WriteFromDataReaderAsync(ar1, fwMs, fwCols, fwOpts, writeHeader: true, leaveOpen: true, cancellationToken: ct);
+            await FixedWidth.WriteFromDataReaderAsync(fwMs, ar1, fwCols, fwOpts, leaveOpen: true, cancellationToken: ct);
             Assert.Equal(" IdName  \n  1Alice \n", Encoding.UTF8.GetString(fwMs.ToArray()));
         }
 
         // 2 rows fails in FixedWidth sync + async
         using (var r2 = twoRowTable.CreateDataReader())
         {
-            var ex = Assert.Throws<FixedWidthException>(() => FixedWidth.WriteFromDataReaderToText(r2, fwCols, fwOpts, writeHeader: true));
+            var ex = Assert.Throws<FixedWidthException>(() => FixedWidth.WriteFromDataReaderToText(r2, fwCols, fwOpts));
             Assert.Equal(FixedWidthErrorCode.TooManyRowsWritten, ex.ErrorCode);
         }
 
@@ -2834,7 +2826,7 @@ public class DataReaderExportTests
         {
             await using var ar2 = twoRowTable.CreateDataReader();
             var ex = await Assert.ThrowsAsync<FixedWidthException>(async () =>
-                await FixedWidth.WriteFromDataReaderAsync(ar2, fwMs2, fwCols, fwOpts, writeHeader: true, leaveOpen: true, cancellationToken: ct));
+                await FixedWidth.WriteFromDataReaderAsync(fwMs2, ar2, fwCols, fwOpts, leaveOpen: true, cancellationToken: ct));
             Assert.Equal(FixedWidthErrorCode.TooManyRowsWritten, ex.ErrorCode);
         }
     }
@@ -2924,7 +2916,7 @@ public class DataReaderExportTests
         var syncSource = new LargeSingleRowDataReader(new string('A', 4096), throwIfSecondColumnRead: true);
         using var syncOut = new MemoryStream();
         var syncEx = Assert.Throws<HtbException>(() =>
-            global::HeroParser.Htb.WriteFromDataReader(syncSource, syncOut, opts, schema, leaveOpen: true));
+            global::HeroParser.Htb.WriteFromDataReader(syncOut, syncSource, opts, schema, leaveOpen: true));
         Assert.Equal(HtbErrorCode.LimitExceeded, syncEx.ErrorCode);
         Assert.False(invokedOnError);
         Assert.False(syncSource.SecondColumnRead);
@@ -2932,7 +2924,7 @@ public class DataReaderExportTests
         var asyncSource = new LargeSingleRowDataReader(new string('A', 4096), throwIfSecondColumnRead: true);
         await using var asyncOut = new MemoryStream();
         var asyncEx = await Assert.ThrowsAsync<HtbException>(async () =>
-            await global::HeroParser.Htb.WriteFromDataReaderAsync(asyncSource, asyncOut, opts, schema, leaveOpen: true, cancellationToken: ct));
+            await global::HeroParser.Htb.WriteFromDataReaderAsync(asyncOut, asyncSource, opts, schema, leaveOpen: true, cancellationToken: ct));
         Assert.Equal(HtbErrorCode.LimitExceeded, asyncEx.ErrorCode);
         Assert.False(invokedOnError);
         Assert.False(asyncSource.SecondColumnRead);
@@ -3297,7 +3289,7 @@ public class DataReaderExportTests
         table.Rows.Add('@', "safe");
         await using var asyncOut = new MemoryStream();
         await using (var dr = table.CreateDataReader())
-            await Csv.WriteFromDataReaderAsync(dr, asyncOut, leaveOpen: true, cancellationToken: ct);
+            await Csv.WriteFromDataReaderAsync(asyncOut, dr, leaveOpen: true, cancellationToken: ct);
         string asyncCsv = Encoding.UTF8.GetString(asyncOut.ToArray());
         Assert.Contains("char:=,\"'=SUM(A1)\"", asyncCsv, StringComparison.Ordinal);
         List<GeneratedCsvCharAndNoteRow> asyncBack = [];
@@ -3329,14 +3321,14 @@ public class DataReaderExportTests
 
         // 1. CSV
         await using var csvStream = new MemoryStream();
-        await Csv.WriteFromDataReaderAsync(new AsyncOnlyDbDataReader(), csvStream, leaveOpen: true, cancellationToken: ct);
+        await Csv.WriteFromDataReaderAsync(csvStream, new AsyncOnlyDbDataReader(), leaveOpen: true, cancellationToken: ct);
         string csvText = Encoding.UTF8.GetString(csvStream.ToArray());
         Assert.Contains("42,9000000000,7,255,1.5,2.25,12.34,True,", csvText, StringComparison.Ordinal);
         Assert.Contains(",11111111-2222-3333-4444-555555555555,Z,hello,obj-1", csvText, StringComparison.Ordinal);
 
         // 2. Excel
         await using var excelStream = new MemoryStream();
-        await global::HeroParser.Excel.WriteFromDataReaderAsync(new AsyncOnlyDbDataReader(), excelStream, leaveOpen: true, cancellationToken: ct);
+        await global::HeroParser.Excel.WriteFromDataReaderAsync(excelStream, new AsyncOnlyDbDataReader(), leaveOpen: true, cancellationToken: ct);
         Assert.True(excelStream.Length > 0);
         excelStream.Position = 0;
         var excelRows = global::HeroParser.Excel.Read<AsyncExportVerifyRecord>().FromStream(excelStream);
@@ -3346,7 +3338,7 @@ public class DataReaderExportTests
 
         // 3. JSONL
         await using var jsonlStream = new MemoryStream();
-        await Jsonl.WriteFromDataReaderAsync(new AsyncOnlyDbDataReader(), jsonlStream, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.WriteFromDataReaderAsync(jsonlStream, new AsyncOnlyDbDataReader(), leaveOpen: true, cancellationToken: ct);
         string jsonlText = Encoding.UTF8.GetString(jsonlStream.ToArray());
         Assert.Contains("\"Id\":42", jsonlText, StringComparison.Ordinal);
         Assert.Contains("\"Text\":\"hello\"", jsonlText, StringComparison.Ordinal);
@@ -3359,7 +3351,7 @@ public class DataReaderExportTests
             new("Text", 8, FieldAlignment.Left, ' ')
         ];
         await using var fwStream = new MemoryStream();
-        await FixedWidth.WriteFromDataReaderAsync(new AsyncOnlyDbDataReader(), fwStream, inOrderCols, writeHeader: false, leaveOpen: true, cancellationToken: ct);
+        await FixedWidth.WriteFromDataReaderAsync(fwStream, new AsyncOnlyDbDataReader(), inOrderCols, leaveOpen: true, cancellationToken: ct);
         string fwText = Encoding.UTF8.GetString(fwStream.ToArray());
         Assert.Contains("0042hello   ", fwText, StringComparison.Ordinal);
 
@@ -3369,13 +3361,13 @@ public class DataReaderExportTests
             new("Id", 4, FieldAlignment.Right, '0')
         ];
         await using var fwReorderedStream = new MemoryStream();
-        await FixedWidth.WriteFromDataReaderAsync(new AsyncOnlyDbDataReader(), fwReorderedStream, reorderedCols, writeHeader: false, leaveOpen: true, cancellationToken: ct);
+        await FixedWidth.WriteFromDataReaderAsync(fwReorderedStream, new AsyncOnlyDbDataReader(), reorderedCols, leaveOpen: true, cancellationToken: ct);
         string fwReorderedText = Encoding.UTF8.GetString(fwReorderedStream.ToArray());
         Assert.Contains("hello   0042", fwReorderedText, StringComparison.Ordinal);
 
         // 5. HTB
         await using var htbStream = new MemoryStream();
-        await global::HeroParser.Htb.WriteFromDataReaderAsync(new AsyncOnlyDbDataReader(), htbStream, leaveOpen: true, cancellationToken: ct);
+        await global::HeroParser.Htb.WriteFromDataReaderAsync(htbStream, new AsyncOnlyDbDataReader(), leaveOpen: true, cancellationToken: ct);
         htbStream.Position = 0;
         using var htbReader = global::HeroParser.Htb.CreateDataReader(htbStream, leaveOpen: true);
         Assert.True(htbReader.Read());
@@ -3388,7 +3380,7 @@ public class DataReaderExportTests
         using var cts = new CancellationTokenSource();
         cts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-            await Csv.WriteFromDataReaderAsync(new AsyncOnlyDbDataReader(cancelOnFieldRead: true), new MemoryStream(), leaveOpen: false, cancellationToken: cts.Token));
+            await Csv.WriteFromDataReaderAsync(new MemoryStream(), new AsyncOnlyDbDataReader(cancelOnFieldRead: true), leaveOpen: false, cancellationToken: cts.Token));
     }
 
     private sealed class AsyncOnlyDbDataReader(bool cancelOnFieldRead = false) : DbDataReader
@@ -3685,7 +3677,7 @@ public class DataReaderExportTests
         await using (var rSkipAsync = new FailingExcelAsyncDbDataReader(mode: 0))
         await using (var ms = new MemoryStream())
         {
-            await HeroParser.Excel.WriteFromDataReaderAsync(rSkipAsync, ms, CreateOptions(ExcelSerializeErrorAction.SkipRow), sheetName: "Orders", leaveOpen: true, cancellationToken: ct);
+            await HeroParser.Excel.WriteFromDataReaderAsync(ms, rSkipAsync, CreateOptions(ExcelSerializeErrorAction.SkipRow), sheetName: "Orders", leaveOpen: true, cancellationToken: ct);
             ms.Position = 0;
             var rows = HeroParser.Excel.Read().WithoutHeader().FromSheet("Orders").FromStream(ms);
             Assert.Equal(3, rows.Count);
@@ -3717,7 +3709,7 @@ public class DataReaderExportTests
             await using (var rEmptyAsync = new FailingExcelAsyncDbDataReader(mode))
             await using (var ms = new MemoryStream())
             {
-                await HeroParser.Excel.WriteFromDataReaderAsync(rEmptyAsync, ms, CreateOptions(ExcelSerializeErrorAction.WriteEmpty, protection), leaveOpen: true, cancellationToken: ct);
+                await HeroParser.Excel.WriteFromDataReaderAsync(ms, rEmptyAsync, CreateOptions(ExcelSerializeErrorAction.WriteEmpty, protection), leaveOpen: true, cancellationToken: ct);
                 ms.Position = 0;
                 var rows = HeroParser.Excel.Read().WithoutHeader().FromStream(ms);
                 Assert.Equal(4, rows.Count);
@@ -3739,7 +3731,7 @@ public class DataReaderExportTests
         await using (var msThrow = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<ExcelException>(() =>
-                HeroParser.Excel.WriteFromDataReaderAsync(rThrowAsync, msThrow, CreateOptions(ExcelSerializeErrorAction.Throw), cancellationToken: ct));
+                HeroParser.Excel.WriteFromDataReaderAsync(msThrow, rThrowAsync, CreateOptions(ExcelSerializeErrorAction.Throw), cancellationToken: ct).AsTask());
             Assert.IsType<InvalidOperationException>(ex.InnerException);
         }
     }
@@ -4035,7 +4027,7 @@ public class DataReaderExportTests
             {
                 await using var drAsync = new Async1900AndSubnormalDbDataReader(expectedRecord);
                 await using var asyncMs = new MemoryStream();
-                await HeroParser.Excel.WriteFromDataReaderAsync(drAsync, asyncMs, opts, leaveOpen: true, cancellationToken: ct);
+                await HeroParser.Excel.WriteFromDataReaderAsync(asyncMs, drAsync, opts, leaveOpen: true, cancellationToken: ct);
                 AssertSheetXmlAndRoundTrip(asyncMs.ToArray(), expectedRecord);
             }
         }
@@ -4247,7 +4239,7 @@ public class DataReaderExportTests
             {
                 await using var drAsync = new FractionalDateTimeDbDataReader(expected);
                 await using var asyncMs = new MemoryStream();
-                await HeroParser.Excel.WriteFromDataReaderAsync(drAsync, asyncMs, opts, leaveOpen: true, cancellationToken: ct);
+                await HeroParser.Excel.WriteFromDataReaderAsync(asyncMs, drAsync, opts, leaveOpen: true, cancellationToken: ct);
                 AssertFractionalPreserved(asyncMs.ToArray(), expected);
             }
         }

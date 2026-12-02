@@ -159,7 +159,11 @@ table.Rows.Add(1, 19.95m);
 
 using var sourceReader = table.CreateDataReader();
 using var ms = new MemoryStream();
-Htb.WriteFromDataReader(sourceReader, ms, leaveOpen: true);
+Htb.WriteFromDataReader(ms, sourceReader, leaveOpen: true);
+
+// Or configure schema/limits via Htb.Write() non-generic builder:
+using var builderReader = table.CreateDataReader();
+byte[] htbBytes = Htb.Write().ToBytes(builderReader);
 
 ms.Position = 0;
 using var htbReader = Htb.CreateDataReader(ms);

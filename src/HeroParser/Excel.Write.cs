@@ -23,6 +23,12 @@ public static partial class Excel
     public static ExcelWriterBuilder<T> Write<T>() where T : new() => new();
 
     /// <summary>
+    /// Creates a non-generic fluent builder for writing Excel (.xlsx) output from an <see cref="System.Data.IDataReader"/> without reflection.
+    /// </summary>
+    /// <returns>An <see cref="ExcelWriterBuilder"/> for configuring options and executing the export.</returns>
+    public static ExcelWriterBuilder Write() => new();
+
+    /// <summary>
     /// Creates a fluent builder for writing multiple typed sheets to a single Excel (.xlsx) file.
     /// </summary>
     /// <returns>An <see cref="ExcelMultiSheetWriterBuilder"/> for registering sheets and producing the output.</returns>

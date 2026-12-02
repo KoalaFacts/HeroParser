@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Linq.Expressions;
+using HeroParser.Mapping;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Mapping;
 using HeroParser.Validation;
@@ -42,7 +43,7 @@ public sealed partial class CsvRecordReaderBuilder<T> where T : new()
     private CsvDeserializeErrorHandler? onDeserializeError = null;
 
     // Fluent mapping
-    private ICsvReadMapSource<T>? mapSource;
+    private ITabularReadMapSource<T>? mapSource;
 
     internal CsvRecordReaderBuilder() { }
 
@@ -52,14 +53,14 @@ public sealed partial class CsvRecordReaderBuilder<T> where T : new()
     internal bool HasMap => mapSource is not null;
 
     /// <summary>
-    /// Configures the builder to use a fluent <see cref="CsvMap{T}"/> for column mapping and validation.
+    /// Configures the builder to use a fluent <see cref="TabularMap{T}"/> (or <see cref="CsvMap{T}"/>) for column mapping and validation.
     /// When set, terminal methods produce <c>char</c>-based readers using descriptor binding.
     /// </summary>
-    /// <param name="map">The pre-configured CSV map instance.</param>
+    /// <param name="map">The pre-configured tabular map instance.</param>
     /// <returns>This builder for method chaining.</returns>
     [RequiresUnreferencedCode("Fluent mapping uses reflection. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Fluent mapping uses expression compilation. Use [GenerateBinder] for AOT support.")]
-    public CsvRecordReaderBuilder<T> WithMap(ICsvReadMapSource<T> map)
+    public CsvRecordReaderBuilder<T> WithMap(ITabularReadMapSource<T> map)
     {
         ArgumentNullException.ThrowIfNull(map);
         mapSource = map;
@@ -67,7 +68,7 @@ public sealed partial class CsvRecordReaderBuilder<T> where T : new()
     }
 
     /// <summary>
-    /// Maps a property to a CSV column inline, creating a <see cref="CsvMap{T}"/> if one has not been set.
+    /// Maps a property to a CSV column inline, creating a fluent map if one has not been set.
     /// Cannot be mixed with <see cref="WithMap"/>; use one approach or the other.
     /// </summary>
     /// <typeparam name="TProperty">The property type.</typeparam>
@@ -79,25 +80,25 @@ public sealed partial class CsvRecordReaderBuilder<T> where T : new()
     [RequiresDynamicCode("Fluent mapping uses expression compilation. Use [GenerateBinder] for AOT support.")]
     public CsvRecordReaderBuilder<T> Map<TProperty>(
         Expression<Func<T, TProperty>> property,
-        Action<CsvColumnBuilder>? configure = null)
+        Action<TabularColumnBuilder>? configure = null)
     {
-        if (mapSource is not null and not InlineCsvMapWrapper<T>)
+        if (mapSource is not null and not InlineTabularMapWrapper<T>)
         {
             throw new InvalidOperationException(
-                "Cannot call Map() after WithMap(). Either use WithMap() with a fully configured CsvMap<T>, " +
+                "Cannot call Map() after WithMap(). Either use WithMap() with a fully configured TabularMap<T> or CsvMap<T>, " +
                 "or use Map() calls exclusively for inline mapping.");
         }
 
-        var wrapper = (mapSource as InlineCsvMapWrapper<T>) ?? CreateInlineWrapper();
+        var wrapper = (mapSource as InlineTabularMapWrapper<T>) ?? CreateInlineWrapper();
         wrapper.Map(property, configure);
         return this;
     }
 
     [RequiresUnreferencedCode("Fluent mapping uses reflection. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Fluent mapping uses expression compilation. Use [GenerateBinder] for AOT support.")]
-    private InlineCsvMapWrapper<T> CreateInlineWrapper()
+    private InlineTabularMapWrapper<T> CreateInlineWrapper()
     {
-        var wrapper = new InlineCsvMapWrapper<T>();
+        var wrapper = new InlineTabularMapWrapper<T>();
         mapSource = wrapper;
         return wrapper;
     }

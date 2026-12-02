@@ -140,7 +140,9 @@ public class JsonlWriterBuilderTypeInfoTests : IDisposable
         var builder = JsonlApi.Write<AotPerson>();
 
         Assert.Same(builder, builder.WithJsonOptions(JsonSerializerOptions.Default));
-        Assert.Same(builder, builder.WithTypeInfo(TypeInfo));
+        var aotBuilder = builder.WithTypeInfo(TypeInfo);
+        Assert.IsType<JsonlAotWriterBuilder<AotPerson>>(aotBuilder);
+        Assert.Same(aotBuilder, aotBuilder.WithNewLine("\n"));
         Assert.Same(builder, builder.WithNewLine("\n"));
         Assert.Same(builder, builder.WithEncoding(Encoding.UTF8));
         Assert.Same(builder, builder.WithMaxRows(10));

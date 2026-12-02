@@ -478,7 +478,7 @@ public class CoveragePushTests4
         var sb = new StringBuilder("a,b\n");
         for (int i = 0; i < 500; i++) sb.Append("Café_").Append(i).Append(",日本_").Append(i).Append('\n');
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(501, n); // header + 500

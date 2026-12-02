@@ -321,19 +321,19 @@ foreach (var record in Csv.DeserializeRecords<MyRecord>(csv, recordOptions))
 
 ```csharp
 // Read a whole file into memory, then parse it
-using var fileReader = Csv.ReadFromFile("data.csv", out byte[] fileBytes);
+using var fileReader = Csv.ReadFromFile("data.csv");
 
 // From an already-open stream (leaveOpen defaults to true)
 using var stream = File.OpenRead("data.csv");
-using var streamReader = Csv.ReadFromStream(stream, out byte[] streamBytes);
+using var streamReader = Csv.ReadFromStream(stream);
 ```
 
-Both overloads buffer the whole input into the returned byte array, which must stay alive while you read, and reject inputs above the buffered-size limit. File paths ending in `.gz`, `.br`, or `.zst`/`.zstd` (`.NET 11+` for Zstandard) are decompressed transparently. For large files use the async streaming reader in [1.3](#13-async-io). Rows remain valid until the next `MoveNext` call.
+Both overloads buffer the whole input and keep the byte array alive for the lifetime of the reader, rejecting inputs above the buffered-size limit. File paths ending in `.gz`, `.br`, or `.zst`/`.zstd` (`.NET 11+` for Zstandard) are decompressed transparently. For large files use the async streaming reader in [1.3](#13-async-io). Rows remain valid until the next `MoveNext` call.
 
 **Row by row:**
 
 ```csharp
-using var reader = Csv.ReadFromStream(File.OpenRead("data.csv"), out byte[] bytes, leaveOpen: false);
+using var reader = Csv.ReadFromStream(File.OpenRead("data.csv"), leaveOpen: false);
 while (reader.MoveNext())
 {
     var row = reader.Current;
@@ -347,7 +347,7 @@ while (reader.MoveNext())
 using var fileReader = Csv.Read()
     .WithMaxFieldSize(10_000)
     .AllowNewlinesInQuotes()
-    .FromFile("data.csv", out byte[] fileBytes);
+    .FromFile("data.csv");
 ```
 
 ---
@@ -1358,7 +1358,7 @@ var options = new CsvReadOptions
     MaxRowSize     = 512 * 1024   // 512 KB row limit for streaming readers
 };
 
-using var reader = Csv.ReadFromFile("untrusted.csv", out byte[] fileBytes, options);
+using var reader = Csv.ReadFromFile("untrusted.csv", options);
 ```
 
 **Recommended limits for untrusted input:**
@@ -1686,7 +1686,7 @@ public partial class BankingDispatcher { }
 **Usage:**
 
 ```csharp
-using var reader = Csv.ReadFromText(csv, out byte[] textBytes);   // UTF-8 rows
+using var reader = Csv.Read().FromUtf8Span(System.Text.Encoding.UTF8.GetBytes(csv));   // UTF-8 rows
 if (reader.MoveNext()) { }   // Skip header row
 int rowNumber = 1;
 while (reader.MoveNext())

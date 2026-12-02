@@ -3263,7 +3263,7 @@ public class DataReaderExportTests
         List<GeneratedCsvCharAndNoteRow> genUtf8ReadBack = [];
         using (var utf8Stream = new MemoryStream(Encoding.UTF8.GetBytes(defaultCsv)))
         {
-            foreach (var item in Csv.Read<GeneratedCsvCharAndNoteRow>().AllowNewlinesInQuotes().FromStream(utf8Stream, out _))
+            foreach (var item in Csv.Read<GeneratedCsvCharAndNoteRow>().AllowNewlinesInQuotes().FromStream(utf8Stream))
                 genUtf8ReadBack.Add(item);
         }
         Assert.Equal(records.Select(r => r.Symbol), genUtf8ReadBack.Select(r => r.Symbol));

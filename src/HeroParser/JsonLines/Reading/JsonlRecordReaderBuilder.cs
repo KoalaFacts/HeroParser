@@ -1,6 +1,4 @@
-using System.Diagnostics.CodeAnalysis;
 using System.Text.Json;
-using System.Text.Json.Serialization.Metadata;
 using HeroParser.Internal;
 using HeroParser.Validation;
 
@@ -13,7 +11,6 @@ namespace HeroParser.JsonLines.Reading;
 public sealed partial class JsonlRecordReaderBuilder<T>
 {
     private JsonSerializerOptions? serializerOptions;
-    private JsonTypeInfo<T>? typeInfo;
     private int maxLineSizeBytes = 1 * 1024 * 1024;
     private int maxRowCount = 1_000_000;
     private bool skipEmptyLines = true;
@@ -38,6 +35,8 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         ProgressIntervalRows = progressIntervalRows
     };
 
+    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("JSONL deserialization without a JsonTypeInfo<T> uses reflection. Call WithTypeInfo for AOT/trimming support.")]
+    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("JSONL deserialization without a JsonTypeInfo<T> uses runtime code generation.")]
     private JsonlRecordReader<T> CreateFileReader(string path)
     {
         Stream stream = new CompressedFile(path).OpenRead();
@@ -53,16 +52,8 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         }
     }
 
+    [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("JSONL deserialization without a JsonTypeInfo<T> uses reflection. Call WithTypeInfo for AOT/trimming support.")]
+    [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("JSONL deserialization without a JsonTypeInfo<T> uses runtime code generation.")]
     private JsonlRecordReader<T> CreateReader(Stream stream, bool leaveOpen)
-    {
-        JsonlReadOptions options = BuildOptions();
-        return typeInfo is not null
-            ? new JsonlRecordReader<T>(stream, typeInfo, options, leaveOpen)
-            : CreateReflectionReader(stream, options, leaveOpen);
-    }
-
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Reflection path is gated by [RequiresUnreferencedCode] on the builder's reflection terminals; callers that pass JsonTypeInfo<T> never hit this branch.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Reflection path is gated by [RequiresDynamicCode] on the builder's reflection terminals; callers that pass JsonTypeInfo<T> never hit this branch.")]
-    private static JsonlRecordReader<T> CreateReflectionReader(Stream stream, JsonlReadOptions options, bool leaveOpen)
-        => new(stream, options, leaveOpen);
+        => new(stream, BuildOptions(), leaveOpen);
 }

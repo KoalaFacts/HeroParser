@@ -14,7 +14,7 @@ public class ReadFromStreamTests
         var bytes = Encoding.UTF8.GetBytes(csv);
         using var stream = new NonSeekableReadStream(new MemoryStream(bytes));
 
-        var reader = Csv.ReadFromStream(stream, out _, leaveOpen: false);
+        var reader = Csv.ReadFromStream(stream, leaveOpen: false);
         try
         {
             Assert.True(reader.MoveNext());

@@ -76,7 +76,7 @@ try
     string compressedCsvPath = Path.Combine(tempDir, "repaired.csv.gz");
     Csv.WriteToFile(compressedCsvPath, repairedPrompts);
     List<RepairedPrompt> roundTrippedPrompts = [];
-    using (var csvReader = Csv.Read<RepairedPrompt>().FromFile(compressedCsvPath, out _))
+    using (var csvReader = Csv.Read<RepairedPrompt>().FromFile(compressedCsvPath))
     {
         foreach (RepairedPrompt prompt in csvReader)
         {

@@ -32,7 +32,7 @@ public class ParseErrorMessageTests
     {
         var ex = Assert.Throws<CsvException>(() =>
         {
-            foreach (var _ in Csv.Read<SimpleProduct>().FromText(CSV, out _)) { }
+            foreach (var _ in Csv.Read<SimpleProduct>().FromUtf8Span(System.Text.Encoding.UTF8.GetBytes(CSV))) { }
         });
 
         AssertStatedOnce(ex, "Row 2, Column 2:", "Value: 'abc'");

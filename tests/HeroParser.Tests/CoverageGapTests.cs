@@ -18,7 +18,7 @@ public class CoverageGapTests
             File.WriteAllText(tempFile, content);
 
             // Test Csv.ReadFromFile
-            var reader1 = Csv.ReadFromFile(tempFile, out var bytes1);
+            var reader1 = Csv.ReadFromFile(tempFile);
             Assert.True(reader1.MoveNext());
             Assert.Equal(3, reader1.Current.ColumnCount);
             Assert.Equal("A", reader1.Current[0].ToString());
@@ -77,9 +77,7 @@ public class CoverageGapTests
     public void ReadFromText_WithBytesOutput_Works()
     {
         var csv = "A,B\n1,2";
-        // Hits: public static CsvRowReader<byte> ReadFromText(string data, out byte[] textBytes, CsvReadOptions? options = null)
-        var reader = Csv.ReadFromText(csv, out var bytes);
-        Assert.NotNull(bytes);
+        var reader = Csv.ReadFromByteSpan(System.Text.Encoding.UTF8.GetBytes(csv));
         Assert.True(reader.MoveNext());
         Assert.Equal("A", reader.Current[0].ToString());
     }
@@ -110,8 +108,7 @@ public class CoverageGapTests
     {
         var csv = "A,B\n1,2";
         using var ms = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(csv));
-        // Hits: ReadFromStream(Stream, out byte[], options, leaveOpen)
-        var reader = Csv.ReadFromStream(ms, out var bytes, options: null, leaveOpen: true);
+        var reader = Csv.ReadFromStream(ms, options: null, leaveOpen: true);
         Assert.True(reader.MoveNext());
         Assert.Equal("A", reader.Current[0].ToString());
         Assert.True(ms.CanRead); // verify leaveOpen=true
@@ -125,7 +122,7 @@ public class CoverageGapTests
         using var ms = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(csv));
         // Hits: ReadFromStream(..., maxBytesToBuffer)
         // Set max buffer to 1 byte, which is less than stream length
-        Assert.Throws<CsvException>(() => Csv.ReadFromStream(ms, out _, options: null, leaveOpen: true, maxBytesToBuffer: 1));
+        Assert.Throws<CsvException>(() => Csv.ReadFromStream(ms, options: null, leaveOpen: true, maxBytesToBuffer: 1));
     }
 
     [Fact]

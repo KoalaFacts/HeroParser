@@ -271,13 +271,20 @@ using System.Text.Json.Serialization;
 [JsonSerializable(typeof(ChatMessage))]
 public partial class TrainingContext : JsonSerializerContext;
 
-var records = Jsonl.Read<ChatExample>()
+// Fluent entry points starting with JsonTypeInfo<T> (zero AOT/trimming warnings):
+var records = Jsonl.Read(TrainingContext.Default.ChatExample)
+    .FromFile("training.jsonl")
+    .ToList();
+
+// Or switch to the AOT-safe builder mid-chain via .WithTypeInfo(...):
+var recordsFromChain = Jsonl.Read<ChatExample>()
+    .WithMaxRows(10_000)
     .WithTypeInfo(TrainingContext.Default.ChatExample)
     .FromFile("training.jsonl")
     .ToList();
 ```
 
-Reflection-based overloads carry `[RequiresUnreferencedCode]` and `[RequiresDynamicCode]` so AOT/trim users get a clear build warning telling them to add `[GenerateBinder]` or pass `WithTypeInfo`. Both `[GenerateBinder]` and `JsonTypeInfo<T>` are fully trim/AOT-safe.
+`Jsonl.Read(typeInfo)` / `Jsonl.Write(typeInfo)` and `.WithTypeInfo(...)` return dedicated `JsonlAotRecordReaderBuilder<T>` / `JsonlAotWriterBuilder<T>` builders with zero `[RequiresUnreferencedCode]` or `[RequiresDynamicCode]` attributes, giving zero `IL2026`/`IL3050` warnings under `PublishAot=true`. Reflection-based overloads carry `[RequiresUnreferencedCode]` and `[RequiresDynamicCode]` so AOT/trim users get a clear build warning telling them to add `[GenerateBinder]` or pass `WithTypeInfo`. Both `[GenerateBinder]` and `JsonTypeInfo<T>` are fully trim/AOT-safe.
 
 ---
 

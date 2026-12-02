@@ -16,7 +16,7 @@ public class CsvReaderSecurityTests
     {
         using var stream = new LargeSeekableStream((128L * 1024 * 1024) + 1);
 
-        var ex = Assert.Throws<CsvException>(() => Csv.Read<CsvRecord>().FromStream(stream, out _));
+        var ex = Assert.Throws<CsvException>(() => Csv.Read<CsvRecord>().FromStream(stream));
         Assert.Equal(CsvErrorCode.ParseError, ex.ErrorCode);
     }
 

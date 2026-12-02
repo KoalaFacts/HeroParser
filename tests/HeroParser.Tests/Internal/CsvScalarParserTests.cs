@@ -16,7 +16,7 @@ public class CsvScalarParserTests
 
     private static List<TestRecord> Parse(string csv, CsvReadOptions? opts = null)
     {
-        var reader = Csv.DeserializeRecords<TestRecord>(csv, out _, parserOptions: opts ?? scalarOptions);
+        var reader = Csv.DeserializeRecordsFromBytes<TestRecord>(Encoding.UTF8.GetBytes(csv), parserOptions: opts ?? scalarOptions);
         var list = new List<TestRecord>();
         foreach (var r in reader) list.Add(r);
         return list;

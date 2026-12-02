@@ -223,7 +223,7 @@ public class CoveragePushTests31
     public void CsvRow_BytePath_Indexer_OutOfRange()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b\n1,2\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.True(reader.MoveNext());
         var row = reader.Current;

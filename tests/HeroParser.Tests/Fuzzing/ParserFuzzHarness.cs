@@ -158,7 +158,7 @@ public class ParserFuzzHarness
             {
                 byte[] bytes = Encoding.UTF8.GetBytes(mutatedText);
                 using var ms = new MemoryStream(bytes);
-                using var reader = Csv.ReadFromStream(ms, out var streamBytes, options);
+                using var reader = Csv.ReadFromStream(ms, options);
                 while (reader.MoveNext())
                 {
                     var row = reader.Current;

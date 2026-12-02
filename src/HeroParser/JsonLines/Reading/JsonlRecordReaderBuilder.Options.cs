@@ -17,14 +17,21 @@ public sealed partial class JsonlRecordReaderBuilder<T>
     }
 
     /// <summary>
-    /// Sets the <see cref="JsonTypeInfo{T}"/> used for AOT-safe deserialization.
-    /// When set, the reflection-based deserialization path is skipped.
+    /// Switches to an AOT-safe fluent builder using the provided <see cref="JsonTypeInfo{T}"/>.
     /// </summary>
-    public JsonlRecordReaderBuilder<T> WithTypeInfo(JsonTypeInfo<T> typeInfo)
+    public JsonlAotRecordReaderBuilder<T> WithTypeInfo(JsonTypeInfo<T> typeInfo)
     {
         ArgumentNullException.ThrowIfNull(typeInfo);
-        this.typeInfo = typeInfo;
-        return this;
+        return new JsonlAotRecordReaderBuilder<T>(
+            typeInfo,
+            maxLineSizeBytes,
+            maxRowCount,
+            skipEmptyLines,
+            skipRows,
+            validationMode,
+            onError,
+            progress,
+            progressIntervalRows);
     }
 
     /// <summary>

@@ -207,7 +207,7 @@ public class CsvMapIntegrationTests
 
         var builder = Csv.Read<Trade>().WithMap(map);
 
-        Assert.Throws<NotSupportedException>(() => builder.FromText(csv, out _));
+        Assert.Throws<NotSupportedException>(() => builder.FromUtf8Span(System.Text.Encoding.UTF8.GetBytes(csv)));
     }
 
     [Fact]

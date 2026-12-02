@@ -238,7 +238,7 @@ public class CoveragePushTests10
             sb.Append("alpha,beta,gamma,delta,epsilon\n");
         }
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(50001, n);

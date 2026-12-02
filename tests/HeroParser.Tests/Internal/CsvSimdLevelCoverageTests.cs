@@ -27,7 +27,7 @@ public class CsvSimdLevelCoverageTests
 
     private static List<Row> Parse(string csv)
     {
-        var reader = Csv.DeserializeRecords<Row>(csv, out _);
+        var reader = Csv.DeserializeRecordsFromBytes<Row>(Encoding.UTF8.GetBytes(csv));
         var list = new List<Row>();
         foreach (var r in reader) list.Add(r);
         return list;

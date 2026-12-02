@@ -14,6 +14,12 @@ public static partial class Jsonl
     public static JsonlWriterBuilder<T> Write<T>() => new();
 
     /// <summary>
+    /// Creates an AOT-safe fluent writer builder for the specified record type using a <see cref="JsonTypeInfo{T}"/>.
+    /// </summary>
+    public static JsonlAotWriterBuilder<T> Write<T>(JsonTypeInfo<T> typeInfo)
+        => new(typeInfo);
+
+    /// <summary>
     /// Creates a non-generic fluent writer builder for exporting an <see cref="System.Data.IDataReader"/> without reflection.
     /// </summary>
     public static JsonlWriterBuilder Write() => new();

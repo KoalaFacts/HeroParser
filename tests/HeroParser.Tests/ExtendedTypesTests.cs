@@ -739,7 +739,7 @@ public class ExtendedTypesTests
 
         using var ms = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         var fromByte = new List<CsvExtendedRecord>();
-        using (var byteReader = Csv.Read<CsvExtendedRecord>().FromStream(ms, out _))
+        using (var byteReader = Csv.Read<CsvExtendedRecord>().FromStream(ms))
         {
             while (byteReader.MoveNext())
             {
@@ -799,7 +799,7 @@ public class ExtendedTypesTests
 
         using var ms = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         var fromByte = new List<CsvExtendedNullableRecord>();
-        using (var byteReader = Csv.Read<CsvExtendedNullableRecord>().FromStream(ms, out _))
+        using (var byteReader = Csv.Read<CsvExtendedNullableRecord>().FromStream(ms))
         {
             while (byteReader.MoveNext())
             {
@@ -1793,7 +1793,7 @@ public class ExtendedTypesTests
         Assert.Equal((sbyte)-2, csvChar[0].SByteVal);
 
         using var csvStream = new MemoryStream(Encoding.UTF8.GetBytes(csvText));
-        using var csvReader = Csv.Read<BidiCultureSignedGeneratedRecord>().WithCulture(culture).FromStream(csvStream, out _);
+        using var csvReader = Csv.Read<BidiCultureSignedGeneratedRecord>().WithCulture(culture).FromStream(csvStream);
         var csvByte = new List<BidiCultureSignedGeneratedRecord>();
         while (csvReader.MoveNext())
         {
@@ -2107,7 +2107,7 @@ public class ExtendedTypesTests
         static List<ExcelByteArrayGeneratedRecord> ReadCsvStream(MemoryStream stream)
         {
             var list = new List<ExcelByteArrayGeneratedRecord>();
-            using var reader = Csv.Read<ExcelByteArrayGeneratedRecord>().FromStream(stream, out _);
+            using var reader = Csv.Read<ExcelByteArrayGeneratedRecord>().FromStream(stream);
             while (reader.MoveNext())
                 list.Add(reader.Current);
             reader.ThrowOnStrictErrors();

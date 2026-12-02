@@ -47,7 +47,7 @@ public class CoveragePushTests34
     public void ExtensionsToCsvRow_GetField_BytePath()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("Name,Age\nAlice,30\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         var headerRow = reader.Current;
         var headers = new CsvHeaderIndex(headerRow, caseSensitive: false);
@@ -63,7 +63,7 @@ public class CoveragePushTests34
     public void ExtensionsToCsvRow_TryGetField_BytePath()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("Name,Age\nAlice,30\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         var headerRow = reader.Current;
         var headers = new CsvHeaderIndex(headerRow, caseSensitive: false);
@@ -268,7 +268,7 @@ public class CoveragePushTests34
             .WithMaxRows(1000)
             .WithMaxFieldSize(100)
             .WithMaxRowSize(1000)
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Equal(2, n);
@@ -281,7 +281,7 @@ public class CoveragePushTests34
         string csv = "Name,Age\n  Alice  ,  30  \n";
         using var reader = Csv.Read<CoveragePerson>()
             .TrimFields()
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Single([n]);
@@ -294,7 +294,7 @@ public class CoveragePushTests34
         string csv = "# header comment\nName,Age\n# inline\nAlice,30\n";
         using var reader = Csv.Read<CoveragePerson>()
             .WithCommentCharacter('#')
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Single([n]);
@@ -307,7 +307,7 @@ public class CoveragePushTests34
         string csv = "Name,Age\n\"multi\nline\",30\n";
         using var reader = Csv.Read<CoveragePerson>()
             .AllowNewlinesInQuotes()
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Single([n]);
@@ -320,7 +320,7 @@ public class CoveragePushTests34
         string csv = "Name,Age\nAl\\,ice,30\n";
         using var reader = Csv.Read<CoveragePerson>()
             .WithEscapeCharacter('\\')
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Single([n]);
@@ -333,7 +333,7 @@ public class CoveragePushTests34
         string csv = "Name,Age\n\"Alice\",30\n";
         using var reader = Csv.Read<CoveragePerson>()
             .DisableQuotedFields()
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Single([n]);
@@ -346,7 +346,7 @@ public class CoveragePushTests34
         string csv = "Name,Age\nAlice,30\n";
         using var reader = Csv.Read<CoveragePerson>()
             .WithMaxInputSize(1_000_000)
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Single([n]);

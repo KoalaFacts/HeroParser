@@ -241,7 +241,7 @@ public class CoveragePushTests3
     {
         string csv = "1,2,3,4,5,6,3.14,2.5,2024-06-01T12:00:00,true\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         var row = reader.Current;
         Assert.True(row[0].TryParseInt32(out _));
@@ -264,7 +264,7 @@ public class CoveragePushTests3
         var g = Guid.NewGuid();
         string csv = $"12.5,{g}\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.True(reader.Current[0].TryParseDecimal(out _));
         Assert.True(reader.Current[1].TryParseGuid(out _));

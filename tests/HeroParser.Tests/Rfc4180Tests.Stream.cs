@@ -368,7 +368,7 @@ public class Rfc4180TestsStream
     {
         var bytes = Encoding.UTF8.GetBytes(csv);
         var stream = new MemoryStream(bytes);
-        return Csv.ReadFromStream(stream, out _, options, leaveOpen: false);
+        return Csv.ReadFromStream(stream, options, leaveOpen: false);
     }
 }
 

@@ -253,7 +253,7 @@ public class CoveragePushTests26
         try
         {
             File.WriteAllText(path, "a;b\n1;2\n");
-            using var reader = Csv.ReadFromFile(path, out _, new CsvReadOptions { Delimiter = ';' });
+            using var reader = Csv.ReadFromFile(path, new CsvReadOptions { Delimiter = ';' });
             int n = 0;
             while (reader.MoveNext()) n++;
             Assert.Equal(2, n);
@@ -266,7 +266,7 @@ public class CoveragePushTests26
     public void Csv_ReadFromStream_WithOptions()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a;b\n1;2\n"));
-        using var reader = Csv.ReadFromStream(stream, out _, new CsvReadOptions { Delimiter = ';' });
+        using var reader = Csv.ReadFromStream(stream, new CsvReadOptions { Delimiter = ';' });
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(2, n);
@@ -277,7 +277,7 @@ public class CoveragePushTests26
     public void Csv_ReadFromStream_LeaveOpenFalse()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b\n1,2\n"));
-        using (var reader = Csv.ReadFromStream(stream, out _, null, leaveOpen: false))
+        using (var reader = Csv.ReadFromStream(stream, null, leaveOpen: false))
         {
             while (reader.MoveNext()) { }
         }

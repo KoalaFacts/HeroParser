@@ -100,7 +100,7 @@ public class CoveragePushTests21
     public void CsvColumn_BytePath_Unquote_NoQuotes()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("unquoted\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         var col = reader.Current[0];
         var unq = col.Unquote();
@@ -123,7 +123,7 @@ public class CoveragePushTests21
     public void CsvColumn_BytePath_Unquote_WithQuote()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("\"quoted\"\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         var col = reader.Current[0];
         var unq = col.Unquote((byte)'"');
@@ -144,7 +144,7 @@ public class CoveragePushTests21
     public void CsvColumn_BytePath_Equals_NullOther_False()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("Hello\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.False(reader.Current[0].Equals(null));
     }
@@ -167,7 +167,7 @@ public class CoveragePushTests21
     {
         // Utf8Parser requires consumed == length; "123abc" is partial.
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("123abc\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.False(reader.Current[0].TryParseInt32(out _));
     }
@@ -192,7 +192,7 @@ public class CoveragePushTests21
     public void CsvRow_TryGetColumnSpan_BytePath_InRange()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b\n1,2\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.True(reader.MoveNext());
         var row = reader.Current;
@@ -217,7 +217,7 @@ public class CoveragePushTests21
     public void CsvRow_ColumnCount_BytePath()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b,c,d\n1,2,3,4\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.Equal(4, reader.Current.ColumnCount);
     }

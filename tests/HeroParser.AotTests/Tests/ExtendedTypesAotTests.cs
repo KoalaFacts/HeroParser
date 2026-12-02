@@ -87,7 +87,7 @@ public static class ExtendedTypesAotTests
 
         using var ms = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         var byteParsed = new List<ExtendedTabularAotRecord>();
-        using (var byteReader = Csv.Read<ExtendedTabularAotRecord>().FromStream(ms, out _))
+        using (var byteReader = Csv.Read<ExtendedTabularAotRecord>().FromStream(ms))
         {
             while (byteReader.MoveNext())
             {

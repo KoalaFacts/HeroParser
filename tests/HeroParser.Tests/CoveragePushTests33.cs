@@ -318,7 +318,7 @@ public class CoveragePushTests33
             .SkipRows(0)
             .WithProgress(new Progress<global::HeroParser.SeparatedValues.Reading.Records.CsvProgress>(_ => { }))
             .WithValidationMode(ValidationMode.Lenient)
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.True(n >= 2);
@@ -336,7 +336,7 @@ public class CoveragePushTests33
         {
             using var reader = Csv.Read<CoveragePerson>()
                 .WithoutHeader()
-                .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+                .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
             foreach (var _ in reader) { }
         });
     }
@@ -348,7 +348,7 @@ public class CoveragePushTests33
         string csv = "Name,Age\nAlice,30\n";
         using var reader = Csv.Read<CoveragePerson>()
             .WithCulture("en-US")
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Single([n]);

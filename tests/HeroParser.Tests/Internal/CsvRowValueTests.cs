@@ -23,7 +23,7 @@ public class CsvRowValueTests
         foreach (bool simd in new[] { false, true })
         {
             var options = new CsvReadOptions { Quote = quote, EscapeCharacter = escape, EnableQuotedFields = quotes, UseSimdIfAvailable = simd };
-            using var bytes = Csv.ReadFromText(raw + "\n", out _, options);
+            using var bytes = Csv.ReadFromByteSpan(Encoding.UTF8.GetBytes(raw + "\n"), options);
             Assert.True(bytes.MoveNext());
             var byteClone = bytes.Current.Clone();
             Assert.Equal(raw, bytes.Current[0].ToString());
@@ -87,7 +87,7 @@ public class CsvRowValueTests
         Assert.True(chars.MoveNext());
         Assert.Equal("  abc  ", chars.Current.GetValueString(0));
         Assert.Equal("42", chars.Current.GetValueString(1));
-        using var bytes = Csv.ReadFromText("'  abc  ',  42  \n", out _, options);
+        using var bytes = Csv.ReadFromByteSpan(Encoding.UTF8.GetBytes("'  abc  ',  42  \n"), options);
         Assert.True(bytes.MoveNext());
         Assert.Equal("  abc  ", bytes.Current.GetValueString(0));
         Assert.Equal("42", bytes.Current.GetValueString(1));

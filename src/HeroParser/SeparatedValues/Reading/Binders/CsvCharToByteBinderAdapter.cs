@@ -15,9 +15,9 @@ namespace HeroParser.SeparatedValues.Reading.Binders;
 /// <remarks>
 /// <para>
 /// This adapter enables backward compatibility for char-based APIs while
-/// using the optimized byte binder internally. For high-performance scenarios,
-/// use byte-based APIs directly (<c>FromFile</c>, <c>FromStream</c>, or <c>FromText</c>
-/// with the <c>out byte[]</c> overload).
+/// using the optimized byte binder internally. For high-performance zero-copy scenarios,
+/// use UTF-8 byte APIs (<see cref="Csv.ReadFromByteSpan"/>, <c>FromUtf8Span</c>,
+/// <c>FromFile</c>, or <c>FromStream</c>).
 /// </para>
 /// <para>
 /// This adapter exists for backward compatibility with existing char-based code.

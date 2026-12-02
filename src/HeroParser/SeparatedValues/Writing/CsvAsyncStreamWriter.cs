@@ -132,7 +132,7 @@ public sealed class CsvAsyncStreamWriter : IAsyncDisposable
         // Note: byteBuffer doesn't need clearing as it's overwritten during encoding
         charBufferPosition = 0;
         isFirstFieldInRow = true;
-        haveWrittenPreamble = this.encoding.Preamble.IsEmpty;
+        haveWrittenPreamble = this.encoding.Preamble.IsEmpty || (stream.CanSeek && stream.Position > 0);
         totalCharsWritten = 0;
         currentRowColumnCount = 0;
     }

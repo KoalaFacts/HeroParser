@@ -382,4 +382,121 @@ public sealed class V3Phase2Tests
         Assert.Equal(2, customExcelBack.Count);
         Assert.Equal(42.50m, customExcelBack[0].Amount);
     }
+
+    public sealed class FixedWidthHeaderRecord
+    {
+        [PositionalMap(Start = 0, Length = 5, Alignment = FieldAlignment.Right, PadChar = '0')]
+        public int Id { get; set; }
+
+        [PositionalMap(Start = 5, Length = 8)]
+        public string Name { get; set; } = "";
+    }
+
+    [Fact]
+    public async Task FixedWidth_WriteGeneric_WithHeader_WritesHeaderRowSyncAndAsync()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        FixedWidthHeaderRecord[] records =
+        [
+            new() { Id = 1, Name = "Alice" },
+            new() { Id = 2, Name = "Bob" }
+        ];
+
+        // 1. Sync ToText with WithHeader()
+        string withHeaderText = FixedWidth.Write<FixedWidthHeaderRecord>()
+            .WithHeader()
+            .ToText(records);
+        string[] lines = withHeaderText.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+        Assert.Equal(3, lines.Length);
+        Assert.Equal("000IdName    ", lines[0]);
+        Assert.Equal("00001Alice   ", lines[1]);
+        Assert.Equal("00002Bob     ", lines[2]);
+
+        // 2. Default / WithoutHeader() omits header
+        string withoutHeaderText = FixedWidth.Write<FixedWidthHeaderRecord>()
+            .WithoutHeader()
+            .ToText(records);
+        Assert.Equal("00001Alice   \r\n00002Bob     \r\n", withoutHeaderText);
+
+        // 3. Async ToTextAsync(IAsyncEnumerable<T>) with WithHeader()
+        static async IAsyncEnumerable<FixedWidthHeaderRecord> StreamRecordsAsync(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            yield return new FixedWidthHeaderRecord { Id = 1, Name = "Alice" };
+            yield return new FixedWidthHeaderRecord { Id = 2, Name = "Bob" };
+        }
+
+        string asyncText = await FixedWidth.Write<FixedWidthHeaderRecord>()
+            .WithHeader()
+            .ToTextAsync(StreamRecordsAsync(ct), ct);
+        Assert.Equal(withHeaderText, asyncText);
+
+        // 4. Async ToStreamAsync(Stream, IEnumerable<T>) with WithHeader()
+        using var ms = new MemoryStream();
+        await FixedWidth.Write<FixedWidthHeaderRecord>()
+            .WithHeader()
+            .ToStreamAsync(ms, records, leaveOpen: true, cancellationToken: ct);
+        ms.Position = 0;
+        using var reader = new StreamReader(ms, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+        Assert.Equal(withHeaderText, await reader.ReadToEndAsync(ct));
+
+        // 5. Header row does not count against WithMaxRows
+        string oneRowText = FixedWidth.Write<FixedWidthHeaderRecord>()
+            .WithHeader()
+            .WithMaxRows(1)
+            .ToText([records[0]]);
+        Assert.Equal("000IdName    \r\n00001Alice   \r\n", oneRowText);
+
+        // 6. Empty sequence still writes the header row when WithHeader() is set
+        string emptyHeaderText = FixedWidth.Write<FixedWidthHeaderRecord>()
+            .WithHeader()
+            .ToText([]);
+        Assert.Equal("000IdName    \r\n", emptyHeaderText);
+    }
+
+    [Fact]
+    public async Task CsvAsyncStreamWriter_AppendToExistingStream_DoesNotWriteDuplicateBom()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        Phase2Record[] batch1 = [new() { Id = 1, Name = "Alpha", Amount = 12.50m }];
+        Phase2Record[] batch2 = [new() { Id = 2, Name = "Beta", Amount = 34.75m }];
+
+        using var ms = new MemoryStream();
+        await Csv.Write<Phase2Record>()
+            .WithEncoding(Encoding.UTF8)
+            .ToStreamAsync(ms, batch1, leaveOpen: true, cancellationToken: ct);
+
+        long afterBatch1Pos = ms.Position;
+        Assert.True(afterBatch1Pos > 0);
+
+        await Csv.Write<Phase2Record>()
+            .WithEncoding(Encoding.UTF8)
+            .WithoutHeader()
+            .ToStreamAsync(ms, batch2, leaveOpen: true, cancellationToken: ct);
+
+        byte[] bytes = ms.ToArray();
+        byte[] bom = [0xEF, 0xBB, 0xBF];
+        Assert.True(bytes.AsSpan().StartsWith(bom));
+        Assert.Equal(-1, bytes.AsSpan(bom.Length).IndexOf(bom));
+
+        ms.Position = 0;
+        using var streamReader = new StreamReader(ms, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+        string combinedCsv = await streamReader.ReadToEndAsync(ct);
+        List<Phase2Record> rows =
+        [
+            .. Csv.Read<Phase2Record>()
+                .Map(r => r.Id)
+                .Map(r => r.Name)
+                .Map(r => r.Amount)
+                .FromText(combinedCsv)
+        ];
+
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(1, rows[0].Id);
+        Assert.Equal("Alpha", rows[0].Name);
+        Assert.Equal(2, rows[1].Id);
+        Assert.Equal("Beta", rows[1].Name);
+    }
 }

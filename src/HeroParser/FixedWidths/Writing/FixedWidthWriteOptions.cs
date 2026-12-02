@@ -89,7 +89,7 @@ public enum OverflowBehavior
 public sealed record FixedWidthWriteOptions
 {
     /// <summary>
-    /// Gets or sets a value indicating whether to write a header row using column names when exporting from an <see cref="System.Data.IDataReader"/>.
+    /// Gets or sets a value indicating whether to write a header row using field or column names.
     /// Default is <see langword="false"/>.
     /// </summary>
     public bool WriteHeader { get; init; } = false;

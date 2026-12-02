@@ -72,12 +72,13 @@ public sealed class ExcelAllSheetsBuilder<T> where T : new()
     /// Reads all sheets from a stream containing .xlsx data.
     /// </summary>
     /// <param name="stream">A seekable stream containing .xlsx data.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after reading.</param>
     /// <returns>A dictionary mapping sheet names to lists of deserialized records.</returns>
-    public Dictionary<string, List<T>> FromStream(Stream stream)
+    public Dictionary<string, List<T>> FromStream(Stream stream, bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        using var xlsxReader = new XlsxReader(stream);
+        using var xlsxReader = new XlsxReader(stream, leaveOpen);
         var results = new Dictionary<string, List<T>>(StringComparer.Ordinal);
 
         foreach (var sheet in xlsxReader.Workbook.Sheets)

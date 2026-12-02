@@ -134,7 +134,7 @@ public sealed partial class StreamingAndPipeCleanupRegressionTests
             var pipe = new ThrowOnAdvancePipeReader(twoValidRows);
             var ex = await Assert.ThrowsAsync<JsonlException>(async () =>
             {
-                await foreach (SamplePerson _ in Jsonl.Read<SamplePerson>().WithMaxRowCount(1).FromPipeReaderAsync(pipe, ct))
+                await foreach (SamplePerson _ in Jsonl.Read<SamplePerson>().WithMaxRows(1).FromPipeReaderAsync(pipe, ct))
                 {
                 }
             }).WaitAsync(TimeSpan.FromSeconds(5), ct);

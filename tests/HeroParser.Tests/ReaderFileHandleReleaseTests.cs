@@ -70,7 +70,7 @@ public sealed class ReaderFileHandleReleaseTests : IDisposable
     {
         string path = CreateHtbFile();
 
-        Assert.Throws<HtbException>(() => HtbApi.Read<Row>().WithMaxRowCount(0).FromFile(path).ToList());
+        Assert.Throws<HtbException>(() => HtbApi.Read<Row>().WithMaxRows(0).FromFile(path).ToList());
 
         AssertNoOpenHandle(path);
     }
@@ -109,7 +109,7 @@ public sealed class ReaderFileHandleReleaseTests : IDisposable
 
         await Assert.ThrowsAsync<HtbException>(async () =>
         {
-            await foreach (var _ in HtbApi.Read<Row>().WithMaxRowCount(-1).FromStreamAsync(stream, leaveOpen: true, TestContext.Current.CancellationToken))
+            await foreach (var _ in HtbApi.Read<Row>().WithMaxRows(-1).FromStreamAsync(stream, leaveOpen: true, TestContext.Current.CancellationToken))
             {
             }
         });
@@ -124,7 +124,7 @@ public sealed class ReaderFileHandleReleaseTests : IDisposable
 
         await Assert.ThrowsAsync<HtbException>(async () =>
         {
-            await foreach (var _ in HtbApi.Read<Row>().WithMaxRowCount(0).FromStreamAsync(stream, leaveOpen: false, TestContext.Current.CancellationToken))
+            await foreach (var _ in HtbApi.Read<Row>().WithMaxRows(0).FromStreamAsync(stream, leaveOpen: false, TestContext.Current.CancellationToken))
             {
             }
         });
@@ -137,7 +137,7 @@ public sealed class ReaderFileHandleReleaseTests : IDisposable
     {
         string path = CreateTempFile("{\"Id\":1,\"Name\":\"a\"}\n"u8.ToArray());
 
-        Assert.Throws<JsonlException>(() => Jsonl.Read<Row>().WithMaxRowCount(0).FromFile(path));
+        Assert.Throws<JsonlException>(() => Jsonl.Read<Row>().WithMaxRows(0).FromFile(path));
 
         AssertNoOpenHandle(path);
     }

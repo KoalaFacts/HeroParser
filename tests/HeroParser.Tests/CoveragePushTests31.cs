@@ -23,7 +23,7 @@ public class CoveragePushTests31
             .LineBased()
             .WithDefaultPadChar(' ')
             .WithDefaultAlignment(FieldAlignment.Left)
-            .WithMaxRecords(1000)
+            .WithMaxRows(1000)
             .TrackLineNumbers()
             .SkipEmptyLines()
             .AllowShortRows()

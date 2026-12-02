@@ -275,7 +275,7 @@ public sealed class CsvWriterBuilder<T>
     /// </summary>
     /// <param name="maxRows">The maximum number of rows, or null for unlimited.</param>
     /// <returns>This builder for method chaining.</returns>
-    public CsvWriterBuilder<T> WithMaxRowCount(int? maxRows)
+    public CsvWriterBuilder<T> WithMaxRows(int? maxRows)
     {
         maxRowCount = maxRows;
         cachedOptions = null;
@@ -516,39 +516,12 @@ public sealed class CsvWriterBuilder<T>
     }
 
     /// <summary>
-    /// Asynchronously writes records to a file.
+    /// Asynchronously writes records to a file using non-blocking async I/O.
     /// </summary>
     /// <param name="path">The file path to write to.</param>
     /// <param name="records">The records to write.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     public async ValueTask ToFileAsync(string path, IAsyncEnumerable<T> records, CancellationToken cancellationToken = default)
-    {
-        ArgumentException.ThrowIfNullOrEmpty(path);
-        ArgumentNullException.ThrowIfNull(records);
-
-        var options = GetOptions();
-        cancellationToken.ThrowIfCancellationRequested();
-        var fileStream = new CompressedFile(path).OpenWrite(
-            bufferSize: 4096,
-            FileOptions.Asynchronous);
-        await using var fileStreamDisposal = fileStream.ConfigureAwait(false);
-
-        var streamWriter = new StreamWriter(fileStream, encoding);
-        await using var streamWriterDisposal = streamWriter.ConfigureAwait(false);
-        var writer = new CsvStreamWriter(streamWriter, options, leaveOpen: true);
-        await using var writerDisposal = writer.ConfigureAwait(false);
-        var recordWriter = GetRecordWriter(options);
-        await recordWriter.WriteRecordsAsync(writer, records, writeHeader, cancellationToken).ConfigureAwait(false);
-        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Asynchronously writes an <see cref="IEnumerable{T}"/> sequence of records to a file.
-    /// </summary>
-    /// <param name="path">The file path to write to.</param>
-    /// <param name="records">The records to write.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    public async ValueTask ToFileFromEnumerableAsync(string path, IEnumerable<T> records, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(records);
@@ -568,7 +541,32 @@ public sealed class CsvWriterBuilder<T>
     }
 
     /// <summary>
-    /// Asynchronously writes records to a stream.
+    /// Asynchronously writes an <see cref="IEnumerable{T}"/> sequence of records to a file using non-blocking async I/O.
+    /// </summary>
+    /// <param name="path">The file path to write to.</param>
+    /// <param name="records">The records to write.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    public async ValueTask ToFileAsync(string path, IEnumerable<T> records, CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        ArgumentNullException.ThrowIfNull(records);
+
+        var options = GetOptions();
+        cancellationToken.ThrowIfCancellationRequested();
+        var fileStream = new CompressedFile(path).OpenWrite(
+            bufferSize: 4096,
+            FileOptions.Asynchronous);
+        await using var fileStreamDisposal = fileStream.ConfigureAwait(false);
+
+        var writer = new CsvAsyncStreamWriter(fileStream, options, encoding, leaveOpen: true);
+        await using var writerDisposal = writer.ConfigureAwait(false);
+        var recordWriter = GetRecordWriter(options);
+        await recordWriter.WriteRecordsAsync(writer, records, writeHeader && options.WriteHeader, cancellationToken).ConfigureAwait(false);
+        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Asynchronously writes records to a stream using non-blocking async I/O.
     /// </summary>
     /// <param name="stream">The stream to write to.</param>
     /// <param name="records">The records to write.</param>
@@ -580,12 +578,10 @@ public sealed class CsvWriterBuilder<T>
         ArgumentNullException.ThrowIfNull(records);
 
         var options = GetOptions();
-        var streamWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
-        await using var streamWriterDisposal = streamWriter.ConfigureAwait(false);
-        var writer = new CsvStreamWriter(streamWriter, options, leaveOpen: true);
+        var writer = new CsvAsyncStreamWriter(stream, options, encoding, leaveOpen);
         await using var writerDisposal = writer.ConfigureAwait(false);
         var recordWriter = GetRecordWriter(options);
-        await recordWriter.WriteRecordsAsync(writer, records, writeHeader, cancellationToken).ConfigureAwait(false);
+        await recordWriter.WriteRecordsAsync(writer, records, writeHeader && options.WriteHeader, cancellationToken).ConfigureAwait(false);
         await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -596,22 +592,7 @@ public sealed class CsvWriterBuilder<T>
     /// <param name="records">The records to write.</param>
     /// <param name="leaveOpen">When true, leaves the stream open after writing.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    public ValueTask ToStreamFromEnumerableAsync(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
-        => ToStreamAsyncStreaming(stream, records, leaveOpen, cancellationToken);
-
-    /// <summary>
-    /// Asynchronously writes records directly to a stream using the streaming async writer.
-    /// </summary>
-    /// <param name="stream">The stream to write to.</param>
-    /// <param name="records">The records to write.</param>
-    /// <param name="leaveOpen">When true, leaves the stream open after writing.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A ValueTask representing the asynchronous write operation.</returns>
-    /// <remarks>
-    /// This method uses <see cref="CsvAsyncStreamWriter"/> for truly non-blocking I/O.
-    /// Prefer this over <see cref="ToStreamAsync(Stream, IAsyncEnumerable{T}, bool, CancellationToken)"/> for large datasets or when streaming is critical.
-    /// </remarks>
-    public async ValueTask ToStreamAsyncStreaming(Stream stream, IAsyncEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
+    public async ValueTask ToStreamAsync(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
@@ -620,32 +601,6 @@ public sealed class CsvWriterBuilder<T>
         var writer = new CsvAsyncStreamWriter(stream, options, encoding, leaveOpen);
         await using var writerDisposal = writer.ConfigureAwait(false);
         var recordWriter = GetRecordWriter(options);
-
-        // Use the proper async method with compiled accessors (no reflection)
-        await recordWriter.WriteRecordsAsync(writer, records, writeHeader && options.WriteHeader, cancellationToken).ConfigureAwait(false);
-        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Writes records to a stream asynchronously using the true async writer (IEnumerable overload).
-    /// Avoids IAsyncEnumerable overhead for in-memory collections.
-    /// </summary>
-    /// <param name="stream">The stream to write to.</param>
-    /// <param name="records">The records to write.</param>
-    /// <param name="leaveOpen">When true, leaves the stream open after writing.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A ValueTask representing the asynchronous write operation.</returns>
-    public async ValueTask ToStreamAsyncStreaming(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(stream);
-        ArgumentNullException.ThrowIfNull(records);
-
-        var options = GetOptions();
-        var writer = new CsvAsyncStreamWriter(stream, options, encoding, leaveOpen);
-        await using var writerDisposal = writer.ConfigureAwait(false);
-        var recordWriter = GetRecordWriter(options);
-
-        // Use the proper async method with compiled accessors (no reflection)
         await recordWriter.WriteRecordsAsync(writer, records, writeHeader && options.WriteHeader, cancellationToken).ConfigureAwait(false);
         await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
     }

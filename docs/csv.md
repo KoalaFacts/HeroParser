@@ -935,7 +935,7 @@ await writer.FlushAsync();
 await Csv.Write<Person>()
     .WithDelimiter(',')
     .WithHeader()
-    .ToStreamAsyncStreaming(stream, records);
+    .ToStreamAsync(stream, records);
 ```
 
 The async writer uses sync fast paths when data fits in the buffer, avoiding async overhead for small writes while supporting true non-blocking I/O for large datasets.

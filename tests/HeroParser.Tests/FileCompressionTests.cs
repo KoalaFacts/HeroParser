@@ -838,7 +838,7 @@ public partial class FileCompressionTests
 
             var noBomUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             Jsonl.WriteToFile(jsonlSync, Array.Empty<CompressionPerson>());
-            await Jsonl.WriteEnumerableToFileAsync(jsonlAsync, Array.Empty<CompressionPerson>(), cancellationToken: ct);
+            await Jsonl.WriteToFileAsync(jsonlAsync, Array.Empty<CompressionPerson>(), cancellationToken: ct);
             Csv.WriteToFile(csvSync, Array.Empty<CompressionPerson>(), new CsvWriteOptions { WriteHeader = false }, noBomUtf8);
             await Csv.WriteToFileAsync(csvAsync, Array.Empty<CompressionPerson>(), new CsvWriteOptions { WriteHeader = false }, noBomUtf8, cancellationToken: ct);
 

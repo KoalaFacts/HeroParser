@@ -160,7 +160,7 @@ public class CoveragePushTests26
             }
         }
         using var ms = new MemoryStream();
-        await Csv.Write<CoveragePerson>().ToStreamAsyncStreaming(ms, Source(), cancellationToken: TestContext.Current.CancellationToken);
+        await Csv.Write<CoveragePerson>().ToStreamAsync(ms, Source(), cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 
@@ -170,7 +170,7 @@ public class CoveragePushTests26
     {
         var rows = Enumerable.Range(0, 50).Select(i => new CoveragePerson { Name = $"P{i}", Age = i });
         using var ms = new MemoryStream();
-        await Csv.Write<CoveragePerson>().ToStreamAsyncStreaming(ms, rows, cancellationToken: TestContext.Current.CancellationToken);
+        await Csv.Write<CoveragePerson>().ToStreamAsync(ms, rows, cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 
@@ -396,7 +396,7 @@ public class CoveragePushTests26
             .WithNullValue("NULL")
             .WithDateTimeFormat("o")
             .WithNumberFormat("F2")
-            .WithMaxRowCount(1000)
+            .WithMaxRows(1000)
             .WithMaxOutputSize(1_000_000)
             .WithMaxFieldSize(1000)
             .WithMaxColumnCount(100)

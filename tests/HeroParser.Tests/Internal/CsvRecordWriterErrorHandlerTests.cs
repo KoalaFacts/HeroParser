@@ -140,7 +140,7 @@ public class CsvRecordWriterErrorHandlerTests
                 skipped++;
                 return SerializeErrorAction.SkipRow;
             })
-            .ToStreamAsyncStreaming(ms, records, leaveOpen: true,
+            .ToStreamAsync(ms, records, leaveOpen: true,
                 cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(skipped >= 1);
     }

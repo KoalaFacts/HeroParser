@@ -368,7 +368,7 @@ public class CoveragePushTests
     public void CsvWrite_MaxRowCount_StopsAtLimit()
     {
         var rows = Enumerable.Range(0, 10).Select(i => new CoveragePerson { Name = $"P{i}", Age = i });
-        Assert.Throws<CsvException>(() => Csv.Write<CoveragePerson>().WithMaxRowCount(3).ToText(rows));
+        Assert.Throws<CsvException>(() => Csv.Write<CoveragePerson>().WithMaxRows(3).ToText(rows));
     }
 
     [Fact]

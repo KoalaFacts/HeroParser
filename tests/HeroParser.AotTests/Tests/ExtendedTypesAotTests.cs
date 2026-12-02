@@ -158,7 +158,7 @@ public static class ExtendedTypesAotTests
             }
         ];
 
-        string serialized = Jsonl.SerializeRecords(bigIntRecords, options: null, ExtendedJsonlBigIntegerAotContext.Default.ExtendedJsonlBigIntegerAotRecord);
+        string serialized = Jsonl.WriteToText(bigIntRecords, ExtendedJsonlBigIntegerAotContext.Default.ExtendedJsonlBigIntegerAotRecord, options: null);
         if (serialized.Contains("IsPowerOfTwo", StringComparison.Ordinal))
             throw new Exception($"BigIntegerJsonConverter was not applied during AOT serialization: {serialized}");
 

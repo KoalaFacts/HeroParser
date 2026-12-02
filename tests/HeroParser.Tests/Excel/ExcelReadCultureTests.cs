@@ -139,7 +139,7 @@ public class ExcelReadCultureTests
 
         var records = new List<SimpleProduct>();
         await foreach (var record in HeroParser.Excel.Read<SimpleProduct>().WithCulture("de-DE")
-            .FromStreamAsync(xlsx, TestContext.Current.CancellationToken))
+            .FromStreamAsync(xlsx, cancellationToken: TestContext.Current.CancellationToken))
         {
             records.Add(record);
         }

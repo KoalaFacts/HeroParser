@@ -84,7 +84,7 @@ await foreach (Product p in Htb.Read<Product>().FromFileAsync("data.htb"))
 
 ```csharp
 var products = Htb.Read<Product>()
-    .WithMaxRowCount(5_000_000)      // Max row limit (default: 1,000,000)
+    .WithMaxRows(5_000_000)          // Max row limit (default: 1,000,000)
     .SkipRows(100)                    // Skip first 100 data records
     .WithValidationMode(ValidationMode.Strict)
     .WithProgress(new Progress<HtbProgress>(p =>
@@ -194,7 +194,7 @@ await Htb.Write<Product>().ToFileAsync("out.htb", products);
 
 ```csharp
 Htb.Write<Product>()
-    .WithMaxRowCount(10_000_000)       // Set row count limit
+    .WithMaxRows(10_000_000)          // Set row count limit
     .WithMaxOutputSize(500 * 1024 * 1024) // 500 MB output cap (DoS guard)
     .WithProgress(new Progress<HtbWriteProgress>(p =>
         Console.WriteLine($"Written {p.RecordsWritten} records / {p.BytesWritten} bytes")))

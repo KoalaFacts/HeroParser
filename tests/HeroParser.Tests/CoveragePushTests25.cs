@@ -68,7 +68,7 @@ public class CoveragePushTests25
         Assert.Throws<FixedWidthException>(() =>
         {
             FixedWidth.Read<FixedAllTypes>()
-                .WithMaxRecords(5)
+                .WithMaxRows(5)
                 .FromText(sb.ToString())
                 .ToList();
         });

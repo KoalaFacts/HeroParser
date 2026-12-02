@@ -12,16 +12,18 @@ public static partial class Excel
     /// <param name="sheetName">Optional sheet name. When null, the first sheet is read.</param>
     /// <param name="hasHeaderRow">Whether the first row contains column headers. Default: true.</param>
     /// <param name="skipRows">Number of rows to skip before reading headers/data. Default: 0.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after the reader is disposed.</param>
     /// <returns>A data reader that exposes all cell values as strings.</returns>
     public static ExcelDataReader CreateDataReader(
         Stream stream,
         string? sheetName = null,
         bool hasHeaderRow = true,
-        int skipRows = 0)
+        int skipRows = 0,
+        bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        var xlsxReader = new XlsxReader(stream);
+        var xlsxReader = new XlsxReader(stream, leaveOpen);
         try
         {
             var sheet = sheetName is not null
@@ -44,16 +46,18 @@ public static partial class Excel
     /// <param name="stream">A seekable stream containing .xlsx data.</param>
     /// <param name="options">Options controlling how the data reader exposes data.</param>
     /// <param name="sheetName">Optional sheet name. When null, the first sheet is read.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after the reader is disposed.</param>
     /// <returns>A data reader that exposes all cell values as strings.</returns>
     public static ExcelDataReader CreateDataReader(
         Stream stream,
         ExcelDataReaderOptions options,
-        string? sheetName = null)
+        string? sheetName = null,
+        bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(options);
 
-        var xlsxReader = new XlsxReader(stream);
+        var xlsxReader = new XlsxReader(stream, leaveOpen);
         try
         {
             var sheet = sheetName is not null
@@ -89,7 +93,7 @@ public static partial class Excel
         var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         try
         {
-            return CreateDataReader(stream, sheetName, hasHeaderRow, skipRows);
+            return CreateDataReader(stream, sheetName, hasHeaderRow, skipRows, leaveOpen: false);
         }
         catch
         {
@@ -116,7 +120,7 @@ public static partial class Excel
         var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         try
         {
-            return CreateDataReader(stream, options, sheetName);
+            return CreateDataReader(stream, options, sheetName, leaveOpen: false);
         }
         catch
         {

@@ -28,7 +28,7 @@ public class CoveragePushTests27
             .WithTimeOnlyFormat("HHmmss")
             .WithNumberFormat("F2")
             .WithEncoding(Encoding.UTF8)
-            .WithMaxRowCount(1000)
+            .WithMaxRows(1000)
             .WithMaxOutputSize(1_000_000)
             .TruncateOnOverflow()
             .WithValidationMode(ValidationMode.Lenient)
@@ -296,7 +296,7 @@ public class CoveragePushTests27
             }
         }
         using var ms = new MemoryStream();
-        await global::HeroParser.Excel.Write<CoveragePerson>().ToStreamAsync(ms, Source(), ct: TestContext.Current.CancellationToken);
+        await global::HeroParser.Excel.Write<CoveragePerson>().ToStreamAsync(ms, Source(), cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 

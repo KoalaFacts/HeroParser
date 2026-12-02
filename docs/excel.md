@@ -459,7 +459,7 @@ byte[] bytes = Excel.Write<OrderRecord>()
 // return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "orders.xlsx");
 
 // Convenience method
-byte[] bytes = Excel.SerializeRecords(orders, sheetName: "Orders");
+byte[] bytes = Excel.WriteToBytes(orders, sheetName: "Orders");
 ```
 
 ### Async Writing
@@ -475,13 +475,13 @@ byte[] bytes = await Excel.Write<OrderRecord>().ToBytesAsync(orders, ct);
 
 // Write IAsyncEnumerable (materializes the sequence first, then writes)
 await Excel.Write<OrderRecord>().ToFileAsync("orders.xlsx", asyncOrders, ct);
-await Excel.Write<OrderRecord>().ToStreamAsync(stream, asyncOrders, ct: ct);
+await Excel.Write<OrderRecord>().ToStreamAsync(stream, asyncOrders, cancellationToken: ct);
 byte[] bytes = await Excel.Write<OrderRecord>().ToBytesAsync(asyncOrders, ct);
 
 // Async convenience methods
 await Excel.WriteToFileAsync("orders.xlsx", orders);
 await Excel.WriteToStreamAsync(stream, orders);
-byte[] bytes = await Excel.SerializeRecordsAsync(orders);
+byte[] bytes = await Excel.WriteToBytesAsync(orders);
 ```
 
 > Note: `IAsyncEnumerable` overloads buffer the entire sequence in memory before writing, because the OOXML format cannot be written incrementally.
@@ -575,7 +575,7 @@ Excel.Write<OrderRecord>()
     .WithDateOnlyFormat("yyyy-MM-dd")          // string format (stored as shared string)
     .WithTimeOnlyFormat("HH:mm:ss")            // string format for TimeOnly
     .WithNumberFormat("N2")                    // numeric format string
-    .WithMaxRowCount(50_000)                   // stop after N data rows
+    .WithMaxRows(50_000)                      // stop after N data rows
     .WithValidationMode(ValidationMode.Strict) // enforce [Validate] attributes
     .ToFile("orders.xlsx", orders);
 ```

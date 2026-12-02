@@ -12,7 +12,7 @@ namespace HeroParser;
 /// <para>
 /// <strong>Writing:</strong> Use <c>Excel.Write&lt;T&gt;()</c> for a fluent single-sheet writer,
 /// <c>Excel.WriteMultiSheet()</c> for a fluent multi-sheet writer, or the static convenience
-/// methods <c>Excel.WriteToFile</c>, <c>Excel.WriteToStream</c>, and <c>Excel.SerializeRecords</c>
+/// methods <c>Excel.WriteToFile</c>, <c>Excel.WriteToStream</c>, and <c>Excel.WriteToBytes</c>
 /// for one-liner writes with default options.
 /// </para>
 /// </remarks>

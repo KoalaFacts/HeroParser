@@ -335,7 +335,7 @@ public class FixedWidthTypedPipeReaderBenchmarks
 
         long total = 0;
         await foreach (var record in FixedWidth.Read<TypedPipeRecord>()
-            .WithMaxRecords(Rows + 100)
+            .WithMaxRows(Rows + 100)
             .FromPipeReaderAsync(reader))
         {
             total += record.Id + record.Name.Length;
@@ -352,7 +352,7 @@ public class FixedWidthTypedPipeReaderBenchmarks
 
         long total = 0;
         await foreach (var record in FixedWidth.Read<TypedPipeMappedRecord>()
-            .WithMaxRecords(Rows + 100)
+            .WithMaxRows(Rows + 100)
             .WithMap(map)
             .FromPipeReaderAsync(reader))
         {

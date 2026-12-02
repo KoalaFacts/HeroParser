@@ -269,8 +269,8 @@ public class WriteValidationRunnerTests
             CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("de-DE");
 
             // Invariant writer culture: "2.75" is in range even though de-DE would read 275.
-            Assert.NotEmpty(HeroParser.Excel.SerializeRecords(Rows("2.75")));
-            var ex = Assert.Throws<ValidationException>(() => HeroParser.Excel.SerializeRecords(Rows("250.5")));
+            Assert.NotEmpty(HeroParser.Excel.WriteToBytes(Rows("2.75")));
+            var ex = Assert.Throws<ValidationException>(() => HeroParser.Excel.WriteToBytes(Rows("250.5")));
             Assert.Equal("Range", Assert.Single(ex.Errors).Rule);
         }
         finally

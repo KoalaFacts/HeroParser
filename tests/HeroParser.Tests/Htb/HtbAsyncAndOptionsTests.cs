@@ -211,13 +211,13 @@ public class HtbAsyncAndOptionsTests : IDisposable
 
     [Fact]
     public async Task MaxRowCount_BeyondTheFile_ReadsEverything()
-        => Assert.Equal(3, (await ReadAsync(await WriteAsync(Sample(3)), b => b.WithMaxRowCount(100))).Count);
+        => Assert.Equal(3, (await ReadAsync(await WriteAsync(Sample(3)), b => b.WithMaxRows(100))).Count);
 
     [Fact]
     public async Task MaxRowCount_BelowTheFilesRowCount_IsRejected()
     {
         byte[] bytes = await WriteAsync(Sample(5));
-        var ex = await Assert.ThrowsAsync<HtbException>(() => ReadAsync(bytes, b => b.WithMaxRowCount(2)));
+        var ex = await Assert.ThrowsAsync<HtbException>(() => ReadAsync(bytes, b => b.WithMaxRows(2)));
         Assert.Equal(HtbErrorCode.LimitExceeded, ex.ErrorCode);
     }
 
@@ -225,7 +225,7 @@ public class HtbAsyncAndOptionsTests : IDisposable
     public async Task MaxRowCount_NonPositive_IsRejected()
     {
         byte[] bytes = await WriteAsync(Sample(1));
-        await Assert.ThrowsAsync<HtbException>(() => ReadAsync(bytes, b => b.WithMaxRowCount(0)));
+        await Assert.ThrowsAsync<HtbException>(() => ReadAsync(bytes, b => b.WithMaxRows(0)));
     }
 
     [Fact]
@@ -233,7 +233,7 @@ public class HtbAsyncAndOptionsTests : IDisposable
     {
         using var stream = new MemoryStream();
         var ex = await Assert.ThrowsAsync<HtbException>(
-            () => HtbApi.Write<Row>().WithMaxRowCount(2).ToStreamAsync(stream, Sample(5), leaveOpen: true, TestContext.Current.CancellationToken));
+            () => HtbApi.Write<Row>().WithMaxRows(2).ToStreamAsync(stream, Sample(5), leaveOpen: true, TestContext.Current.CancellationToken).AsTask());
         Assert.Equal(HtbErrorCode.LimitExceeded, ex.ErrorCode);
     }
 
@@ -242,7 +242,7 @@ public class HtbAsyncAndOptionsTests : IDisposable
     {
         using var stream = new MemoryStream();
         var ex = await Assert.ThrowsAsync<HtbException>(
-            () => HtbApi.Write<Row>().WithMaxOutputSize(64).ToStreamAsync(stream, Sample(50), leaveOpen: true, TestContext.Current.CancellationToken));
+            () => HtbApi.Write<Row>().WithMaxOutputSize(64).ToStreamAsync(stream, Sample(50), leaveOpen: true, TestContext.Current.CancellationToken).AsTask());
         Assert.Equal(HtbErrorCode.LimitExceeded, ex.ErrorCode);
     }
 
@@ -253,7 +253,7 @@ public class HtbAsyncAndOptionsTests : IDisposable
     {
         using var stream = new MemoryStream();
         await Assert.ThrowsAsync<HtbException>(
-            () => HtbApi.Write<Row>().WithMaxRowCount(limit).ToStreamAsync(stream, Sample(1), leaveOpen: true, TestContext.Current.CancellationToken));
+            () => HtbApi.Write<Row>().WithMaxRows(limit).ToStreamAsync(stream, Sample(1), leaveOpen: true, TestContext.Current.CancellationToken).AsTask());
     }
 
     [Fact]
@@ -261,7 +261,7 @@ public class HtbAsyncAndOptionsTests : IDisposable
     {
         using var stream = new MemoryStream();
         await Assert.ThrowsAsync<HtbException>(
-            () => HtbApi.Write<Row>().WithMaxOutputSize(0).ToStreamAsync(stream, Sample(1), leaveOpen: true, TestContext.Current.CancellationToken));
+            () => HtbApi.Write<Row>().WithMaxOutputSize(0).ToStreamAsync(stream, Sample(1), leaveOpen: true, TestContext.Current.CancellationToken).AsTask());
     }
 
     // ---- progress --------------------------------------------------------------
@@ -308,7 +308,7 @@ public class HtbAsyncAndOptionsTests : IDisposable
         await Assert.ThrowsAsync<HtbException>(
             () => HtbApi.Write<Row>()
                 .WithProgress(new SynchronousProgress<HtbWriteProgress>(_ => { }), intervalRows: 0)
-                .ToStreamAsync(stream, Sample(1), leaveOpen: true, TestContext.Current.CancellationToken));
+                .ToStreamAsync(stream, Sample(1), leaveOpen: true, TestContext.Current.CancellationToken).AsTask());
     }
 
     /// <summary>
@@ -524,7 +524,7 @@ public class HtbAsyncAndOptionsTests : IDisposable
         using var canceledCts = new CancellationTokenSource();
         canceledCts.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => HtbApi.Write<Row>().ToStreamAsync(stream, sample, leaveOpen: true, canceledCts.Token));
+            () => HtbApi.Write<Row>().ToStreamAsync(stream, sample, leaveOpen: true, canceledCts.Token).AsTask());
         await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
         {
             stream.Position = 0;

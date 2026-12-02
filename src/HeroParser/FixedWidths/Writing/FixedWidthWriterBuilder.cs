@@ -222,7 +222,7 @@ public sealed class FixedWidthWriterBuilder<T>
     /// </summary>
     /// <param name="maxRows">The maximum number of rows, or null for unlimited.</param>
     /// <returns>This builder for method chaining.</returns>
-    public FixedWidthWriterBuilder<T> WithMaxRowCount(int? maxRows)
+    public FixedWidthWriterBuilder<T> WithMaxRows(int? maxRows)
     {
         maxRowCount = maxRows;
         cachedOptions = null;
@@ -490,58 +490,6 @@ public sealed class FixedWidthWriterBuilder<T>
     /// <param name="leaveOpen">When true, leaves the stream open after writing.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     public async ValueTask ToStreamAsync(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(stream);
-        ArgumentNullException.ThrowIfNull(records);
-
-        var options = GetOptions();
-        var streamWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
-        await using var streamWriterDisposal = streamWriter.ConfigureAwait(false);
-        var writer = new FixedWidthStreamWriter(streamWriter, options, leaveOpen: true);
-        await using var writerDisposal = writer.ConfigureAwait(false);
-        var recordWriter = GetRecordWriter(options);
-        await recordWriter.WriteRecordsAsync(writer, records, cancellationToken).ConfigureAwait(false);
-        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Writes records to a stream asynchronously with streaming semantics.
-    /// </summary>
-    /// <param name="stream">The stream to write to.</param>
-    /// <param name="records">The async enumerable of records to write.</param>
-    /// <param name="leaveOpen">When true, leaves the stream open after writing.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A ValueTask representing the asynchronous write operation.</returns>
-    /// <remarks>
-    /// This method streams records directly to the output without buffering all records first.
-    /// Prefer this over <see cref="ToStreamAsync(Stream, IAsyncEnumerable{T}, bool, CancellationToken)"/>
-    /// when working with large datasets or when immediate streaming is critical.
-    /// </remarks>
-    public async ValueTask ToStreamAsyncStreaming(Stream stream, IAsyncEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(stream);
-        ArgumentNullException.ThrowIfNull(records);
-
-        var options = GetOptions();
-        var streamWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
-        await using var streamWriterDisposal = streamWriter.ConfigureAwait(false);
-        var writer = new FixedWidthStreamWriter(streamWriter, options, leaveOpen: true);
-        await using var writerDisposal = writer.ConfigureAwait(false);
-        var recordWriter = GetRecordWriter(options);
-        await recordWriter.WriteRecordsAsync(writer, records, cancellationToken).ConfigureAwait(false);
-        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// Writes records to a stream asynchronously with streaming semantics (IEnumerable overload).
-    /// Avoids IAsyncEnumerable overhead for in-memory collections.
-    /// </summary>
-    /// <param name="stream">The stream to write to.</param>
-    /// <param name="records">The records to write.</param>
-    /// <param name="leaveOpen">When true, leaves the stream open after writing.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A ValueTask representing the asynchronous write operation.</returns>
-    public async ValueTask ToStreamAsyncStreaming(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);

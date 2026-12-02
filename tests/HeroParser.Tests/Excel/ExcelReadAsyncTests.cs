@@ -20,7 +20,7 @@ public class ExcelReadAsyncTests
 
         var records = new List<SimpleProduct>();
         await foreach (var record in HeroParser.Excel.Read<SimpleProduct>()
-            .FromStreamAsync(xlsx, TestContext.Current.CancellationToken))
+            .FromStreamAsync(xlsx, cancellationToken: TestContext.Current.CancellationToken))
         {
             records.Add(record);
         }
@@ -90,7 +90,7 @@ public class ExcelReadAsyncTests
 
         var records = new List<SimpleProduct>();
         await foreach (var record in HeroParser.Excel.Read<SimpleProduct>()
-            .FromStreamAsync(xlsx, TestContext.Current.CancellationToken))
+            .FromStreamAsync(xlsx, cancellationToken: TestContext.Current.CancellationToken))
         {
             records.Add(record);
         }
@@ -107,7 +107,7 @@ public class ExcelReadAsyncTests
 
         var records = new List<SimpleProduct>();
         await foreach (var record in HeroParser.Excel.Read<SimpleProduct>()
-            .FromStreamAsync(xlsx, TestContext.Current.CancellationToken))
+            .FromStreamAsync(xlsx, cancellationToken: TestContext.Current.CancellationToken))
         {
             records.Add(record);
         }
@@ -128,7 +128,7 @@ public class ExcelReadAsyncTests
         var records = new List<SimpleProduct>();
         await foreach (var record in HeroParser.Excel.Read<SimpleProduct>()
             .WithMaxRows(2)
-            .FromStreamAsync(xlsx, TestContext.Current.CancellationToken))
+            .FromStreamAsync(xlsx, cancellationToken: TestContext.Current.CancellationToken))
         {
             records.Add(record);
         }
@@ -150,7 +150,7 @@ public class ExcelReadAsyncTests
         var records = new List<SimpleProduct>();
         await foreach (var record in HeroParser.Excel.Read<SimpleProduct>()
             .SkipRows(1)
-            .FromStreamAsync(xlsx, TestContext.Current.CancellationToken))
+            .FromStreamAsync(xlsx, cancellationToken: TestContext.Current.CancellationToken))
         {
             records.Add(record);
         }
@@ -178,7 +178,7 @@ public class ExcelReadAsyncTests
                 skippedRows.Add(ctx.Row);
                 return ExcelDeserializeErrorAction.SkipRecord;
             })
-            .FromStreamAsync(xlsx, TestContext.Current.CancellationToken))
+            .FromStreamAsync(xlsx, cancellationToken: TestContext.Current.CancellationToken))
         {
             records.Add(record);
         }
@@ -206,7 +206,7 @@ public class ExcelReadAsyncTests
         {
             await foreach (var record in HeroParser.Excel.Read<ValidatedTransaction>()
                 .WithValidationMode(ValidationMode.Strict)
-                .FromStreamAsync(xlsx, TestContext.Current.CancellationToken))
+                .FromStreamAsync(xlsx, cancellationToken: TestContext.Current.CancellationToken))
             {
                 iterated.Add(record);
             }
@@ -232,7 +232,7 @@ public class ExcelReadAsyncTests
         await Assert.ThrowsAsync<OperationCanceledException>(async () =>
         {
             await foreach (var record in HeroParser.Excel.Read<SimpleProduct>()
-                .FromStreamAsync(xlsx, cts.Token))
+                .FromStreamAsync(xlsx, cancellationToken: cts.Token))
             {
                 records.Add(record);
                 if (records.Count == 1)

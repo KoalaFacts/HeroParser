@@ -37,7 +37,7 @@ public partial class JsonlWriterParityTests
         ];
         var typeInfo = JsonlParityContext.Default.JsonlParityItem;
 
-        string serialized = Jsonl.SerializeRecords(items, options: null, typeInfo);
+        string serialized = Jsonl.WriteToText(items, typeInfo, options: null);
         Assert.Contains("\"Id\":1", serialized);
         Assert.Contains("\"Name\":\"Beta\"", serialized);
 
@@ -47,7 +47,7 @@ public partial class JsonlWriterParityTests
         Assert.Equal(serialized, Encoding.UTF8.GetString(syncStream.ToArray()));
 
         using var asyncEnumStream = new MemoryStream();
-        await Jsonl.WriteEnumerableToStreamAsync(asyncEnumStream, items, options: null, typeInfo, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.WriteToStreamAsync(asyncEnumStream, items, options: null, typeInfo, leaveOpen: true, cancellationToken: ct);
         Assert.True(asyncEnumStream.CanRead);
         Assert.Equal(serialized, Encoding.UTF8.GetString(asyncEnumStream.ToArray()));
 
@@ -57,7 +57,7 @@ public partial class JsonlWriterParityTests
         Assert.Equal(serialized, Encoding.UTF8.GetString(asyncStreamSeq.ToArray()));
 
         using var asyncReflectionStream = new MemoryStream();
-        await Jsonl.WriteEnumerableToStreamAsync(asyncReflectionStream, items, new JsonlWriteOptions { WriteFinalNewline = false }, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.WriteToStreamAsync(asyncReflectionStream, items, new JsonlWriteOptions { WriteFinalNewline = false }, leaveOpen: true, cancellationToken: ct);
         Assert.True(asyncReflectionStream.CanRead);
         Assert.False(Encoding.UTF8.GetString(asyncReflectionStream.ToArray()).EndsWith('\n'));
 
@@ -69,13 +69,13 @@ public partial class JsonlWriterParityTests
             Jsonl.WriteToFile(syncPath, items, options: null, typeInfo);
 
             string asyncEnumPath = Path.Combine(dir, "enum-async.jsonl.br");
-            await Jsonl.WriteEnumerableToFileAsync(asyncEnumPath, items, options: null, typeInfo, cancellationToken: ct);
+            await Jsonl.WriteToFileAsync(asyncEnumPath, items, options: null, typeInfo, cancellationToken: ct);
 
             string asyncSeqPath = Path.Combine(dir, "seq-async.jsonl.gz");
             await Jsonl.WriteToFileAsync(asyncSeqPath, AsAsyncEnumerable(items), options: null, typeInfo, cancellationToken: ct);
 
             string reflAsyncPath = Path.Combine(dir, "refl-async.jsonl.br");
-            await Jsonl.WriteEnumerableToFileAsync(reflAsyncPath, items, cancellationToken: ct);
+            await Jsonl.WriteToFileAsync(reflAsyncPath, items, cancellationToken: ct);
 
             foreach (string path in (string[])[syncPath, asyncEnumPath, asyncSeqPath, reflAsyncPath])
             {
@@ -104,12 +104,12 @@ public partial class JsonlWriterParityTests
         var typeInfo = JsonlParityContext.Default.JsonlParityItem;
 
         using var typedStream = new MemoryStream();
-        await Jsonl.Write<JsonlParityItem>().ToStreamFromEnumerableAsync(typedStream, items, typeInfo, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.Write<JsonlParityItem>().ToStreamAsync(typedStream, items, typeInfo, leaveOpen: true, cancellationToken: ct);
         Assert.True(typedStream.CanRead);
         Assert.Contains("\"Name\":\"Gamma\"", Encoding.UTF8.GetString(typedStream.ToArray()));
 
         using var reflStream = new MemoryStream();
-        await Jsonl.Write<JsonlParityItem>().ToStreamFromEnumerableAsync(reflStream, items, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.Write<JsonlParityItem>().ToStreamAsync(reflStream, items, leaveOpen: true, cancellationToken: ct);
         Assert.True(reflStream.CanRead);
         Assert.Contains("\"Name\":\"Delta\"", Encoding.UTF8.GetString(reflStream.ToArray()));
 
@@ -118,10 +118,10 @@ public partial class JsonlWriterParityTests
         try
         {
             string typedPath = Path.Combine(dir, "builder-typed.jsonl.br");
-            await Jsonl.Write<JsonlParityItem>().ToFileFromEnumerableAsync(typedPath, items, typeInfo, ct);
+            await Jsonl.Write<JsonlParityItem>().ToFileAsync(typedPath, items, typeInfo, ct);
 
             string reflPath = Path.Combine(dir, "builder-refl.jsonl.gz");
-            await Jsonl.Write<JsonlParityItem>().ToFileFromEnumerableAsync(reflPath, items, ct);
+            await Jsonl.Write<JsonlParityItem>().ToFileAsync(reflPath, items, ct);
 
             foreach (string path in (string[])[typedPath, reflPath])
             {
@@ -147,7 +147,7 @@ public partial class JsonlWriterParityTests
             new() { Id = 7, Name = "NullOptions" }
         ];
 
-        string serialized = Jsonl.SerializeRecords(items, null);
+        string serialized = Jsonl.WriteToText(items, null);
         Assert.Contains("\"Name\":\"NullOptions\"", serialized);
 
         using (var syncStream = new MemoryStream())
@@ -158,7 +158,7 @@ public partial class JsonlWriterParityTests
 
         await using (var asyncEnumStream = new MemoryStream())
         {
-            await Jsonl.WriteEnumerableToStreamAsync(asyncEnumStream, items, null, cancellationToken: ct);
+            await Jsonl.WriteToStreamAsync(asyncEnumStream, items, null, cancellationToken: ct);
             Assert.Equal(serialized, Encoding.UTF8.GetString(asyncEnumStream.ToArray()));
         }
 
@@ -177,7 +177,7 @@ public partial class JsonlWriterParityTests
             string asyncSeqFile = Path.Combine(dir, "seq.jsonl");
 
             Jsonl.WriteToFile(syncFile, items, null);
-            await Jsonl.WriteEnumerableToFileAsync(asyncEnumFile, items, null, ct);
+            await Jsonl.WriteToFileAsync(asyncEnumFile, items, null, ct);
             await Jsonl.WriteToFileAsync(asyncSeqFile, AsAsyncEnumerable(items), null, ct);
 
             Assert.Equal(serialized, await File.ReadAllTextAsync(syncFile, ct));
@@ -205,28 +205,28 @@ public partial class JsonlWriterParityTests
         try
         {
             await using var jsonlStream = new MemoryStream();
-            await Jsonl.WriteToStreamAsync(jsonlStream, dual, cancellationToken: ct);
+            await Jsonl.WriteToStreamAsync(jsonlStream, (IEnumerable<JsonlParityItem>)dual, cancellationToken: ct);
             Assert.Contains("\"Name\":\"DualOne\"", Encoding.UTF8.GetString(jsonlStream.ToArray()));
 
             await using var builderJsonlStream = new MemoryStream();
-            await Jsonl.Write<JsonlParityItem>().ToStreamAsync(builderJsonlStream, dual, leaveOpen: true, cancellationToken: ct);
+            await Jsonl.Write<JsonlParityItem>().ToStreamAsync(builderJsonlStream, (IEnumerable<JsonlParityItem>)dual, leaveOpen: true, cancellationToken: ct);
             Assert.Contains("\"Name\":\"DualOne\"", Encoding.UTF8.GetString(builderJsonlStream.ToArray()));
 
             await using var typedJsonlStream = new MemoryStream();
-            await Jsonl.Write<JsonlParityItem>().ToStreamAsync(typedJsonlStream, dual, typeInfo, leaveOpen: true, cancellationToken: ct);
+            await Jsonl.Write<JsonlParityItem>().ToStreamAsync(typedJsonlStream, (IEnumerable<JsonlParityItem>)dual, typeInfo, leaveOpen: true, cancellationToken: ct);
             Assert.Contains("\"Name\":\"DualOne\"", Encoding.UTF8.GetString(typedJsonlStream.ToArray()));
 
             await using var csvStream = new MemoryStream();
-            await Csv.Write<JsonlParityItem>().ToStreamAsync(csvStream, dual, leaveOpen: true, cancellationToken: ct);
+            await Csv.Write<JsonlParityItem>().ToStreamAsync(csvStream, (IEnumerable<JsonlParityItem>)dual, leaveOpen: true, cancellationToken: ct);
             Assert.Contains("DualOne", Encoding.UTF8.GetString(csvStream.ToArray()));
 
             string jsonlFile = Path.Combine(dir, "facade.jsonl");
             string jsonlBuilderFile = Path.Combine(dir, "builder.jsonl");
             string csvFile = Path.Combine(dir, "builder.csv");
 
-            await Jsonl.WriteToFileAsync(jsonlFile, dual, cancellationToken: ct);
-            await Jsonl.Write<JsonlParityItem>().ToFileAsync(jsonlBuilderFile, dual, ct);
-            await Csv.Write<JsonlParityItem>().ToFileAsync(csvFile, dual, ct);
+            await Jsonl.WriteToFileAsync(jsonlFile, (IEnumerable<JsonlParityItem>)dual, cancellationToken: ct);
+            await Jsonl.Write<JsonlParityItem>().ToFileAsync(jsonlBuilderFile, (IEnumerable<JsonlParityItem>)dual, ct);
+            await Csv.Write<JsonlParityItem>().ToFileAsync(csvFile, (IEnumerable<JsonlParityItem>)dual, ct);
 
             Assert.Contains("\"Name\":\"DualOne\"", await File.ReadAllTextAsync(jsonlFile, ct));
             Assert.Contains("\"Name\":\"DualOne\"", await File.ReadAllTextAsync(jsonlBuilderFile, ct));

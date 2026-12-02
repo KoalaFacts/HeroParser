@@ -302,7 +302,7 @@ public class CoveragePushTests10
     {
         var rows = new[] { new CoveragePerson { Name = "Alice", Age = 30 } };
         using var ms = new MemoryStream();
-        await global::HeroParser.Excel.Write<CoveragePerson>().ToStreamAsync(ms, rows, ct: TestContext.Current.CancellationToken);
+        await global::HeroParser.Excel.Write<CoveragePerson>().ToStreamAsync(ms, rows, cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 

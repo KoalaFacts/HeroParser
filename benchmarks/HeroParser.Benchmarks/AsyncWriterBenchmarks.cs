@@ -182,24 +182,24 @@ public class AsyncWriterBenchmarks
     }
 
     [Benchmark]
-    public async Task AsyncBuilder_ToStreamAsyncStreaming()
+    public async Task AsyncBuilder_ToStreamAsync()
     {
         using var ms = new MemoryStream();
         await Csv.Write<TestRecord>()
             .WithHeader()
-            .ToStreamAsyncStreaming(ms, ToAsyncEnumerable(records)).ConfigureAwait(false);
+            .ToStreamAsync(ms, ToAsyncEnumerable(records)).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Builder async streaming with IEnumerable directly (avoids IAsyncEnumerable wrapper overhead)
     /// </summary>
     [Benchmark]
-    public async Task AsyncBuilder_ToStreamAsyncStreaming_Direct()
+    public async Task AsyncBuilder_ToStreamAsync_Direct()
     {
         using var ms = new MemoryStream();
         await Csv.Write<TestRecord>()
             .WithHeader()
-            .ToStreamAsyncStreaming(ms, records).ConfigureAwait(false);
+            .ToStreamAsync(ms, records).ConfigureAwait(false);
     }
 
     [Benchmark]

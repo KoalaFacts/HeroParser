@@ -105,14 +105,14 @@ public class FixedWidthWriterBuilderTerminalTests
     [Fact]
     public void WithMaxRowCount_EnforcesLimit()
     {
-        var builder = FixedWidth.Write<Record>().WithMaxRowCount(1);
+        var builder = FixedWidth.Write<Record>().WithMaxRows(1);
         Assert.Throws<FixedWidthException>(() => builder.ToText(SampleRecords()));
     }
 
     [Fact]
     public void WithMaxRowCount_Null_Unbounded()
     {
-        var text = FixedWidth.Write<Record>().WithMaxRowCount(null).ToText(SampleRecords());
+        var text = FixedWidth.Write<Record>().WithMaxRows(null).ToText(SampleRecords());
         Assert.Contains("Alice", text);
         Assert.Contains("Bob", text);
     }
@@ -295,7 +295,7 @@ public class FixedWidthWriterBuilderTerminalTests
     public async Task ToStreamAsyncStreaming_IAsyncEnumerable_Works()
     {
         using var ms = new MemoryStream();
-        await FixedWidth.Write<Record>().ToStreamAsyncStreaming(ms, SampleRecordsAsync(), leaveOpen: true, TestContext.Current.CancellationToken);
+        await FixedWidth.Write<Record>().ToStreamAsync(ms, SampleRecordsAsync(), leaveOpen: true, TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 
@@ -303,7 +303,7 @@ public class FixedWidthWriterBuilderTerminalTests
     public async Task ToStreamAsyncStreaming_IEnumerable_Works()
     {
         using var ms = new MemoryStream();
-        await FixedWidth.Write<Record>().ToStreamAsyncStreaming(ms, SampleRecords(), leaveOpen: true, TestContext.Current.CancellationToken);
+        await FixedWidth.Write<Record>().ToStreamAsync(ms, SampleRecords(), leaveOpen: true, TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 

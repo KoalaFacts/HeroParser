@@ -89,12 +89,13 @@ public sealed class ExcelRowReaderBuilder
     /// Reads rows from a stream containing .xlsx data.
     /// </summary>
     /// <param name="stream">A seekable stream containing .xlsx data.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after reading.</param>
     /// <returns>A list of string arrays, one per data row.</returns>
-    public List<string[]> FromStream(Stream stream)
+    public List<string[]> FromStream(Stream stream, bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        using var xlsxReader = new XlsxReader(stream);
+        using var xlsxReader = new XlsxReader(stream, leaveOpen);
         var sheet = ResolveSheet(xlsxReader.Workbook);
         using var sheetReader = xlsxReader.OpenSheet(sheet);
 

@@ -49,9 +49,9 @@ public sealed partial class JsonlRecordReaderBuilder<T>
     /// <summary>
     /// Sets the maximum number of records that may be read.
     /// </summary>
-    public JsonlRecordReaderBuilder<T> WithMaxRowCount(int rows)
+    public JsonlRecordReaderBuilder<T> WithMaxRows(int maxRows)
     {
-        maxRowCount = rows;
+        maxRowCount = maxRows;
         return this;
     }
 

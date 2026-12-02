@@ -141,7 +141,7 @@ public class HtbTests
         // 1. Test writer limit
         Assert.Throws<HtbException>(() =>
             HeroParser.Htb.Write<HtbTestRecord>()
-                .WithMaxRowCount(2)
+                .WithMaxRows(2)
                 .ToStream(ms, records, leaveOpen: true));
 
         // Clear and write normally
@@ -152,7 +152,7 @@ public class HtbTests
         // 2. Test reader limit
         Assert.Throws<HtbException>(() =>
             HeroParser.Htb.Read<HtbTestRecord>()
-                .WithMaxRowCount(2)
+                .WithMaxRows(2)
                 .FromStream(ms, leaveOpen: true)
                 .ToList());
     }

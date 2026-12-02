@@ -143,7 +143,7 @@ public sealed class ExcelWriterBuilder<T> where T : new()
     /// </summary>
     /// <param name="maxRows">The maximum number of rows, or <see langword="null"/> for unlimited.</param>
     /// <returns>This builder for method chaining.</returns>
-    public ExcelWriterBuilder<T> WithMaxRowCount(int? maxRows)
+    public ExcelWriterBuilder<T> WithMaxRows(int? maxRows)
     {
         maxRowCount = maxRows;
         cachedOptions = null;
@@ -437,16 +437,16 @@ public sealed class ExcelWriterBuilder<T> where T : new()
     /// </summary>
     /// <param name="path">The file path to write to.</param>
     /// <param name="records">The records to write.</param>
-    /// <param name="ct">A cancellation token.</param>
-    /// <returns>A task that completes when writing is done.</returns>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A ValueTask that completes when writing is done.</returns>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public Task ToFileAsync(string path, IEnumerable<T> records, CancellationToken ct = default)
+    public ValueTask ToFileAsync(string path, IEnumerable<T> records, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(records);
 
-        return Task.Run(() => ToFile(path, records), ct);
+        return new ValueTask(Task.Run(() => ToFile(path, records), cancellationToken));
     }
 
     /// <summary>
@@ -454,17 +454,17 @@ public sealed class ExcelWriterBuilder<T> where T : new()
     /// </summary>
     /// <param name="path">The file path to write to.</param>
     /// <param name="records">The async sequence of records to write.</param>
-    /// <param name="ct">A cancellation token.</param>
-    /// <returns>A task that completes when writing is done.</returns>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A ValueTask that completes when writing is done.</returns>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public async Task ToFileAsync(string path, IAsyncEnumerable<T> records, CancellationToken ct = default)
+    public async ValueTask ToFileAsync(string path, IAsyncEnumerable<T> records, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(records);
 
-        var materialized = await MaterializeAsync(records, ct).ConfigureAwait(false);
-        await Task.Run(() => ToFile(path, materialized), ct).ConfigureAwait(false);
+        var materialized = await MaterializeAsync(records, cancellationToken).ConfigureAwait(false);
+        await Task.Run(() => ToFile(path, materialized), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -473,16 +473,16 @@ public sealed class ExcelWriterBuilder<T> where T : new()
     /// <param name="stream">The stream to write to.</param>
     /// <param name="records">The records to write.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, the stream is not closed after writing.</param>
-    /// <param name="ct">A cancellation token.</param>
-    /// <returns>A task that completes when writing is done.</returns>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A ValueTask that completes when writing is done.</returns>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public Task ToStreamAsync(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken ct = default)
+    public ValueTask ToStreamAsync(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
 
-        return Task.Run(() => ToStream(stream, records, leaveOpen), ct);
+        return new ValueTask(Task.Run(() => ToStream(stream, records, leaveOpen), cancellationToken));
     }
 
     /// <summary>
@@ -491,48 +491,48 @@ public sealed class ExcelWriterBuilder<T> where T : new()
     /// <param name="stream">The stream to write to.</param>
     /// <param name="records">The async sequence of records to write.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, the stream is not closed after writing.</param>
-    /// <param name="ct">A cancellation token.</param>
-    /// <returns>A task that completes when writing is done.</returns>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A ValueTask that completes when writing is done.</returns>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public async Task ToStreamAsync(Stream stream, IAsyncEnumerable<T> records, bool leaveOpen = true, CancellationToken ct = default)
+    public async ValueTask ToStreamAsync(Stream stream, IAsyncEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
 
-        var materialized = await MaterializeAsync(records, ct).ConfigureAwait(false);
-        await Task.Run(() => ToStream(stream, materialized, leaveOpen), ct).ConfigureAwait(false);
+        var materialized = await MaterializeAsync(records, cancellationToken).ConfigureAwait(false);
+        await Task.Run(() => ToStream(stream, materialized, leaveOpen), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Asynchronously writes records to an in-memory Excel (.xlsx) file and returns the bytes.
     /// </summary>
     /// <param name="records">The records to write.</param>
-    /// <param name="ct">A cancellation token.</param>
-    /// <returns>A task that returns the .xlsx file content as a byte array.</returns>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A ValueTask that returns the .xlsx file content as a byte array.</returns>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public Task<byte[]> ToBytesAsync(IEnumerable<T> records, CancellationToken ct = default)
+    public ValueTask<byte[]> ToBytesAsync(IEnumerable<T> records, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(records);
 
-        return Task.Run(() => ToBytes(records), ct);
+        return new ValueTask<byte[]>(Task.Run(() => ToBytes(records), cancellationToken));
     }
 
     /// <summary>
     /// Asynchronously writes records from an async sequence to an in-memory Excel (.xlsx) file and returns the bytes.
     /// </summary>
     /// <param name="records">The async sequence of records to write.</param>
-    /// <param name="ct">A cancellation token.</param>
-    /// <returns>A task that returns the .xlsx file content as a byte array.</returns>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A ValueTask that returns the .xlsx file content as a byte array.</returns>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public async Task<byte[]> ToBytesAsync(IAsyncEnumerable<T> records, CancellationToken ct = default)
+    public async ValueTask<byte[]> ToBytesAsync(IAsyncEnumerable<T> records, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(records);
 
-        var materialized = await MaterializeAsync(records, ct).ConfigureAwait(false);
-        return await Task.Run(() => ToBytes(materialized), ct).ConfigureAwait(false);
+        var materialized = await MaterializeAsync(records, cancellationToken).ConfigureAwait(false);
+        return await Task.Run(() => ToBytes(materialized), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Gets the current options, building them if not already cached.</summary>

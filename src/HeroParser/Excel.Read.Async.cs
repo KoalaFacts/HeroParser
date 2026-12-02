@@ -26,5 +26,5 @@ public static partial class Excel
     public static IAsyncEnumerable<T> DeserializeRecordsAsync<T>(
         Stream stream,
         CancellationToken cancellationToken = default) where T : new()
-        => Read<T>().FromStreamAsync(stream, cancellationToken);
+        => Read<T>().FromStreamAsync(stream, leaveOpen: true, cancellationToken);
 }

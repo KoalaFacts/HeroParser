@@ -59,9 +59,9 @@ public sealed class JsonlWriterBuilder<T>
     }
 
     /// <summary>Caps the number of records that may be written.</summary>
-    public JsonlWriterBuilder<T> WithMaxRowCount(int? rows)
+    public JsonlWriterBuilder<T> WithMaxRows(int? maxRows)
     {
-        maxRowCount = rows;
+        maxRowCount = maxRows;
         return this;
     }
 
@@ -150,7 +150,7 @@ public sealed class JsonlWriterBuilder<T>
     }
 
     /// <summary>Asynchronously serializes an <see cref="IEnumerable{T}"/> sequence of records to a file using a <see cref="JsonTypeInfo{T}"/> for AOT-safe serialization.</summary>
-    public async ValueTask ToFileFromEnumerableAsync(string path, IEnumerable<T> records, JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken = default)
+    public async ValueTask ToFileAsync(string path, IEnumerable<T> records, JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(records);
@@ -176,7 +176,7 @@ public sealed class JsonlWriterBuilder<T>
     }
 
     /// <summary>Asynchronously serializes an <see cref="IEnumerable{T}"/> sequence of records to an existing stream using a <see cref="JsonTypeInfo{T}"/> for AOT-safe serialization.</summary>
-    public ValueTask ToStreamFromEnumerableAsync(Stream stream, IEnumerable<T> records, JsonTypeInfo<T> typeInfo, bool leaveOpen = true, CancellationToken cancellationToken = default)
+    public ValueTask ToStreamAsync(Stream stream, IEnumerable<T> records, JsonTypeInfo<T> typeInfo, bool leaveOpen = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
@@ -241,7 +241,7 @@ public sealed class JsonlWriterBuilder<T>
     /// <summary>Asynchronously serializes an <see cref="IEnumerable{T}"/> sequence of records to a file.</summary>
     [RequiresUnreferencedCode("JSONL serialization without WithTypeInfo uses reflection. Call WithTypeInfo for AOT/trimming support.")]
     [RequiresDynamicCode("JSONL serialization without WithTypeInfo uses runtime code generation.")]
-    public async ValueTask ToFileFromEnumerableAsync(string path, IEnumerable<T> records, CancellationToken cancellationToken = default)
+    public async ValueTask ToFileAsync(string path, IEnumerable<T> records, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(records);
@@ -267,7 +267,7 @@ public sealed class JsonlWriterBuilder<T>
     /// <summary>Asynchronously serializes an <see cref="IEnumerable{T}"/> sequence of records to an existing stream.</summary>
     [RequiresUnreferencedCode("JSONL serialization without WithTypeInfo uses reflection. Call WithTypeInfo for AOT/trimming support.")]
     [RequiresDynamicCode("JSONL serialization without WithTypeInfo uses runtime code generation.")]
-    public ValueTask ToStreamFromEnumerableAsync(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
+    public ValueTask ToStreamAsync(Stream stream, IEnumerable<T> records, bool leaveOpen = true, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);

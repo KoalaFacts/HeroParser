@@ -2425,7 +2425,7 @@ public class DataReaderExportTests
             new() { Symbol = '-' }
         ];
 
-        byte[] genBytes = HeroParser.Excel.SerializeRecords(records);
+        byte[] genBytes = HeroParser.Excel.WriteToBytes(records);
         using (var ms = new MemoryStream(genBytes))
         {
             var genBack = HeroParser.Excel.Read<GeneratedExcelCharRow>().FromStream(ms);

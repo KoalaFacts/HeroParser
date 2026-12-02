@@ -239,7 +239,7 @@ public class CsvMultiSchemaCoverageTests
             .WithDelimiter(',')
             .WithQuote('"')
             .WithMaxColumnCount(100)
-            .WithMaxRowCount(10000)
+            .WithMaxRows(10000)
             .UseSimd(true)
             .AllowNewlinesInQuotes(true)
             .EnableQuotedFields(true)

@@ -157,7 +157,7 @@ public class ExcelWriteApiParityTests
 
         using var ms = new MemoryStream();
         await HeroParser.Excel.Write<SimpleWriteRecord>()
-            .ToStreamAsync(ms, records, leaveOpen: true, ct: TestContext.Current.CancellationToken);
+            .ToStreamAsync(ms, records, leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
 
         ms.Position = 0;
         var readBack = HeroParser.Excel.Read<SimpleWriteRecord>().FromStream(ms);
@@ -170,7 +170,7 @@ public class ExcelWriteApiParityTests
     {
         using var ms = new MemoryStream();
         await HeroParser.Excel.Write<SimpleWriteRecord>()
-            .ToStreamAsync(ms, AsyncRecords(), leaveOpen: true, ct: TestContext.Current.CancellationToken);
+            .ToStreamAsync(ms, AsyncRecords(), leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
 
         ms.Position = 0;
         var readBack = HeroParser.Excel.Read<SimpleWriteRecord>().FromStream(ms);
@@ -234,7 +234,7 @@ public class ExcelWriteApiParityTests
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
                 HeroParser.Excel.Write<SimpleWriteRecord>()
-                    .ToFileAsync(path, records, cts.Token));
+                    .ToFileAsync(path, records, cts.Token).AsTask());
         }
         finally
         {
@@ -253,7 +253,7 @@ public class ExcelWriteApiParityTests
         var path = Path.GetTempFileName() + ".xlsx";
         try
         {
-            await HeroParser.Excel.WriteToFileAsync(path, records, ct: TestContext.Current.CancellationToken);
+            await HeroParser.Excel.WriteToFileAsync(path, records, cancellationToken: TestContext.Current.CancellationToken);
             var readBack = HeroParser.Excel.Read<SimpleWriteRecord>().FromFile(path);
             Assert.Single(readBack);
             Assert.Equal("StaticAsync", readBack[0].Name);
@@ -273,7 +273,7 @@ public class ExcelWriteApiParityTests
         };
 
         using var ms = new MemoryStream();
-        await HeroParser.Excel.WriteToStreamAsync(ms, records, leaveOpen: true, ct: TestContext.Current.CancellationToken);
+        await HeroParser.Excel.WriteToStreamAsync(ms, records, leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
 
         ms.Position = 0;
         var readBack = HeroParser.Excel.Read<SimpleWriteRecord>().FromStream(ms);
@@ -288,7 +288,7 @@ public class ExcelWriteApiParityTests
             new() { Name = "StaticBytesAsync", Value = 3 },
         };
 
-        var bytes = await HeroParser.Excel.SerializeRecordsAsync(records, ct: TestContext.Current.CancellationToken);
+        var bytes = await HeroParser.Excel.WriteToBytesAsync(records, cancellationToken: TestContext.Current.CancellationToken);
         Assert.NotEmpty(bytes);
 
         using var ms = new MemoryStream(bytes);

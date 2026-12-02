@@ -556,7 +556,7 @@ public class CsvWriterBuilderTests
         {
             await Csv.Write<TestPerson>()
                 .WithDelimiter(';')
-                .ToFileFromEnumerableAsync(tempPath, records, cancellationToken);
+                .ToFileAsync(tempPath, records, cancellationToken);
 
             var fileCsv = await File.ReadAllTextAsync(tempPath, cancellationToken);
             Assert.Contains("Name;Age;City", fileCsv);
@@ -566,7 +566,7 @@ public class CsvWriterBuilderTests
             await Csv.Write<TestPerson>()
                 .WithDelimiter('|')
                 .WithoutHeader()
-                .ToStreamFromEnumerableAsync(ms, records, leaveOpen: true, cancellationToken);
+                .ToStreamAsync(ms, records, leaveOpen: true, cancellationToken);
 
             ms.Position = 0;
             using var sr = new StreamReader(ms);

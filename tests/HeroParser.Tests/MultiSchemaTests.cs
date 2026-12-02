@@ -467,7 +467,7 @@ public class MultiSchemaTests
             .WithDiscriminator(0)
             .MapRecord<NoHeaderRecord>("H")
             .OnUnmatchedRow(UnmatchedRowBehavior.Skip)
-            .WithMaxRowCount(2)
+            .WithMaxRows(2)
             .FromStream(stream);
 
         Assert.True(await reader.MoveNextAsync(TestContext.Current.CancellationToken));

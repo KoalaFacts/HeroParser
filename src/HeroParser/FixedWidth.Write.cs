@@ -278,16 +278,6 @@ public static partial class FixedWidth
     }
 
     /// <summary>
-    /// Serializes records to fixed-width format (symmetric counterpart to DeserializeRecords).
-    /// </summary>
-    /// <typeparam name="T">The record type to serialize.</typeparam>
-    /// <param name="records">The records to serialize.</param>
-    /// <param name="options">Optional writer options.</param>
-    /// <returns>The fixed-width content as a string.</returns>
-    public static string SerializeRecords<T>(IEnumerable<T> records, FixedWidthWriteOptions? options = null)
-        => WriteToText(records, options);
-
-    /// <summary>
     /// Asynchronously writes records to fixed-width format and returns the result as a string.
     /// </summary>
     /// <typeparam name="T">The record type.</typeparam>

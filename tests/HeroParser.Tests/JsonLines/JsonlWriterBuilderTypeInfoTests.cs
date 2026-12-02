@@ -143,7 +143,7 @@ public class JsonlWriterBuilderTypeInfoTests : IDisposable
         Assert.Same(builder, builder.WithTypeInfo(TypeInfo));
         Assert.Same(builder, builder.WithNewLine("\n"));
         Assert.Same(builder, builder.WithEncoding(Encoding.UTF8));
-        Assert.Same(builder, builder.WithMaxRowCount(10));
+        Assert.Same(builder, builder.WithMaxRows(10));
         Assert.Same(builder, builder.WithMaxOutputSize(1024));
         Assert.Same(builder, builder.WithFinalNewline(false));
         Assert.Same(builder, builder.OnError((_, _) => JsonlSerializeErrorAction.Throw));
@@ -180,13 +180,13 @@ public class JsonlWriterBuilderTypeInfoTests : IDisposable
         await Assert.ThrowsAsync<ArgumentNullException>(
             async () => await builder.ToStreamAsync(null!, AsAsync(People), TypeInfo, true, TestContext.Current.CancellationToken));
         await Assert.ThrowsAsync<ArgumentNullException>(
-            async () => await builder.ToStreamAsync(stream, null!, TypeInfo, true, TestContext.Current.CancellationToken));
+            async () => await builder.ToStreamAsync(stream, (IAsyncEnumerable<AotPerson>)null!, TypeInfo, true, TestContext.Current.CancellationToken));
     }
 
     [Fact]
     public void MaxRowCount_StopsAnOverlongRun()
     {
-        var builder = JsonlApi.Write<AotPerson>().WithMaxRowCount(1);
+        var builder = JsonlApi.Write<AotPerson>().WithMaxRows(1);
         Assert.ThrowsAny<Exception>(() => builder.ToText(People, TypeInfo));
     }
 

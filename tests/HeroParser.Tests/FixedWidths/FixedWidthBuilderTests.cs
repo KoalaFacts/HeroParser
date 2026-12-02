@@ -145,7 +145,7 @@ public class FixedWidthBuilderTests
         var ex = Assert.Throws<FixedWidthException>(() =>
         {
             foreach (var _ in FixedWidth.Read()
-                .WithMaxRecords(3)
+                .WithMaxRows(3)
                 .FromText(data))
             {
                 // Iterate through all

@@ -94,7 +94,7 @@ public class ExcelWriteTests
             new() { Name = "Facade", Price = 3.14m, Quantity = 7 },
         };
 
-        var bytes = HeroParser.Excel.SerializeRecords(products);
+        var bytes = HeroParser.Excel.WriteToBytes(products);
 
         Assert.NotEmpty(bytes);
 
@@ -315,7 +315,7 @@ public class ExcelWriteTests
 
         var ex = Assert.Throws<ExcelException>(() =>
             HeroParser.Excel.Write<SimpleProduct>()
-                .WithMaxRowCount(2)
+                .WithMaxRows(2)
                 .ToBytes(products));
 
         Assert.Contains("2", ex.Message);
@@ -332,7 +332,7 @@ public class ExcelWriteTests
 
         // Exactly 2 records, limit is 2 — should not throw
         var bytes = HeroParser.Excel.Write<SimpleProduct>()
-            .WithMaxRowCount(2)
+            .WithMaxRows(2)
             .ToBytes(products);
 
         using var ms = new MemoryStream(bytes);
@@ -517,7 +517,7 @@ public class ExcelWriteTests
     public void SerializeRecords_NullRecords_ThrowsArgumentNullException()
     {
         Assert.Throws<ArgumentNullException>(() =>
-            HeroParser.Excel.SerializeRecords<SimpleProduct>(null!));
+            HeroParser.Excel.WriteToBytes<SimpleProduct>(null!));
     }
 
     [Fact]
@@ -589,7 +589,7 @@ public class ExcelWriteTests
             new() { Name = "Test", Price = 1m, Quantity = 1 },
         };
 
-        var bytes = HeroParser.Excel.SerializeRecords(records, sheetName: "MySheet");
+        var bytes = HeroParser.Excel.WriteToBytes(records, sheetName: "MySheet");
 
         using var ms = new MemoryStream(bytes);
         var readBack = HeroParser.Excel.Read<SimpleProduct>().FromSheet("MySheet").FromStream(ms);

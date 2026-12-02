@@ -133,7 +133,7 @@ public class JsonlCoverageTests3
         await Assert.ThrowsAsync<JsonlException>(async () =>
         {
             await foreach (var _ in Jsonl.Read<JsonlCoveragePerson>()
-                .WithMaxRowCount(2)
+                .WithMaxRows(2)
                 .FromStreamAsync(stream, leaveOpen: true, TestContext.Current.CancellationToken))
             { }
         });

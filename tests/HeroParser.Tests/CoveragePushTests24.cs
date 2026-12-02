@@ -74,7 +74,7 @@ public class CoveragePushTests24
     public void Csv_SerializeRecords_Static()
     {
         var rows = new[] { new CoveragePerson { Name = "Alice", Age = 30 } };
-        string csv = Csv.SerializeRecords(rows);
+        string csv = Csv.WriteToText(rows);
         Assert.Contains("Alice", csv);
     }
 

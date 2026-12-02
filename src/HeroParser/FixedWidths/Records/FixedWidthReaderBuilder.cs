@@ -124,11 +124,11 @@ public sealed class FixedWidthReaderBuilder<T> where T : new()
     /// <summary>
     /// Sets the maximum number of records to parse.
     /// </summary>
-    /// <param name="maxCount">The maximum record count.</param>
+    /// <param name="maxRows">The maximum record count.</param>
     /// <returns>This builder for method chaining.</returns>
-    public FixedWidthReaderBuilder<T> WithMaxRecords(int maxCount)
+    public FixedWidthReaderBuilder<T> WithMaxRows(int maxRows)
     {
-        maxRecordCount = maxCount;
+        maxRecordCount = maxRows;
         InvalidateCache();
         return this;
     }
@@ -1082,11 +1082,11 @@ public sealed class FixedWidthReaderBuilder
     /// <summary>
     /// Sets the maximum number of records to parse.
     /// </summary>
-    /// <param name="maxCount">The maximum record count.</param>
+    /// <param name="maxRows">The maximum record count.</param>
     /// <returns>This builder for method chaining.</returns>
-    public FixedWidthReaderBuilder WithMaxRecords(int maxCount)
+    public FixedWidthReaderBuilder WithMaxRows(int maxRows)
     {
-        maxRecordCount = maxCount;
+        maxRecordCount = maxRows;
         InvalidateCache();
         return this;
     }

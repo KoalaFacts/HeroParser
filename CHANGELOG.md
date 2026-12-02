@@ -4,6 +4,12 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [Unreleased]
 
+### Breaking Changes (v3.0.0)
+- **Unified `leaveOpen = true` stream ownership defaults**: Changed `FromStream` / `FromStreamAsync` / `ToStream` / `ToStreamAsync` / `CreateDataReader(Stream)` defaults from `false` to `true` across `HtbRecordReaderBuilder<T>`, `HtbRecordWriterBuilder<T>`, and `CsvMultiSchemaReaderBuilder`, and added `bool leaveOpen = true` to `Excel.CreateDataReader(Stream, ...)`, `ExcelRecordReaderBuilder<T>.FromStream*`, `ExcelRowReaderBuilder.FromStream`, `ExcelAllSheetsBuilder<T>.FromStream`, and `ExcelMultiSheetBuilder.FromStream`.
+- **Unified row-limit fluent method name (`WithMaxRows`)**: Renamed `WithMaxRecords` (`FixedWidthReaderBuilder`) and `WithMaxRowCount` (`CsvMultiSchemaReaderBuilder`, `CsvWriterBuilder`, `FixedWidthWriterBuilder`, `ExcelWriterBuilder`, `JsonlRecordReaderBuilder`, `JsonlWriterBuilder`, `HtbRecordReaderBuilder`, `HtbRecordWriterBuilder`) to `WithMaxRows`.
+- **Unified async writer return types, cancellation naming, and overloads**: Standardized `Excel` and `Htb` async writers onto `ValueTask` / `ValueTask<byte[]>` and renamed `CancellationToken ct` parameters on `Excel.Write*` / `ExcelWriterBuilder<T>` to `cancellationToken`; routed `CsvWriterBuilder<T>.ToFileAsync` / `ToStreamAsync` through `CsvAsyncStreamWriter`; and removed redundant `ToStreamAsyncStreaming`, `ToFileFromEnumerableAsync`, `ToStreamFromEnumerableAsync`, `WriteEnumerableToFileAsync`, and `WriteEnumerableToStreamAsync` methods in favor of overloaded `ToFileAsync` / `ToStreamAsync` / `WriteToFileAsync` / `WriteToStreamAsync`.
+- **Unified static serialization names**: Removed duplicate `SerializeRecords<T>` aliases on `Csv`, `FixedWidth`, and `Jsonl` (keep `WriteToText<T>`); renamed `Excel.SerializeRecords<T>` / `SerializeRecordsAsync<T>` to `Excel.WriteToBytes<T>` / `WriteToBytesAsync<T>`; and added symmetric `Htb.WriteToBytes*`, `Htb.WriteToFile*`, `Htb.WriteToStream*`, and `HtbRecordWriterBuilder<T>.ToBytes*` helpers.
+
 ## [2.10.0] - 2026-12-02
 
 ### Added

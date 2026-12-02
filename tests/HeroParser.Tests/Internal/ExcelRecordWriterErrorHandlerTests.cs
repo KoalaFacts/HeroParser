@@ -122,7 +122,7 @@ public class ExcelRecordWriterErrorHandlerTests
             .ToStreamAsync(ms,
                 [new ThrowingRecord { Name = "Alice" }],
                 leaveOpen: true,
-                ct: TestContext.Current.CancellationToken);
+                cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(skipped >= 1);
     }
 }

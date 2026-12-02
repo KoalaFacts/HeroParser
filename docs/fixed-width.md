@@ -273,7 +273,7 @@ var records = FixedWidth.Read<Employee>()
     .AllowShortRows()                              // Short rows yield empty values; alias: AllowMissingColumns()
 
     // Limits (DoS protection)
-    .WithMaxRecords(10_000)
+    .WithMaxRows(10_000)
     .WithMaxInputSize(50 * 1024 * 1024)            // 50 MB; null = unlimited
 
     // Diagnostics
@@ -553,7 +553,7 @@ FixedWidth.Write<Employee>()
     .WithValidationMode(ValidationMode.Strict)
 
     // Limits (DoS protection)
-    .WithMaxRowCount(1_000_000)
+    .WithMaxRows(1_000_000)
     .WithMaxOutputSize(500 * 1024 * 1024L)         // 500 MB
 
     .ToFile("output.dat", employees);

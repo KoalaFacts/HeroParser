@@ -153,7 +153,7 @@ public class CoveragePushTests12
             }
         };
         using var ms = new MemoryStream();
-        await global::HeroParser.Excel.Write<PrimitivesRow>().ToStreamAsync(ms, rows, ct: TestContext.Current.CancellationToken);
+        await global::HeroParser.Excel.Write<PrimitivesRow>().ToStreamAsync(ms, rows, cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 
@@ -170,7 +170,7 @@ public class CoveragePushTests12
             }
         }
         using var ms = new MemoryStream();
-        await global::HeroParser.Excel.Write<CoveragePerson>().ToStreamAsync(ms, Source(), ct: TestContext.Current.CancellationToken);
+        await global::HeroParser.Excel.Write<CoveragePerson>().ToStreamAsync(ms, Source(), cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 

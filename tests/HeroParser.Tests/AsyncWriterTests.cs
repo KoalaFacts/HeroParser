@@ -723,7 +723,7 @@ public class AsyncWriterTests
         using var ms = new MemoryStream();
         await Csv.Write<TestRecord>()
             .WithHeader()
-            .ToStreamAsyncStreaming(ms, records, leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
+            .ToStreamAsync(ms, records, leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
 
         ms.Position = 0;
         using var reader = new StreamReader(ms);
@@ -748,7 +748,7 @@ public class AsyncWriterTests
         using var ms = new MemoryStream();
         await Csv.Write<TestRecord>()
             .WithHeader()
-            .ToStreamAsyncStreaming(ms, records, leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
+            .ToStreamAsync(ms, records, leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
 
         ms.Position = 0;
         using var reader = new StreamReader(ms);
@@ -771,7 +771,7 @@ public class AsyncWriterTests
 
         using var ms = new MemoryStream();
         await Csv.Write<TestRecord>()
-            .ToStreamAsyncStreaming(ms, records, leaveOpen: false, cancellationToken: TestContext.Current.CancellationToken);
+            .ToStreamAsync(ms, records, leaveOpen: false, cancellationToken: TestContext.Current.CancellationToken);
 
         Assert.False(ms.CanRead);
         Assert.False(ms.CanWrite);

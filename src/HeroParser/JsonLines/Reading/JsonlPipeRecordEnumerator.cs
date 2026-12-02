@@ -7,12 +7,12 @@ namespace HeroParser.JsonLines.Reading;
 
 internal delegate T? JsonlPipeLineDeserializer<T>(ReadOnlySpan<byte> utf8, long lineNumber);
 
-internal static class JsonlPipeRecordEnumerator
+internal readonly struct JsonlPipeRecordEnumerator<T>(
+    PipeReader reader,
+    JsonlReadOptions options,
+    JsonlPipeLineDeserializer<T> deserializeLine)
 {
-    public static async IAsyncEnumerable<T> EnumerateAsync<T>(
-        PipeReader reader,
-        JsonlReadOptions options,
-        JsonlPipeLineDeserializer<T> deserializeLine,
+    public async IAsyncEnumerable<T> EnumerateAsync(
         [EnumeratorCancellation] CancellationToken cancellationToken)
     {
         long recordsRead = 0;

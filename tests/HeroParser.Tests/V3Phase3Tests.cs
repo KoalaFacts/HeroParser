@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
 using System.Reflection;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using HeroParser.JsonLines;
 using HeroParser.JsonLines.Reading;
@@ -31,6 +32,12 @@ public sealed partial class V3Phase3Tests
         public string Name { get; set; } = "";
     }
 
+    public sealed class PlainValidatedItem
+    {
+        [Validate(NotEmpty = true)]
+        public string Name { get; set; } = "";
+    }
+
     [Fact]
     public void JsonlAotBuilders_HaveNoRequiresAttributes_AndValidateNulls()
     {
@@ -48,7 +55,7 @@ public sealed partial class V3Phase3Tests
         }
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task JsonlAotRecordReaderBuilder_SupportsOptionsBeforeAndAfterWithTypeInfo_AcrossAllTerminals()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -137,7 +144,7 @@ public sealed partial class V3Phase3Tests
         }
     }
 
-    [Fact]
+    [Fact(Timeout = 15_000)]
     public async Task JsonlAotWriterBuilder_SupportsOptionsBeforeAndAfterWithTypeInfo_AcrossAllTerminals()
     {
         var ct = TestContext.Current.CancellationToken;
@@ -293,6 +300,25 @@ public sealed partial class V3Phase3Tests
         {
             if (File.Exists(tempFile)) File.Delete(tempFile);
         }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task JsonlRecordReaderBuilder_FreshJsonSerializerOptions_EnforcesValidationOnAsyncReflectionReads()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        byte[] invalidJsonl = Encoding.UTF8.GetBytes("{\"Name\":\"\"}\n");
+        using var ms = new MemoryStream(invalidJsonl, writable: false);
+
+        var ex = await Assert.ThrowsAsync<ValidationException>(async () =>
+        {
+            await foreach (var _ in Jsonl.Read<PlainValidatedItem>()
+                .WithJsonOptions(new JsonSerializerOptions())
+                .FromStreamAsync(ms, leaveOpen: true, cancellationToken: ct))
+            {
+            }
+        });
+
+        Assert.Contains(ex.Errors, error => error.PropertyName == nameof(PlainValidatedItem.Name) && error.Rule == "NotEmpty");
     }
 }
 

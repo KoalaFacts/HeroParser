@@ -231,11 +231,9 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         JsonSerializerOptions? effectiveSerializerOptions = binder is null || binder is Binders.IJsonlTryByteBinder<T>
             ? BigIntegerJsonConverter.ResolveOptions(options.SerializerOptions)
             : null;
-        JsonTypeInfo? activeTypeInfo = binder is null || binder is Binders.IJsonlTryByteBinder<T>
-            ? TryGetReflectionTypeInfo(effectiveSerializerOptions)
-            : null;
+        JsonTypeInfo? activeTypeInfo = null;
 
-        return JsonlPipeRecordEnumerator.EnumerateAsync(
+        return new JsonlPipeRecordEnumerator<T>(
             reader,
             options,
             (bytes, lineNumber) => DeserializeLine(
@@ -244,9 +242,9 @@ public sealed partial class JsonlRecordReaderBuilder<T>
                 binder,
                 validator,
                 effectiveSerializerOptions,
-                activeTypeInfo,
-                options.ValidationMode),
-            cancellationToken);
+                ref activeTypeInfo,
+                options.ValidationMode))
+            .EnumerateAsync(cancellationToken);
     }
 
     private static T? DeserializeLine(
@@ -255,7 +253,7 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         Binders.IJsonlSourceBinder<byte, T>? binder,
         Binders.IJsonlRecordValidator<T>? validator,
         JsonSerializerOptions? effectiveSerializerOptions,
-        JsonTypeInfo? activeTypeInfo,
+        ref JsonTypeInfo? activeTypeInfo,
         Validation.ValidationMode validationMode)
     {
         if (binder is not null && default(T) is null && new JsonlValidationHelper().IsJsonNullLiteral(bytes))
@@ -276,6 +274,7 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         T? value = DeserializeReflectionInstance(bytes, effectiveSerializerOptions);
         if (value is not null)
         {
+            activeTypeInfo ??= TryGetReflectionTypeInfo(effectiveSerializerOptions);
             JsonlReadContractValidator.Instance.ValidateDeserialized(
                 value,
                 bytes,

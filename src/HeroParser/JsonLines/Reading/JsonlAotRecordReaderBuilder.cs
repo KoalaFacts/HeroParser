@@ -276,11 +276,11 @@ public sealed class JsonlAotRecordReaderBuilder<T>
     {
         JsonlReadOptions options = BuildOptions();
         Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out var validator);
-        return JsonlPipeRecordEnumerator.EnumerateAsync(
+        return new JsonlPipeRecordEnumerator<T>(
             reader,
             options,
-            (bytes, lineNumber) => DeserializeAotLine(bytes, lineNumber, validator, options.ValidationMode),
-            cancellationToken);
+            (bytes, lineNumber) => DeserializeAotLine(bytes, lineNumber, validator, options.ValidationMode))
+            .EnumerateAsync(cancellationToken);
     }
 
     private T? DeserializeAotLine(

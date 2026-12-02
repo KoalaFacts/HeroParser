@@ -5,7 +5,7 @@ on:
     branches: [ '*' ]
     tags: [ 'v*' ]  # Run on version tags for artifact generation
   pull_request:
-    branches: [ main, develop ]
+    branches: [ main, develop, 'release/*' ]
   merge_group:
   workflow_dispatch:
 

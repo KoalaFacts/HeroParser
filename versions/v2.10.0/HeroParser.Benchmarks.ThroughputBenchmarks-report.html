@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>HeroParser.Benchmarks.ThroughputBenchmarks</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.16.0-preview.2, Linux Ubuntu 26.04.1 LTS (Resolute Raccoon)
+INTEL XEON PLATINUM 8573C 2.98GHz, 1 CPU, 4 logical and 2 physical cores
+Memory: 15.61 GB Total, 7.32 GB Available
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-INMAZI : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>IterationCount=5  RunStrategy=Throughput  WarmupCount=3  
+</code></pre>
+
+<table>
+<thead><tr><th>Method </th><th>Rows</th><th>Columns</th><th>Mean  </th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>ParseCsvUtf8</td><td>1000</td><td>10</td><td>26.21 μs</td><td>0.616 μs</td><td>0.160 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>1000</td><td>10</td><td>26.26 μs</td><td>0.118 μs</td><td>0.018 μs</td><td>1.00</td><td>0.01</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf8</td><td>1000</td><td>25</td><td>45.79 μs</td><td>0.771 μs</td><td>0.200 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>1000</td><td>25</td><td>49.40 μs</td><td>1.102 μs</td><td>0.286 μs</td><td>1.08</td><td>0.01</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf8</td><td>1000</td><td>100</td><td>176.31 μs</td><td>5.832 μs</td><td>1.515 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>1000</td><td>100</td><td>190.77 μs</td><td>3.207 μs</td><td>0.833 μs</td><td>1.08</td><td>0.01</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf8</td><td>10000</td><td>10</td><td>259.37 μs</td><td>7.294 μs</td><td>1.894 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>10000</td><td>10</td><td>421.69 μs</td><td>2.155 μs</td><td>0.560 μs</td><td>1.63</td><td>0.01</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf8</td><td>10000</td><td>25</td><td>518.93 μs</td><td>58.725 μs</td><td>15.251 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>10000</td><td>25</td><td>544.33 μs</td><td>11.694 μs</td><td>3.037 μs</td><td>1.05</td><td>0.03</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf8</td><td>10000</td><td>100</td><td>1,757.37 μs</td><td>45.999 μs</td><td>7.118 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>10000</td><td>100</td><td>2,083.45 μs</td><td>154.962 μs</td><td>40.243 μs</td><td>1.19</td><td>0.02</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf8</td><td>100000</td><td>10</td><td>2,951.08 μs</td><td>145.737 μs</td><td>37.847 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>100000</td><td>10</td><td>3,314.98 μs</td><td>73.092 μs</td><td>18.982 μs</td><td>1.12</td><td>0.01</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf8</td><td>100000</td><td>25</td><td>5,974.23 μs</td><td>291.945 μs</td><td>75.817 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>100000</td><td>25</td><td>9,223.00 μs</td><td>227.905 μs</td><td>59.186 μs</td><td>1.54</td><td>0.02</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf8</td><td>100000</td><td>100</td><td>22,746.68 μs</td><td>235.929 μs</td><td>36.510 μs</td><td>1.00</td><td>0.00</td><td>64 B</td><td>1.00</td>
+</tr><tr><td>ParseCsvUtf16</td><td>100000</td><td>100</td><td>34,559.75 μs</td><td>987.731 μs</td><td>256.511 μs</td><td>1.52</td><td>0.01</td><td>64 B</td><td>1.00</td>
+</tr></tbody></table>
+</body>
+</html>

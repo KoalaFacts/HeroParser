@@ -132,7 +132,8 @@ public sealed partial class XlsxWriter : IDisposable
             WriteWorkbook();
             WriteWorkbookRels();
             WriteSharedStrings();
-            WriteStyles();
+            using var stylesXml = OpenXmlWriter("xl/styles.xml");
+            new XlsxStylesheetWriter(styleRegistry).WriteTo(stylesXml);
         }
         finally
         {

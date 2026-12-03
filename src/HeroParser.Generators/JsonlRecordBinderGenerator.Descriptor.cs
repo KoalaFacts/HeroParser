@@ -87,7 +87,7 @@ public sealed partial class JsonlRecordBinderGenerator
                 }
 
                 var fieldValidation = ParsedValidationRules.ExtractWithoutDiagnostics(field);
-                if (!HasAnyValidationRules(fieldValidation))
+                if (!fieldValidation.HasAnyRule)
                 {
                     if (accessible)
                         seenMembers.Add(field.Name);
@@ -158,7 +158,7 @@ public sealed partial class JsonlRecordBinderGenerator
                 if (!hasSetter && !hasGetter && !hasInitSetter)
                 {
                     var hiddenValidation = ParsedValidationRules.ExtractWithoutDiagnostics(property);
-                    if (HasAnyValidationRules(hiddenValidation))
+                    if (hiddenValidation.HasAnyRule)
                     {
                         if (hasAsymmetricIgnore)
                         {
@@ -213,12 +213,12 @@ public sealed partial class JsonlRecordBinderGenerator
                     canGenerateBinder = false;
                 }
                 var propertyValidation = ParsedValidationRules.ExtractWithoutDiagnostics(property);
-                if (hasAsymmetricIgnore && HasAnyValidationRules(propertyValidation))
+                if (hasAsymmetricIgnore && propertyValidation.HasAnyRule)
                     canRegisterValidator = false;
 
                 if (!IsJsonlSupportedType(typeMeta))
                 {
-                    if (HasAnyValidationRules(propertyValidation))
+                    if (propertyValidation.HasAnyRule)
                         canRegisterValidator = false;
 
                     if (!isJsonIgnoredOnRead)
@@ -292,14 +292,6 @@ public sealed partial class JsonlRecordBinderGenerator
 
         return (headerName, customJsonName);
     }
-
-    private static bool HasAnyValidationRules(ParsedValidationRules validation)
-        => validation.NotNull
-            || validation.NotEmpty
-            || validation.MaxLength >= 0
-            || validation.MinLength >= 0
-            || validation.HasRange
-            || validation.Pattern != null;
 
     private static string? GetJsonIgnoreConditionName(SymbolAttributes attrs)
     {

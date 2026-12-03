@@ -14,7 +14,7 @@ public sealed partial class JsonlRecordBinderGenerator
         => member.Validation.NotNull
             || (member.Validation.NotEmpty && IsStringMember(member))
             || ((member.Validation.MaxLength >= 0 || member.Validation.MinLength >= 0) && IsLengthMember(member))
-            || (member.Validation.HasRange && IsNumericType(member.BaseTypeName))
+            || (member.Validation.HasRange && ParsedValidationRules.IsNumericType(member.BaseTypeName))
             || (member.Validation.Pattern != null && IsStringMember(member));
 
     private static bool HasAnyValidation(IReadOnlyList<MemberDescriptor> members)
@@ -57,23 +57,6 @@ public sealed partial class JsonlRecordBinderGenerator
 
     private static bool IsLengthMember(MemberDescriptor member)
         => IsStringMember(member) || member.BaseTypeName is "float[]" or "System.Single[]";
-
-    private static bool IsNumericType(string baseTypeName)
-        => baseTypeName is "int" or "System.Int32"
-            or "long" or "System.Int64"
-            or "short" or "System.Int16"
-            or "byte" or "System.Byte"
-            or "sbyte" or "System.SByte"
-            or "uint" or "System.UInt32"
-            or "ulong" or "System.UInt64"
-            or "ushort" or "System.UInt16"
-            or "double" or "System.Double"
-            or "float" or "System.Single"
-            or "decimal" or "System.Decimal"
-            or "System.Half"
-            or "System.Int128"
-            or "System.UInt128"
-            or "System.Numerics.BigInteger";
 
     private static void EmitValidateMethod(
         SourceBuilder builder,
@@ -215,7 +198,7 @@ public sealed partial class JsonlRecordBinderGenerator
                 builder.AppendLine("}");
             }
 
-            if (member.Validation.HasRange && IsNumericType(member.BaseTypeName))
+            if (member.Validation.HasRange && ParsedValidationRules.IsNumericType(member.BaseTypeName))
             {
                 var valueExpr = member.IsNullable ? $"val_{member.MemberName}" : memberExpr;
                 if (member.Validation.BuildRangeViolationCondition(valueExpr, member.BaseTypeName) is { } rangeCondition)

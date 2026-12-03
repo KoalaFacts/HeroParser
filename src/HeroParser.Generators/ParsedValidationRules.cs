@@ -49,6 +49,15 @@ internal readonly record struct ParsedValidationRules(
         || !double.IsNaN(RangeMin) || !double.IsNaN(RangeMax)
         || Pattern != null;
 
+    /// <summary>Gets whether any validation constraint is active, optionally excluding <see cref="NotNull"/>.</summary>
+    internal bool HasAny(bool excludeNotNull)
+        => (!excludeNotNull && NotNull)
+        || NotEmpty
+        || MaxLength >= 0
+        || MinLength >= 0
+        || HasRange
+        || Pattern != null;
+
     internal bool HasRangeMin => !double.IsNaN(RangeMin);
 
     internal bool HasRangeMax => !double.IsNaN(RangeMax);

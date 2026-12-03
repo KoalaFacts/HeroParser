@@ -100,9 +100,35 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.AppendLine();
     }
 
+    private static SpanValidationCodeEmitter CreateFixedWidthValidationEmitter(MemberDescriptor member, bool isByte)
+    {
+        var spanVar = isByte ? "utf8" : "span";
+        var nullOrWs = isByte
+            ? "utf8.IsEmpty || FixedWidthUtf8BindingHelper.IsNullOrWhiteSpace(utf8)"
+            : "span.IsEmpty || span.IsWhiteSpace()";
+        var patternField = isByte
+            ? $"_byte_pattern_{member.MemberName}"
+            : $"_pattern_{member.MemberName}";
+        var rawValue = isByte
+            ? "FixedWidthUtf8BindingHelper.Decode(utf8)"
+            : "new string(span)";
+
+        return new SpanValidationCodeEmitter(new SpanValidationEmitSpec(
+            member.Validation,
+            member.MemberName,
+            member.BaseTypeName,
+            $"instance.{member.MemberName}",
+            spanVar,
+            nullOrWs,
+            patternField,
+            member.Start.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "null",
+            rawValue));
+    }
+
     private static void EmitGeneratedByteBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
     {
-        bool anyValidation = HasAnyValidation(members);
+        bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
 
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
         builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, global::HeroParser.FixedWidths.FixedWidthByteSpanRow row, List<ValidationError>? errors = null)");
@@ -132,6 +158,8 @@ public sealed partial class FixedWidthRecordBinderGenerator
 
     private static void EmitGeneratedBytePropertyBinding(SourceBuilder builder, MemberDescriptor member)
     {
+        var validationEmitter = CreateFixedWidthValidationEmitter(member, isByte: true);
+
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine($"var field = row.GetField({member.Start}, {member.Length}, (byte){new CSharpCharLiteral(member.PadChar).Quoted}, {FIELD_ALIGNMENT_TYPE}.{member.Alignment});");
@@ -146,11 +174,11 @@ public sealed partial class FixedWidthRecordBinderGenerator
             builder.Indent();
             if (member.Validation.NotNull)
             {
-                EmitByteAddValidationError(builder, member, "NotNull", "Value is required");
+                validationEmitter.EmitAddError(builder, "NotNull", "Value is required");
             }
             else
             {
-                EmitByteAddValidationError(builder, member, "NotEmpty", "Value must not be empty or whitespace");
+                validationEmitter.EmitAddError(builder, "NotEmpty", "Value must not be empty or whitespace");
             }
             builder.AppendLine("valid = false;");
             builder.Unindent();
@@ -163,9 +191,9 @@ public sealed partial class FixedWidthRecordBinderGenerator
 
         EmitByteInlineParsingLogic(builder, member);
 
-        if (HasAnyValidation(member, excludeNotNull: true))
+        if (member.Validation.HasAny(excludeNotNull: true))
         {
-            EmitByteValidationChecks(builder, member, excludeNotNull: true);
+            validationEmitter.EmitChecks(builder, excludeNotNull: true);
         }
 
         builder.Unindent();

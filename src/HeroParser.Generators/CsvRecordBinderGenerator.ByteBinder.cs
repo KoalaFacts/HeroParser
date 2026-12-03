@@ -155,9 +155,28 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
     }
 
+    private static SpanValidationCodeEmitter CreateCsvValidationEmitter(MemberDescriptor member, bool isByte)
+    {
+        var indexField = $"_{member.MemberName}Index";
+        var spanVar = isByte ? "utf8" : "span";
+        var columnNameExpr = member.AttributeIndex.HasValue ? "null" : $"\"{member.HeaderName}\"";
+        var memberExpr = member.GetterFactory is null ? $"_val_{member.MemberName}" : $"instance.{member.MemberName}";
+        return new SpanValidationCodeEmitter(new SpanValidationEmitSpec(
+            member.Validation,
+            member.MemberName,
+            member.BaseTypeName,
+            memberExpr,
+            spanVar,
+            $"IsAllAsciiWhiteSpace({spanVar})",
+            $"_pattern_{member.MemberName}",
+            indexField,
+            columnNameExpr,
+            $"row[{indexField}].ToString()"));
+    }
+
     private static void EmitByteBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
     {
-        bool anyValidation = HasAnyValidation(members);
+        bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
 
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
         builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, {BYTE_ROW_TYPE} row, int rowNumber, List<ValidationError>? errors = null)");
@@ -190,6 +209,7 @@ public sealed partial class CsvRecordBinderGenerator
     {
         var indexField = $"_{member.MemberName}Index";
         var isRequired = !member.IsNullable && member.BaseTypeName != "string";
+        var validationEmitter = CreateCsvValidationEmitter(member, isByte: true);
 
         builder.AppendLine($"if ((uint){indexField} < (uint)columnCount)");
         builder.AppendLine("{");
@@ -205,11 +225,11 @@ public sealed partial class CsvRecordBinderGenerator
             builder.Indent();
             if (member.Validation.NotNull)
             {
-                EmitAddValidationError(builder, member, "NotNull", "Value is required");
+                validationEmitter.EmitAddError(builder, "NotNull", "Value is required");
             }
             else
             {
-                EmitAddValidationError(builder, member, "NotEmpty", "Value must not be empty or whitespace");
+                validationEmitter.EmitAddError(builder, "NotEmpty", "Value must not be empty or whitespace");
             }
             builder.AppendLine("valid = false;");
             builder.Unindent();
@@ -221,16 +241,16 @@ public sealed partial class CsvRecordBinderGenerator
         builder.Indent();
 
         // Emit inline parsing logic
-        bool useLocalForValidation = member.GetterFactory is null && HasAnyValidation(member, excludeNotNull: true);
+        bool useLocalForValidation = member.GetterFactory is null && member.Validation.HasAny(excludeNotNull: true);
         if (useLocalForValidation)
             builder.AppendLine($"{member.TypeName} _val_{member.MemberName} = default!;");
 
         EmitByteInlineParsingLogic(builder, member, useLocalForValidation);
 
         // Emit validation checks after parsing
-        if (HasAnyValidation(member, excludeNotNull: true))
+        if (member.Validation.HasAny(excludeNotNull: true))
         {
-            EmitValidationChecks(builder, member, excludeNotNull: true);
+            validationEmitter.EmitChecks(builder, excludeNotNull: true);
         }
 
         builder.Unindent();

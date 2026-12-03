@@ -11,174 +11,96 @@ public sealed partial class CsvRecordBinderGenerator
 {
     private static void EmitCharInlineParsingLogic(SourceBuilder builder, MemberDescriptor member, bool useLocalForValidation)
     {
-        var baseType = member.BaseTypeName;
         var propertyName = member.MemberName;
 
-        switch (baseType)
+        if (PrimitiveParseDescriptor.TryResolve(member.BaseTypeName, out var primitive))
         {
-            case "string":
-                if (useLocalForValidation)
-                {
-                    builder.AppendLine($"_val_{propertyName} = text;");
-                    builder.AppendLine($"instance.{propertyName} = _val_{propertyName};");
-                }
-                else
-                {
-                    builder.AppendLine($"instance.{propertyName} = text;");
-                }
-                break;
+            switch (primitive.Category)
+            {
+                case PrimitiveParseCategory.String:
+                    if (useLocalForValidation)
+                    {
+                        builder.AppendLine($"_val_{propertyName} = text;");
+                        builder.AppendLine($"instance.{propertyName} = _val_{propertyName};");
+                    }
+                    else
+                    {
+                        builder.AppendLine($"instance.{propertyName} = text;");
+                    }
+                    return;
 
-            case "int":
-            case "System.Int32":
-                EmitCharNumericParsing(builder, member, "TryParseInt32", useLocalForValidation);
-                break;
+                case PrimitiveParseCategory.Integer:
+                case PrimitiveParseCategory.Decimal:
+                case PrimitiveParseCategory.Float:
+                    EmitCharNumericParsing(builder, member, primitive.TryParseMethod, primitive.CsvPassesCulture, useLocalForValidation);
+                    return;
 
-            case "long":
-            case "System.Int64":
-                EmitCharNumericParsing(builder, member, "TryParseInt64", useLocalForValidation);
-                break;
+                case PrimitiveParseCategory.Boolean:
+                    EmitCharBooleanParsing(builder, member);
+                    return;
 
-            case "short":
-            case "System.Int16":
-                EmitCharNumericParsing(builder, member, "TryParseInt16", useLocalForValidation);
-                break;
+                case PrimitiveParseCategory.DateTime:
+                    EmitCharDateTimeParsing(builder, member, primitive.TryParseMethod);
+                    return;
 
-            case "byte":
-            case "System.Byte":
-                EmitCharNumericParsing(builder, member, "TryParseByte", useLocalForValidation);
-                break;
+                case PrimitiveParseCategory.TimeSpan:
+                    EmitDateTimeParsingWithFormat(builder, member, primitive.TryParseMethod, isByte: false);
+                    return;
 
-            case "uint":
-            case "System.UInt32":
-                EmitCharNumericParsing(builder, member, "TryParseUInt32", useLocalForValidation);
-                break;
+                case PrimitiveParseCategory.Guid:
+                    EmitCharGuidParsing(builder, member);
+                    return;
 
-            case "ulong":
-            case "System.UInt64":
-                EmitCharNumericParsing(builder, member, "TryParseUInt64", useLocalForValidation);
-                break;
+                case PrimitiveParseCategory.Char:
+                    EmitTryParseScalar(builder, member, primitive.TryParseMethod, isByte: false);
+                    return;
 
-            case "ushort":
-            case "System.UInt16":
-                EmitCharNumericParsing(builder, member, "TryParseUInt16", useLocalForValidation);
-                break;
+                case PrimitiveParseCategory.Uri:
+                    EmitUriParsing(builder, member, isByte: false);
+                    return;
 
-            case "sbyte":
-            case "System.SByte":
-                EmitCharNumericParsing(builder, member, "TryParseSByte", useLocalForValidation);
-                break;
+                case PrimitiveParseCategory.ByteArray:
+                    EmitBase64BytesParsing(builder, member, isByte: false);
+                    return;
 
-            case "decimal":
-            case "System.Decimal":
-                EmitCharNumericParsing(builder, member, "TryParseDecimal", useLocalForValidation);
-                break;
+                default:
+                    break;
+            }
+        }
 
-            case "double":
-            case "System.Double":
-                EmitCharNumericParsing(builder, member, "TryParseDouble", useLocalForValidation);
-                break;
-
-            case "float":
-            case "System.Single":
-                EmitCharNumericParsing(builder, member, "TryParseSingle", useLocalForValidation);
-                break;
-
-            case "bool":
-            case "System.Boolean":
-                EmitCharBooleanParsing(builder, member);
-                break;
-
-            case "System.DateTime":
-                EmitCharDateTimeParsing(builder, member, "TryParseDateTime");
-                break;
-
-            case "System.DateTimeOffset":
-                EmitCharDateTimeParsing(builder, member, "TryParseDateTimeOffset");
-                break;
-
-            case "System.DateOnly":
-                EmitCharDateTimeParsing(builder, member, "TryParseDateOnly");
-                break;
-
-            case "System.TimeOnly":
-                EmitCharDateTimeParsing(builder, member, "TryParseTimeOnly");
-                break;
-
-            case "System.Guid":
-                EmitCharGuidParsing(builder, member);
-                break;
-
-            case "char":
-            case "System.Char":
-                EmitTryParseScalar(builder, member, "TryParseChar", isByte: false);
-                break;
-
-            case "System.TimeSpan":
-                EmitDateTimeParsingWithFormat(builder, member, "TryParseTimeSpan", isByte: false);
-                break;
-
-            case "System.Half":
-                EmitCharNumericParsing(builder, member, "TryParseHalf", useLocalForValidation);
-                break;
-
-            case "System.Int128":
-                EmitCharNumericParsing(builder, member, "TryParseInt128", useLocalForValidation);
-                break;
-
-            case "System.UInt128":
-                EmitCharNumericParsing(builder, member, "TryParseUInt128", useLocalForValidation);
-                break;
-
-            case "System.Numerics.BigInteger":
-                EmitCharNumericParsing(builder, member, "TryParseBigInteger", useLocalForValidation);
-                break;
-
-            case "System.Uri":
-                EmitUriParsing(builder, member, isByte: false);
-                break;
-
-            case "byte[]":
-            case "System.Byte[]":
-                EmitBase64BytesParsing(builder, member, isByte: false);
-                break;
-
-            default:
-                if (member.IsEnum)
-                {
-                    EmitCharEnumParsing(builder, member);
-                }
-                else if (member.IsSpanParsable || member.IsUtf8SpanParsable)
-                {
-                    EmitSpanParsableParsing(builder, member, isByte: false);
-                }
-                else if (useLocalForValidation)
-                {
-                    builder.AppendLine($"_val_{propertyName} = new string(span);");
-                    builder.AppendLine($"instance.{propertyName} = _val_{propertyName};");
-                }
-                else
-                {
-                    builder.AppendLine($"instance.{propertyName} = new string(span);");
-                }
-                break;
+        if (member.IsEnum)
+        {
+            EmitCharEnumParsing(builder, member);
+        }
+        else if (member.IsSpanParsable || member.IsUtf8SpanParsable)
+        {
+            EmitSpanParsableParsing(builder, member, isByte: false);
+        }
+        else if (useLocalForValidation)
+        {
+            builder.AppendLine($"_val_{propertyName} = new string(span);");
+            builder.AppendLine($"instance.{propertyName} = _val_{propertyName};");
+        }
+        else
+        {
+            builder.AppendLine($"instance.{propertyName} = new string(span);");
         }
     }
 
-    private static void EmitCharNumericParsing(SourceBuilder builder, MemberDescriptor member, string parseMethod, bool useLocalForValidation)
+    private static void EmitCharNumericParsing(
+        SourceBuilder builder,
+        MemberDescriptor member,
+        string parseMethod,
+        bool passCulture,
+        bool useLocalForValidation)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
         var isNullable = member.IsNullable;
-        var baseType = member.BaseTypeName;
 
-        string tryCondition = baseType switch
-        {
-            "decimal" or "System.Decimal" => $"column.TryParseDecimal(out var parsed_{propertyName}, _culture)",
-            "double" or "System.Double" => $"column.TryParseDouble(out var parsed_{propertyName}, _culture)",
-            "float" or "System.Single" => $"column.TryParseSingle(out var parsed_{propertyName}, _culture)",
-            "System.Half" or "System.Int128" or "System.UInt128" or "System.Numerics.BigInteger" => $"column.{parseMethod}(out var parsed_{propertyName}, _culture)",
-            _ => $"column.{parseMethod}(out var parsed_{propertyName})"
-        };
+        string tryCondition = passCulture
+            ? $"column.{parseMethod}(out var parsed_{propertyName}, _culture)"
+            : $"column.{parseMethod}(out var parsed_{propertyName})";
 
         builder.AppendLine($"if ({tryCondition})");
         if (useLocalForValidation)

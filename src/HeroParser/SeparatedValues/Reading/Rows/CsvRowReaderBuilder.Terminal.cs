@@ -142,30 +142,7 @@ public sealed partial class CsvRowReaderBuilder
                 read += n;
             }
 
-            if (read == 4 && bom[0] == 0xFF && bom[1] == 0xFE && bom[2] == 0x00 && bom[3] == 0x00)
-            {
-                input = new Utf16ToUtf8ReadStream(countingStream, Encoding.UTF32);
-            }
-            else if (read == 4 && bom[0] == 0x00 && bom[1] == 0x00 && bom[2] == 0xFE && bom[3] == 0xFF)
-            {
-                input = new Utf16ToUtf8ReadStream(countingStream, new UTF32Encoding(bigEndian: true, byteOrderMark: true));
-            }
-            else if (read >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
-            {
-                Encoding utf16 = bom[0] == 0xFF ? Encoding.Unicode : Encoding.BigEndianUnicode;
-                Stream remainder = read > 2
-                    ? new PrefixReadStream(countingStream, bom[2..read], leaveOpen: false)
-                    : countingStream;
-                input = new Utf16ToUtf8ReadStream(remainder, utf16);
-            }
-            else if (countingStream.CanSeek)
-            {
-                countingStream.Position = 0;
-            }
-            else if (read > 0)
-            {
-                input = new PrefixReadStream(countingStream, bom[..read], leaveOpen: false);
-            }
+            input = EncodingBomSniffer.WrapStreamAsUtf8(countingStream, bom.AsSpan(0, read), leaveOpen: false, out _);
 
             // MaxInputSizeReadStream already counted the raw decompressed bytes before BOM/UTF-16 transcoding.
             var readerOptions = options.MaxInputSize is not null

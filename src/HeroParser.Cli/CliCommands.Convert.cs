@@ -73,12 +73,13 @@ internal sealed partial class CliCommands
                 }
 
                 var (sample, sampleLength) = ReadCsvSample(inputPath);
-                if (IsUtf32LittleEndian(sample, sampleLength) || IsUtf32BigEndian(sample, sampleLength))
+                DetectedBom bom = EncodingBomSniffer.Detect(sample.AsSpan(0, sampleLength));
+                if (bom.IsUtf32)
                 {
                     console.Error("CSV import plans support UTF-8 only; this file has a UTF-32 BOM.");
                     return false;
                 }
-                if (IsUtf16LittleEndian(sample, sampleLength) || IsUtf16BigEndian(sample, sampleLength))
+                if (bom.IsUtf16)
                 {
                     console.Error("CSV import plans support UTF-8 only; this file has a UTF-16 BOM.");
                     return false;

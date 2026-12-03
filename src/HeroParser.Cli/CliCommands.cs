@@ -62,33 +62,8 @@ internal sealed partial class CliCommands
         try
         {
             var (bytes, length) = ReadCsvSample(path);
-            bool utf32LittleEndian = IsUtf32LittleEndian(bytes, length);
-            bool utf32BigEndian = IsUtf32BigEndian(bytes, length);
-            bool utf16LittleEndian = IsUtf16LittleEndian(bytes, length);
-            bool utf16BigEndian = IsUtf16BigEndian(bytes, length);
-            bool hasBom = length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF;
-            string content;
-            if (utf32LittleEndian || utf32BigEndian)
-            {
-                int payloadBytes = length - 4;
-                int alignedBytes = payloadBytes - (payloadBytes % 4);
-                Encoding utf32 = utf32LittleEndian
-                    ? Encoding.UTF32
-                    : new UTF32Encoding(bigEndian: true, byteOrderMark: true);
-                content = utf32.GetString(bytes, 4, alignedBytes);
-            }
-            else if (utf16LittleEndian || utf16BigEndian)
-            {
-                int payloadBytes = length - 2;
-                int alignedBytes = payloadBytes - (payloadBytes % 2);
-                content = utf16LittleEndian
-                    ? Encoding.Unicode.GetString(bytes, 2, alignedBytes)
-                    : Encoding.BigEndianUnicode.GetString(bytes, 2, alignedBytes);
-            }
-            else
-            {
-                content = Encoding.UTF8.GetString(bytes, hasBom ? 3 : 0, length - (hasBom ? 3 : 0));
-            }
+            DetectedBom bom = EncodingBomSniffer.Detect(bytes.AsSpan(0, length));
+            string content = EncodingBomSniffer.DecodeSample(bytes.AsSpan(0, length));
 
             // Delimiter detection
             var detection = CsvDelimiterDetector.Detect(content);
@@ -108,11 +83,16 @@ internal sealed partial class CliCommands
             table.AddColumn("[blue bold]Value[/]");
 
             table.AddRow("File Path", path);
-            table.AddRow("Encoding", utf32LittleEndian ? "UTF-32 LE with BOM"
-                : utf32BigEndian ? "UTF-32 BE with BOM"
-                : utf16LittleEndian ? "UTF-16 LE with BOM"
-                : utf16BigEndian ? "UTF-16 BE with BOM"
-                : hasBom ? "UTF-8 with BOM" : "UTF-8 or ASCII (assumed)");
+            string encodingLabel = bom.Kind switch
+            {
+                BomKind.Utf32LittleEndian => "UTF-32 LE with BOM",
+                BomKind.Utf32BigEndian => "UTF-32 BE with BOM",
+                BomKind.Utf16LittleEndian => "UTF-16 LE with BOM",
+                BomKind.Utf16BigEndian => "UTF-16 BE with BOM",
+                BomKind.Utf8 => "UTF-8 with BOM",
+                _ => "UTF-8 or ASCII (assumed)"
+            };
+            table.AddRow("Encoding", encodingLabel);
             table.AddRow("Detected Delimiter", readableDelimiter);
 
             string confColor = detection.Confidence >= 80 ? "green" : (detection.Confidence >= 50 ? "yellow" : "red");
@@ -198,12 +178,13 @@ internal sealed partial class CliCommands
             {
                 options = plan.ToValidationOptions();
                 var (sample, sampleLength) = ReadCsvSample(path);
-                if (IsUtf32LittleEndian(sample, sampleLength) || IsUtf32BigEndian(sample, sampleLength))
+                DetectedBom bom = EncodingBomSniffer.Detect(sample.AsSpan(0, sampleLength));
+                if (bom.IsUtf32)
                 {
                     console.Error("CSV import plans support UTF-8 only; this file has a UTF-32 BOM.");
                     return false;
                 }
-                if (IsUtf16LittleEndian(sample, sampleLength) || IsUtf16BigEndian(sample, sampleLength))
+                if (bom.IsUtf16)
                 {
                     console.Error("CSV import plans support UTF-8 only; this file has a UTF-16 BOM.");
                     return false;
@@ -410,8 +391,7 @@ internal sealed partial class CliCommands
         string path, char? delimiter)
     {
         var (sample, sampleLength) = ReadCsvSample(path);
-        bool utf16 = IsUtf16LittleEndian(sample, sampleLength) || IsUtf16BigEndian(sample, sampleLength);
-        char detectedDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength, utf16);
+        char detectedDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength);
         await using var reader = Csv.Read()
             .WithDelimiter(detectedDelimiter)
             .WithMaxRows(int.MaxValue)

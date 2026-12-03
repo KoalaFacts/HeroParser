@@ -424,40 +424,8 @@ public static class CsvToHtbConverter
             bytesRead += read;
         }
 
-        if (bytesRead == 4 && bom[0] == 0xFF && bom[1] == 0xFE && bom[2] == 0x00 && bom[3] == 0x00)
-            return (new Utf16ToUtf8ReadStream(csvStream, Encoding.UTF32, leaveOpen: true), true);
-
-        if (bytesRead == 4 && bom[0] == 0x00 && bom[1] == 0x00 && bom[2] == 0xFE && bom[3] == 0xFF)
-            return (new Utf16ToUtf8ReadStream(csvStream, new UTF32Encoding(bigEndian: true, byteOrderMark: true), leaveOpen: true), true);
-
-        if (bytesRead >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
-        {
-            Encoding utf16 = bom[0] == 0xFF ? Encoding.Unicode : Encoding.BigEndianUnicode;
-            if (bytesRead > 2)
-            {
-                if (csvStream.CanSeek)
-                {
-                    csvStream.Seek(-(bytesRead - 2), SeekOrigin.Current);
-                    return (new Utf16ToUtf8ReadStream(csvStream, utf16, leaveOpen: true), true);
-                }
-
-                var remainder = new PrefixReadStream(csvStream, bom[2..bytesRead], leaveOpen: true);
-                return (new Utf16ToUtf8ReadStream(remainder, utf16, leaveOpen: false), true);
-            }
-
-            return (new Utf16ToUtf8ReadStream(csvStream, utf16, leaveOpen: true), true);
-        }
-
-        if (bytesRead == 0)
-            return (csvStream, false);
-
-        if (csvStream.CanSeek)
-        {
-            csvStream.Seek(-bytesRead, SeekOrigin.Current);
-            return (csvStream, false);
-        }
-
-        return (new PrefixReadStream(csvStream, bom[..bytesRead], leaveOpen: true), true);
+        Stream wrapped = EncodingBomSniffer.WrapStreamAsUtf8(csvStream, bom.AsSpan(0, bytesRead), leaveOpen: true, out bool wrappedNewStream);
+        return (wrapped, wrappedNewStream);
     }
 
     private static int[] MapHeaders<T>(CsvRow<T> headerRow, HtbSchema schema, CsvToHtbOptions options)

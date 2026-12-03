@@ -102,16 +102,12 @@ internal sealed class NonEmptyGZipWriteStream(FileStream inner, CompressionLevel
         if (disposing && !disposed)
         {
             disposed = true;
-            try
+            using (inner)
             {
                 if (gzip is not null)
                     gzip.Dispose();
                 else
                     inner.Write(emptyGzipMember);
-            }
-            finally
-            {
-                inner.Dispose();
             }
         }
 
@@ -124,16 +120,12 @@ internal sealed class NonEmptyGZipWriteStream(FileStream inner, CompressionLevel
             return;
 
         disposed = true;
-        try
+        await using (inner.ConfigureAwait(false))
         {
             if (gzip is not null)
                 await gzip.DisposeAsync().ConfigureAwait(false);
             else
                 await inner.WriteAsync(emptyGzipMember).ConfigureAwait(false);
-        }
-        finally
-        {
-            await inner.DisposeAsync().ConfigureAwait(false);
         }
 
         GC.SuppressFinalize(this);

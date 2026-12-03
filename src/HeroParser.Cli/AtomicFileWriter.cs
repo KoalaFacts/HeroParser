@@ -33,10 +33,11 @@ internal sealed class AtomicFileWriter
             }
             catch (FileNotFoundException)
             {
+                existingMode = null;
             }
         }
 
-        string? stagingPath = Path.Combine(dir, $".hp-{Guid.NewGuid():N}.tmp");
+        string? stagingPath = Path.Join(dir, $".hp-{Guid.NewGuid():N}.tmp");
         try
         {
             if (!OperatingSystem.IsWindows())
@@ -72,9 +73,9 @@ internal sealed class AtomicFileWriter
                 {
                     File.Delete(stagingPath);
                 }
-                catch
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {
-                    // Best-effort cleanup of temp file
+                    System.Diagnostics.Debug.WriteLine(ex.Message);
                 }
             }
         }

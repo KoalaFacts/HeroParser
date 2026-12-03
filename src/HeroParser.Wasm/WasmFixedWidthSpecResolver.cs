@@ -71,11 +71,9 @@ internal sealed class WasmFixedWidthSpecResolver
         }
 
         rowWidth = 0;
-        foreach (var col in sortedSpecs)
+        for (int i = 0; i < sortedSpecs.Length; i++)
         {
-            int end = col.Start + col.Length;
-            if (end > rowWidth)
-                rowWidth = end;
+            rowWidth = Math.Max(rowWidth, sortedSpecs[i].Start + sortedSpecs[i].Length);
         }
 
         return resolved;

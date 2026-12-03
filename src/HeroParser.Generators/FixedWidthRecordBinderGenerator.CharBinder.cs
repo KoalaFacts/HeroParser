@@ -85,7 +85,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
 
     private static void EmitGeneratedBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
     {
-        bool anyValidation = HasAnyValidation(members);
+        bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
 
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
         builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, global::HeroParser.FixedWidths.FixedWidthCharSpanRow row, List<ValidationError>? errors = null)");
@@ -115,6 +115,8 @@ public sealed partial class FixedWidthRecordBinderGenerator
 
     private static void EmitGeneratedPropertyBinding(SourceBuilder builder, MemberDescriptor member)
     {
+        var validationEmitter = CreateFixedWidthValidationEmitter(member, isByte: false);
+
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine($"var field = row.GetField({member.Start}, {member.Length}, {new CSharpCharLiteral(member.PadChar).Quoted}, {FIELD_ALIGNMENT_TYPE}.{member.Alignment});");
@@ -129,11 +131,11 @@ public sealed partial class FixedWidthRecordBinderGenerator
             builder.Indent();
             if (member.Validation.NotNull)
             {
-                EmitAddValidationError(builder, member, "NotNull", "Value is required");
+                validationEmitter.EmitAddError(builder, "NotNull", "Value is required");
             }
             else
             {
-                EmitAddValidationError(builder, member, "NotEmpty", "Value must not be empty or whitespace");
+                validationEmitter.EmitAddError(builder, "NotEmpty", "Value must not be empty or whitespace");
             }
             builder.AppendLine("valid = false;");
             builder.Unindent();
@@ -148,9 +150,9 @@ public sealed partial class FixedWidthRecordBinderGenerator
         EmitInlineParsingLogic(builder, member);
 
         // Emit validation checks after parsing
-        if (HasAnyValidation(member, excludeNotNull: true))
+        if (member.Validation.HasAny(excludeNotNull: true))
         {
-            EmitValidationChecks(builder, member, excludeNotNull: true);
+            validationEmitter.EmitChecks(builder, excludeNotNull: true);
         }
 
         builder.Unindent();

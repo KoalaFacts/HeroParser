@@ -11,149 +11,60 @@ public sealed partial class FixedWidthRecordBinderGenerator
 {
     private static void EmitByteInlineParsingLogic(SourceBuilder builder, MemberDescriptor member)
     {
-        var baseType = member.BaseTypeName;
-
-#pragma warning disable IDE0010 // Populate switch - intentionally not exhaustive
-        switch (baseType)
+        if (PrimitiveParseDescriptor.TryResolve(member.BaseTypeName, out var primitive))
         {
-            case "string":
-                builder.AppendLine($"instance.{member.MemberName} = FixedWidthUtf8BindingHelper.Decode(utf8);");
-                break;
-
-            case "int":
-            case "System.Int32":
-                EmitByteNumericParsing(builder, member, "TryParseInt32", "int");
-                break;
-
-            case "long":
-            case "System.Int64":
-                EmitByteNumericParsing(builder, member, "TryParseInt64", "long");
-                break;
-
-            case "short":
-            case "System.Int16":
-                EmitByteNumericParsing(builder, member, "TryParseInt16", "short");
-                break;
-
-            case "byte":
-            case "System.Byte":
-                EmitByteNumericParsing(builder, member, "TryParseByte", "byte");
-                break;
-
-            case "uint":
-            case "System.UInt32":
-                EmitByteNumericParsing(builder, member, "TryParseUInt32", "uint");
-                break;
-
-            case "ulong":
-            case "System.UInt64":
-                EmitByteNumericParsing(builder, member, "TryParseUInt64", "ulong");
-                break;
-
-            case "ushort":
-            case "System.UInt16":
-                EmitByteNumericParsing(builder, member, "TryParseUInt16", "ushort");
-                break;
-
-            case "sbyte":
-            case "System.SByte":
-                EmitByteNumericParsing(builder, member, "TryParseSByte", "sbyte");
-                break;
-
-            case "decimal":
-            case "System.Decimal":
-                EmitByteNumericParsing(builder, member, "TryParseDecimal", "decimal");
-                break;
-
-            case "double":
-            case "System.Double":
-                EmitByteNumericParsing(builder, member, "TryParseDouble", "double");
-                break;
-
-            case "float":
-            case "System.Single":
-                EmitByteNumericParsing(builder, member, "TryParseSingle", "float");
-                break;
-
-            case "System.Half":
-                EmitByteNumericParsing(builder, member, "TryParseHalf", "Half");
-                break;
-
-            case "System.Int128":
-                EmitByteNumericParsing(builder, member, "TryParseInt128", "Int128");
-                break;
-
-            case "System.UInt128":
-                EmitByteNumericParsing(builder, member, "TryParseUInt128", "UInt128");
-                break;
-
-            case "System.Numerics.BigInteger":
-                EmitByteNumericParsing(builder, member, "TryParseBigInteger", "BigInteger");
-                break;
-
-            case "bool":
-            case "System.Boolean":
-                EmitByteBooleanParsing(builder, member);
-                break;
-
-            case "char":
-            case "System.Char":
-                EmitByteSimpleParsing(builder, member, "TryParseChar", "char", nullableAssignsDefault: false);
-                break;
-
-            case "System.DateTime":
-                EmitByteDateTimeParsing(builder, member, "DateTime");
-                break;
-
-            case "System.DateTimeOffset":
-                EmitByteDateTimeParsing(builder, member, "DateTimeOffset");
-                break;
-
-            case "System.DateOnly":
-                EmitByteDateTimeParsing(builder, member, "DateOnly");
-                break;
-
-            case "System.TimeOnly":
-                EmitByteDateTimeParsing(builder, member, "TimeOnly");
-                break;
-
-            case "System.TimeSpan":
-                EmitByteDateTimeParsing(builder, member, "TimeSpan");
-                break;
-
-            case "System.Guid":
-                EmitByteSimpleParsing(builder, member, "TryParseGuid", "Guid", nullableAssignsDefault: false);
-                break;
-
-            case "System.Uri":
-                EmitByteSimpleParsing(builder, member, "TryParseUri", "Uri", nullableAssignsDefault: true);
-                break;
-
-            case "byte[]":
-            case "System.Byte[]":
-                EmitByteSimpleParsing(builder, member, "TryParseBase64Bytes", "byte[]", nullableAssignsDefault: true);
-                break;
-
-            default:
-                if (member.IsEnum)
-                {
-                    EmitByteEnumParsing(builder, member);
-                }
-                else if (member.IsUtf8SpanParsable)
-                {
-                    EmitByteSpanParsableParsing(builder, member, "TryParseUtf8Isomorphic");
-                }
-                else if (member.IsSpanParsable)
-                {
-                    EmitByteSpanParsableParsing(builder, member, "TryParseIsomorphic");
-                }
-                else
-                {
+            switch (primitive.Category)
+            {
+                case PrimitiveParseCategory.String:
                     builder.AppendLine($"instance.{member.MemberName} = FixedWidthUtf8BindingHelper.Decode(utf8);");
-                }
-                break;
+                    return;
+
+                case PrimitiveParseCategory.Integer:
+                case PrimitiveParseCategory.Decimal:
+                case PrimitiveParseCategory.Float:
+                    EmitByteNumericParsing(builder, member, primitive.TryParseMethod, primitive.ErrorTypeName);
+                    return;
+
+                case PrimitiveParseCategory.Boolean:
+                    EmitByteBooleanParsing(builder, member);
+                    return;
+
+                case PrimitiveParseCategory.DateTime:
+                case PrimitiveParseCategory.TimeSpan:
+                    EmitByteDateTimeParsing(builder, member, primitive.ErrorTypeName);
+                    return;
+
+                case PrimitiveParseCategory.Char:
+                case PrimitiveParseCategory.Guid:
+                case PrimitiveParseCategory.Uri:
+                case PrimitiveParseCategory.ByteArray:
+                    var helperMethod = primitive.Category == PrimitiveParseCategory.ByteArray
+                        ? "TryParseBase64Bytes"
+                        : primitive.TryParseMethod;
+                    EmitByteSimpleParsing(builder, member, helperMethod, primitive.ErrorTypeName, primitive.FixedWidthByteNullableAssignsDefault);
+                    return;
+
+                default:
+                    break;
+            }
         }
-#pragma warning restore IDE0010
+
+        if (member.IsEnum)
+        {
+            EmitByteEnumParsing(builder, member);
+        }
+        else if (member.IsUtf8SpanParsable)
+        {
+            EmitByteSpanParsableParsing(builder, member, "TryParseUtf8Isomorphic");
+        }
+        else if (member.IsSpanParsable)
+        {
+            EmitByteSpanParsableParsing(builder, member, "TryParseIsomorphic");
+        }
+        else
+        {
+            builder.AppendLine($"instance.{member.MemberName} = FixedWidthUtf8BindingHelper.Decode(utf8);");
+        }
     }
 
     private static void EmitByteNumericParsing(SourceBuilder builder, MemberDescriptor member, string helperMethod, string typeName)

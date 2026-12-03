@@ -14,149 +14,72 @@ public sealed partial class FixedWidthRecordBinderGenerator
 
     private static void EmitCharParsingSwitch(SourceBuilder builder, MemberDescriptor member, string cultureVar, bool honorValidationNotNull)
     {
-        var baseType = member.BaseTypeName;
-
-#pragma warning disable IDE0010 // Populate switch - intentionally not exhaustive
-        switch (baseType)
+        if (PrimitiveParseDescriptor.TryResolve(member.BaseTypeName, out var primitive))
         {
-            case "string":
-                builder.AppendLine($"instance.{member.MemberName} = new string(span);");
-                break;
-
-            case "int":
-            case "System.Int32":
-                EmitNumericParsing(builder, member, "int", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "long":
-            case "System.Int64":
-                EmitNumericParsing(builder, member, "long", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "short":
-            case "System.Int16":
-                EmitNumericParsing(builder, member, "short", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "byte":
-            case "System.Byte":
-                EmitNumericParsing(builder, member, "byte", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "uint":
-            case "System.UInt32":
-                EmitNumericParsing(builder, member, "uint", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "ulong":
-            case "System.UInt64":
-                EmitNumericParsing(builder, member, "ulong", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "ushort":
-            case "System.UInt16":
-                EmitNumericParsing(builder, member, "ushort", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "sbyte":
-            case "System.SByte":
-                EmitNumericParsing(builder, member, "sbyte", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.Int128":
-                EmitNumericParsing(builder, member, "global::System.Int128", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.UInt128":
-                EmitNumericParsing(builder, member, "global::System.UInt128", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.Numerics.BigInteger":
-                EmitNumericParsing(builder, member, "global::System.Numerics.BigInteger", "Integer", cultureVar, honorValidationNotNull);
-                break;
-
-            case "decimal":
-            case "System.Decimal":
-                EmitNumericParsing(builder, member, "decimal", "Number", cultureVar, honorValidationNotNull);
-                break;
-
-            case "double":
-            case "System.Double":
-                EmitFloatParsing(builder, member, "double", cultureVar, honorValidationNotNull);
-                break;
-
-            case "float":
-            case "System.Single":
-                EmitFloatParsing(builder, member, "float", cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.Half":
-                EmitFloatParsing(builder, member, "global::System.Half", cultureVar, honorValidationNotNull);
-                break;
-
-            case "bool":
-            case "System.Boolean":
-                EmitBooleanParsing(builder, member, honorValidationNotNull);
-                break;
-
-            case "char":
-            case "System.Char":
-                EmitCharParsing(builder, member, honorValidationNotNull);
-                break;
-
-            case "System.DateTime":
-                EmitDateTimeParsing(builder, member, "DateTime", cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.DateTimeOffset":
-                EmitDateTimeParsing(builder, member, "DateTimeOffset", cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.DateOnly":
-                EmitDateTimeParsing(builder, member, "DateOnly", cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.TimeOnly":
-                EmitDateTimeParsing(builder, member, "TimeOnly", cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.TimeSpan":
-                EmitTimeSpanParsing(builder, member, cultureVar, honorValidationNotNull);
-                break;
-
-            case "System.Guid":
-                EmitGuidParsing(builder, member, honorValidationNotNull);
-                break;
-
-            case "System.Uri":
-                EmitSimpleCharParsing(builder, member, "TryParseUri", "Uri", honorValidationNotNull);
-                break;
-
-            case "byte[]":
-            case "System.Byte[]":
-                EmitSimpleCharParsing(builder, member, "TryParseBase64Chars", "byte[]", honorValidationNotNull);
-                break;
-
-            default:
-                if (member.IsEnum)
-                {
-                    EmitEnumParsing(builder, member, honorValidationNotNull);
-                }
-                else if (member.IsSpanParsable)
-                {
-                    EmitSpanParsableParsing(builder, member, "TryParseSpan", cultureVar, honorValidationNotNull);
-                }
-                else if (member.IsUtf8SpanParsable)
-                {
-                    EmitSpanParsableParsing(builder, member, "TryParseUtf8Span", cultureVar, honorValidationNotNull);
-                }
-                else
-                {
+            switch (primitive.Category)
+            {
+                case PrimitiveParseCategory.String:
                     builder.AppendLine($"instance.{member.MemberName} = new string(span);");
-                }
-                break;
+                    return;
+
+                case PrimitiveParseCategory.Integer:
+                    EmitNumericParsing(builder, member, primitive.CSharpTypeName, "Integer", cultureVar, honorValidationNotNull);
+                    return;
+
+                case PrimitiveParseCategory.Decimal:
+                    EmitNumericParsing(builder, member, "decimal", "Number", cultureVar, honorValidationNotNull);
+                    return;
+
+                case PrimitiveParseCategory.Float:
+                    EmitFloatParsing(builder, member, primitive.CSharpTypeName, cultureVar, honorValidationNotNull);
+                    return;
+
+                case PrimitiveParseCategory.Boolean:
+                    EmitBooleanParsing(builder, member, honorValidationNotNull);
+                    return;
+
+                case PrimitiveParseCategory.Char:
+                    EmitCharParsing(builder, member, honorValidationNotNull);
+                    return;
+
+                case PrimitiveParseCategory.DateTime:
+                    EmitDateTimeParsing(builder, member, primitive.ErrorTypeName, cultureVar, honorValidationNotNull);
+                    return;
+
+                case PrimitiveParseCategory.TimeSpan:
+                    EmitTimeSpanParsing(builder, member, cultureVar, honorValidationNotNull);
+                    return;
+
+                case PrimitiveParseCategory.Guid:
+                    EmitGuidParsing(builder, member, honorValidationNotNull);
+                    return;
+
+                case PrimitiveParseCategory.Uri:
+                case PrimitiveParseCategory.ByteArray:
+                    EmitSimpleCharParsing(builder, member, primitive.TryParseMethod, primitive.ErrorTypeName, honorValidationNotNull);
+                    return;
+
+                default:
+                    break;
+            }
         }
-#pragma warning restore IDE0010
+
+        if (member.IsEnum)
+        {
+            EmitEnumParsing(builder, member, honorValidationNotNull);
+        }
+        else if (member.IsSpanParsable)
+        {
+            EmitSpanParsableParsing(builder, member, "TryParseSpan", cultureVar, honorValidationNotNull);
+        }
+        else if (member.IsUtf8SpanParsable)
+        {
+            EmitSpanParsableParsing(builder, member, "TryParseUtf8Span", cultureVar, honorValidationNotNull);
+        }
+        else
+        {
+            builder.AppendLine($"instance.{member.MemberName} = new string(span);");
+        }
     }
 
     private static void EmitNumericParsing(SourceBuilder builder, MemberDescriptor member, string typeName, string numberStyle, string cultureVar, bool honorValidationNotNull)

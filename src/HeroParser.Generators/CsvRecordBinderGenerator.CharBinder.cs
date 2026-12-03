@@ -144,7 +144,7 @@ public sealed partial class CsvRecordBinderGenerator
 
     private static void EmitCharBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
     {
-        bool anyValidation = HasAnyValidation(members);
+        bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
 
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
         builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, List<ValidationError>? errors = null)");
@@ -174,6 +174,7 @@ public sealed partial class CsvRecordBinderGenerator
     {
         var indexField = $"_{member.MemberName}Index";
         var isRequired = !member.IsNullable && member.BaseTypeName != "string";
+        var validationEmitter = CreateCsvValidationEmitter(member, isByte: false);
 
         builder.AppendLine($"if ((uint){indexField} < (uint)columnCount)");
         builder.AppendLine("{");
@@ -197,11 +198,11 @@ public sealed partial class CsvRecordBinderGenerator
             builder.Indent();
             if (member.Validation.NotNull)
             {
-                EmitCharAddValidationError(builder, member, "NotNull", "Value is required");
+                validationEmitter.EmitAddError(builder, "NotNull", "Value is required");
             }
             else
             {
-                EmitCharAddValidationError(builder, member, "NotEmpty", "Value must not be empty or whitespace");
+                validationEmitter.EmitAddError(builder, "NotEmpty", "Value must not be empty or whitespace");
             }
             builder.AppendLine("valid = false;");
             builder.Unindent();
@@ -213,16 +214,16 @@ public sealed partial class CsvRecordBinderGenerator
         builder.Indent();
 
         // Emit inline parsing logic
-        bool useLocalForValidation = member.GetterFactory is null && HasAnyValidation(member, excludeNotNull: true);
+        bool useLocalForValidation = member.GetterFactory is null && member.Validation.HasAny(excludeNotNull: true);
         if (useLocalForValidation)
             builder.AppendLine($"{member.TypeName} _val_{member.MemberName} = default!;");
 
         EmitCharInlineParsingLogic(builder, member, useLocalForValidation);
 
         // Emit validation checks after parsing
-        if (HasAnyValidation(member, excludeNotNull: true))
+        if (member.Validation.HasAny(excludeNotNull: true))
         {
-            EmitCharValidationChecks(builder, member, excludeNotNull: true);
+            validationEmitter.EmitChecks(builder, excludeNotNull: true);
         }
 
         builder.Unindent();

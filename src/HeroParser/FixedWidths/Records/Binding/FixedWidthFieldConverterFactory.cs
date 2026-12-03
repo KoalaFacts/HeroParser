@@ -16,26 +16,23 @@ using CustomConverterDictionary = System.Collections.Generic.IReadOnlyDictionary
 
 namespace HeroParser.FixedWidths.Records.Binding;
 
-internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> where T : new()
-{
-    /// <summary>
-    /// Template for creating field bindings. Used by source generator and reflection.
-    /// </summary>
-    public sealed record BindingTemplate(
-        string MemberName,
-        Type TargetType,
-        int Start,
-        int Length,
-        char PadChar,
-        FieldAlignment Alignment,
-        string? Format,
-        Action<object, object?> Setter);
-}
+/// <summary>
+/// Template for creating field bindings. Used by source generator and reflection.
+/// </summary>
+internal sealed record FixedWidthBindingTemplate(
+    string MemberName,
+    Type TargetType,
+    int Start,
+    int Length,
+    char PadChar,
+    FieldAlignment Alignment,
+    string? Format,
+    Action<object, object?> Setter);
 
 /// <summary>
 /// Runtime binding information for a single field.
 /// </summary>
-internal sealed class FieldBinding(
+internal sealed class FixedWidthFieldBinding(
     string memberName,
     Type targetType,
     int start,
@@ -69,7 +66,7 @@ internal delegate bool ColumnConverter(ReadOnlySpan<char> span, out object? valu
 /// <summary>
 /// Factory for creating type converters.
 /// </summary>
-internal readonly struct ConverterFactory(CultureInfo culture, CustomConverterDictionary? customConverters)
+internal readonly struct FixedWidthFieldConverterFactory(CultureInfo culture, CustomConverterDictionary? customConverters)
 {
     [RequiresUnreferencedCode("Uses MakeGenericMethod for generic ISpanParsable<T> converters.")]
     [RequiresDynamicCode("Uses MakeGenericMethod for generic ISpanParsable<T> converters.")]
@@ -522,7 +519,7 @@ internal readonly struct ConverterFactory(CultureInfo culture, CustomConverterDi
     [RequiresDynamicCode("Uses MakeGenericMethod for ISpanParsable<T> conversion.")]
     private static ColumnConverter CreateSpanParsableConverter(Type actualType, CultureInfo culture)
     {
-        var method = typeof(ConverterFactory).GetMethod(
+        var method = typeof(FixedWidthFieldConverterFactory).GetMethod(
             nameof(CreateSpanParsableGeneric),
             BindingFlags.NonPublic | BindingFlags.Static)!;
         return (ColumnConverter)method.MakeGenericMethod(actualType).Invoke(null, [culture, !actualType.IsValueType])!;
@@ -556,7 +553,7 @@ internal readonly struct ConverterFactory(CultureInfo culture, CustomConverterDi
     [RequiresDynamicCode("Uses MakeGenericMethod for IUtf8SpanParsable<T> conversion.")]
     private static ColumnConverter CreateUtf8SpanParsableConverter(Type actualType, CultureInfo culture)
     {
-        var method = typeof(ConverterFactory).GetMethod(
+        var method = typeof(FixedWidthFieldConverterFactory).GetMethod(
             nameof(CreateUtf8SpanParsableGeneric),
             BindingFlags.NonPublic | BindingFlags.Static)!;
         return (ColumnConverter)method.MakeGenericMethod(actualType).Invoke(null, [culture, !actualType.IsValueType])!;

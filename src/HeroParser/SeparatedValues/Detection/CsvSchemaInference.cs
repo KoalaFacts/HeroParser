@@ -20,7 +20,7 @@ namespace HeroParser.SeparatedValues.Detection;
 /// Thread-Safety: All methods are thread-safe as they operate on local state only.
 /// </para>
 /// </remarks>
-public static partial class CsvSchemaInference
+public static class CsvSchemaInference
 {
     private const int DETECTION_SAMPLE_BYTES = 64 * 1024;
 
@@ -134,13 +134,13 @@ public static partial class CsvSchemaInference
 
         var header = reader.Current;
         var headers = new string[header.ColumnCount];
-        var candidates = new ColumnTypeTracker[header.ColumnCount];
+        var candidates = new CsvColumnTypeTracker[header.ColumnCount];
         int embeddedLines = 0;
         for (int i = 0; i < headers.Length; i++)
         {
             headers[i] = header[i].UnquoteToString();
             embeddedLines += CountNewlines(headers[i].AsSpan());
-            candidates[i] = new ColumnTypeTracker(options.DistinguishTemporalTypes, options.RequireLosslessNumericFormatting);
+            candidates[i] = new CsvColumnTypeTracker(options.DistinguishTemporalTypes, options.RequireLosslessNumericFormatting);
         }
 
         bool hasSkippedEmptyRows = header.SourceLineNumber > 1;
@@ -378,9 +378,9 @@ public static partial class CsvSchemaInference
             headers[i] = headerRow[i].UnquoteToString();
 
         // Track type candidates per column
-        var candidates = new ColumnTypeTracker[columnCount];
+        var candidates = new CsvColumnTypeTracker[columnCount];
         for (int i = 0; i < columnCount; i++)
-            candidates[i] = new ColumnTypeTracker(options.DistinguishTemporalTypes, options.RequireLosslessNumericFormatting);
+            candidates[i] = new CsvColumnTypeTracker(options.DistinguishTemporalTypes, options.RequireLosslessNumericFormatting);
 
         int sampledRows = 0;
         int expectedNextLine;
@@ -540,8 +540,8 @@ public static partial class CsvSchemaInference
 
 
     internal static bool HasCompleteDate(ReadOnlySpan<char> value)
-        => ColumnTypeTracker.HasCompleteDate(value);
+        => CsvColumnTypeTracker.HasCompleteDate(value);
 
     internal static bool HasExplicitDateBeforeOffset(ReadOnlySpan<char> value)
-        => ColumnTypeTracker.HasExplicitDateBeforeOffset(value);
+        => CsvColumnTypeTracker.HasExplicitDateBeforeOffset(value);
 }

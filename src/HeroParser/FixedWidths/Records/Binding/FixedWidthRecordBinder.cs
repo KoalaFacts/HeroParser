@@ -22,9 +22,9 @@ namespace HeroParser.FixedWidths.Records.Binding;
 /// <typeparam name="T">The record type to bind to.</typeparam>
 internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinder<T> where T : new()
 {
-    private static readonly ConcurrentDictionary<Type, List<BindingTemplate>> bindingCache = new();
+    private static readonly ConcurrentDictionary<Type, List<FixedWidthBindingTemplate>> bindingCache = new();
 
-    private readonly IReadOnlyList<FieldBinding> bindings;
+    private readonly IReadOnlyList<FixedWidthFieldBinding> bindings;
     private readonly CultureInfo culture;
     private readonly FixedWidthDeserializeErrorHandler? errorHandler;
     private readonly HashSet<string>? nullValues;
@@ -35,7 +35,7 @@ internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinde
     private FixedWidthRecordBinder(
         CultureInfo culture,
         FixedWidthDeserializeErrorHandler? errorHandler,
-        IReadOnlyList<BindingTemplate> templates,
+        IReadOnlyList<FixedWidthBindingTemplate> templates,
         IReadOnlyList<string>? nullValues = null,
         CustomConverterDictionary? customConverters = null)
     {
@@ -393,15 +393,15 @@ internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinde
 
     [RequiresUnreferencedCode("Uses runtime-discovered converters which may require reflection for enum and generic ISpanParsable binding.")]
     [RequiresDynamicCode("Uses MakeGenericMethod for generic ISpanParsable converters.")]
-    private List<FieldBinding> InstantiateBindings(IReadOnlyList<BindingTemplate> templates)
+    private List<FixedWidthFieldBinding> InstantiateBindings(IReadOnlyList<FixedWidthBindingTemplate> templates)
     {
-        var list = new List<FieldBinding>(templates.Count);
+        var list = new List<FixedWidthFieldBinding>(templates.Count);
 
         foreach (var template in templates)
         {
-            var factory = new ConverterFactory(culture, customConverters);
+            var factory = new FixedWidthFieldConverterFactory(culture, customConverters);
             var converter = factory.CreateConverter(template.TargetType, template.Format);
-            list.Add(new FieldBinding(
+            list.Add(new FixedWidthFieldBinding(
                 template.MemberName,
                 template.TargetType,
                 template.Start,
@@ -417,12 +417,12 @@ internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinde
 
     [RequiresUnreferencedCode("Uses reflection over T.GetProperties; only reached via the [RequiresUnreferencedCode] Create method.")]
     [RequiresDynamicCode("Uses runtime-discovered property setters and converters; only reached via the [RequiresDynamicCode] Create method.")]
-    private static IReadOnlyList<BindingTemplate> CreateTemplatesFromReflection()
+    private static IReadOnlyList<FixedWidthBindingTemplate> CreateTemplatesFromReflection()
         => bindingCache.GetOrAdd(typeof(T), _ => BuildTemplates());
 
     [RequiresUnreferencedCode("Uses reflection over T.GetProperties; only reached via the [RequiresUnreferencedCode] Create method.")]
     [RequiresDynamicCode("Uses runtime-discovered property setters and converters; only reached via the [RequiresDynamicCode] Create method.")]
-    private static List<BindingTemplate> BuildTemplates()
+    private static List<FixedWidthBindingTemplate> BuildTemplates()
     {
         var members = typeof(T)
             .GetProperties(BindingFlags.Public | BindingFlags.Instance)
@@ -431,14 +431,14 @@ internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinde
             .Where(x => x.Attribute is not null)
             .OrderBy(x => x.Attribute!.Start);
 
-        var bindings = new List<BindingTemplate>();
+        var bindings = new List<FixedWidthBindingTemplate>();
 
         foreach (var (property, attribute) in members)
         {
             Action<object, object?> setter = property.SetValue;
             var parseAttr = property.GetCustomAttribute<ParseAttribute>();
 
-            bindings.Add(new BindingTemplate(
+            bindings.Add(new FixedWidthBindingTemplate(
                 property.Name,
                 property.PropertyType,
                 attribute!.Start,

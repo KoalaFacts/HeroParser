@@ -10,111 +10,18 @@ namespace HeroParser.SeparatedValues.Writing;
 
 public sealed partial class CsvRecordWriter<T>
 {
-    private bool ComputeNeedsEmptyColumnScan()
+    private CsvEmptyColumnScanner CreateEmptyColumnScanner()
     {
-        if (writerOptions.ExcludeEmptyColumns)
-            return true;
+        var flags = new bool[accessors.Length];
         for (int i = 0; i < accessors.Length; i++)
         {
-            if (accessors[i].ExcludeFromWriteIfAllEmpty)
-                return true;
+            flags[i] = accessors[i].ExcludeFromWriteIfAllEmpty;
         }
-        return false;
-    }
-
-    private static bool IsValueEmpty(object? value)
-    {
-        if (value is null)
-            return true;
-        if (value is string s)
-            return s.Length == 0;
-        if (value.GetType().IsValueType)
-            return false; // Boxed value types (int, DateTime, etc.) never have empty ToString()
-        var str = value.ToString();
-        return str is null or { Length: 0 };
+        return new CsvEmptyColumnScanner(writerOptions.ExcludeEmptyColumns, flags);
     }
 
     private int[] ScanForNonEmptyColumns(IReadOnlyList<T> records)
-    {
-        int columnCount = accessors.Length;
-        bool globalExclude = writerOptions.ExcludeEmptyColumns;
-
-        // Determine which columns are candidates for exclusion
-        var isCandidate = new bool[columnCount];
-        int candidateCount = 0;
-        for (int i = 0; i < columnCount; i++)
-        {
-            isCandidate[i] = globalExclude || accessors[i].ExcludeFromWriteIfAllEmpty;
-            if (isCandidate[i]) candidateCount++;
-        }
-
-        if (candidateCount == 0)
-            return []; // No candidates → no filtering needed
-
-        var hasNonEmpty = new bool[columnCount];
-        int resolvedCandidateCount = 0;
-        bool anyRecordScanned = false;
-
-        foreach (var record in records)
-        {
-            if (record is null)
-                continue;
-
-            anyRecordScanned = true;
-
-            for (int i = 0; i < columnCount; i++)
-            {
-                if (!isCandidate[i] || hasNonEmpty[i])
-                    continue;
-
-                object? value;
-                try
-                {
-                    value = accessors[i].GetValue(record);
-                }
-                catch
-                {
-                    // Failed getter → treat as empty for scan purposes
-                    continue;
-                }
-
-                if (!IsValueEmpty(value))
-                {
-                    hasNonEmpty[i] = true;
-                    resolvedCandidateCount++;
-                    if (resolvedCandidateCount == candidateCount)
-                        return []; // All candidate columns are non-empty → no filtering needed
-                }
-            }
-        }
-
-        // No scannable records (empty list or all-null records) → no filtering, write full header
-        if (!anyRecordScanned)
-            return [];
-
-        // Build result: include non-candidate columns (always) + non-empty candidate columns
-        int includeCount = 0;
-        for (int i = 0; i < columnCount; i++)
-        {
-            if (!isCandidate[i] || hasNonEmpty[i])
-                includeCount++;
-        }
-
-        if (includeCount == columnCount)
-            return []; // All columns included → no filtering
-
-        if (includeCount == 0)
-            return [-1]; // Sentinel: all columns excluded
-
-        var indices = new int[includeCount];
-        int idx = 0;
-        for (int i = 0; i < columnCount; i++)
-        {
-            if (!isCandidate[i] || hasNonEmpty[i])
-                indices[idx++] = i;
-        }
-        return indices;
-    }
+        => emptyColumnScanner.ScanForNonEmptyColumns(records, (record, i) => accessors[i].GetValue(record!));
 
     private void WriteFilteredHeader(CsvStreamWriter writer, int[] columnIndices)
     {

@@ -35,6 +35,7 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
 
     private readonly PropertyAccessor[] accessors;
     private readonly CsvWriteOptions writerOptions;
+    private readonly CsvEmptyColumnScanner emptyColumnScanner;
     private readonly bool needsEmptyColumnScan;
     private readonly ICsvSourceWriter<T>? directWriter;
 
@@ -53,7 +54,8 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
     {
         writerOptions = options ?? CsvWriteOptions.Default;
         accessors = propertyCache.GetOrAdd(typeof(T), BuildAccessors);
-        needsEmptyColumnScan = ComputeNeedsEmptyColumnScan();
+        emptyColumnScanner = CreateEmptyColumnScanner();
+        needsEmptyColumnScan = emptyColumnScanner.NeedsScan;
         directWriter = CsvRecordWriterFactory.GetDirectWriter<T>();
 
         // Pre-allocate buffers based on accessor count
@@ -77,7 +79,8 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
     {
         writerOptions = options;
         accessors = InstantiateAccessors(templates);
-        needsEmptyColumnScan = ComputeNeedsEmptyColumnScan();
+        emptyColumnScanner = CreateEmptyColumnScanner();
+        needsEmptyColumnScan = emptyColumnScanner.NeedsScan;
         directWriter = CsvRecordWriterFactory.GetDirectWriter<T>();
 
         // Pre-allocate buffers based on accessor count

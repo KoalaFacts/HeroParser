@@ -249,7 +249,7 @@ public static class HtbToCsvConverter
     /// <summary>
     /// Asynchronously converts HTB binary data from a stream directly to the CSV format written into an output TextWriter.
     /// </summary>
-    public static async Task ConvertAsync(
+    public static async ValueTask ConvertAsync(
         Stream htbStream,
         TextWriter csvWriter,
         HtbToCsvOptions? options = null,

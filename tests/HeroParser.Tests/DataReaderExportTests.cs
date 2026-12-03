@@ -3527,7 +3527,7 @@ public class DataReaderExportTests
         withNullHtb.Position = 0;
         using var failAsyncOut = new StringWriter();
         var asyncEx = await Assert.ThrowsAsync<HtbException>(() =>
-            HtbToCsvConverter.ConvertAsync(withNullHtb, failAsyncOut, new HtbToCsvOptions { NewLine = "\n" }, ct));
+            HtbToCsvConverter.ConvertAsync(withNullHtb, failAsyncOut, new HtbToCsvOptions { NewLine = "\n" }, ct).AsTask());
         Assert.Equal(HtbErrorCode.SerializationError, asyncEx.ErrorCode);
     }
 
@@ -3936,7 +3936,7 @@ public class DataReaderExportTests
         singleWithNullHtb.Position = 0;
         using var failAsyncOut = new StringWriter();
         var asyncEx = await Assert.ThrowsAsync<HtbException>(() =>
-            HtbToCsvConverter.ConvertAsync(singleWithNullHtb, failAsyncOut, new HtbToCsvOptions { NewLine = "\n" }, ct));
+            HtbToCsvConverter.ConvertAsync(singleWithNullHtb, failAsyncOut, new HtbToCsvOptions { NewLine = "\n" }, ct).AsTask());
         Assert.Equal(HtbErrorCode.SerializationError, asyncEx.ErrorCode);
     }
 

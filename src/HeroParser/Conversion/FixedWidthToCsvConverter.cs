@@ -1,4 +1,6 @@
+using System.Text;
 using HeroParser.FixedWidths;
+using HeroParser.Internal;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Writing;
 
@@ -125,6 +127,143 @@ public static class FixedWidthToCsvConverter
         }
 
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// Converts a fixed-width file to a CSV file, supporting transparent <c>.gz</c>, <c>.br</c>, and <c>.zst</c>/<c>.zstd</c> compression.
+    /// </summary>
+    /// <param name="fixedWidthPath">The source fixed-width file path.</param>
+    /// <param name="csvPath">The destination CSV file path.</param>
+    /// <param name="columns">The field definitions describing the layout.</param>
+    /// <param name="options">Optional conversion options.</param>
+    public static void ConvertFile(
+        string fixedWidthPath,
+        string csvPath,
+        IReadOnlyList<FixedWidthFieldDefinition> columns,
+        FixedWidthToCsvOptions? options = null)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fixedWidthPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(csvPath);
+        ArgumentNullException.ThrowIfNull(columns);
+        if (columns.Count == 0)
+            throw new ArgumentException("At least one column definition is required.", nameof(columns));
+
+        using var inputStream = new CompressedFile(fixedWidthPath).OpenRead(
+            bufferSize: 16 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var outputStream = new CompressedFile(csvPath).OpenWrite();
+        ConvertAsync(inputStream, outputStream, columns, options).AsTask().GetAwaiter().GetResult();
+    }
+
+    /// <summary>
+    /// Asynchronously converts a fixed-width stream to CSV format written into an output stream, leaving both streams open.
+    /// </summary>
+    /// <param name="fixedWidthStream">The readable UTF-8 fixed-width input stream.</param>
+    /// <param name="csvStream">The writable CSV output stream.</param>
+    /// <param name="columns">The field definitions describing the layout.</param>
+    /// <param name="options">Optional conversion options.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    public static async ValueTask ConvertAsync(
+        Stream fixedWidthStream,
+        Stream csvStream,
+        IReadOnlyList<FixedWidthFieldDefinition> columns,
+        FixedWidthToCsvOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(fixedWidthStream);
+        ArgumentNullException.ThrowIfNull(csvStream);
+        ArgumentNullException.ThrowIfNull(columns);
+        if (columns.Count == 0)
+            throw new ArgumentException("At least one column definition is required.", nameof(columns));
+
+        options ??= FixedWidthToCsvOptions.Default;
+
+        using var reader = new StreamReader(
+            fixedWidthStream,
+            Encoding.UTF8,
+            detectEncodingFromByteOrderMarks: true,
+            bufferSize: 16 * 1024,
+            leaveOpen: true);
+        await using var writer = new StreamWriter(
+            csvStream,
+            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+            bufferSize: 16 * 1024,
+            leaveOpen: true);
+
+        var sb = new StringBuilder();
+
+        if (options.IncludeHeader)
+        {
+            for (int i = 0; i < columns.Count; i++)
+            {
+                if (i > 0) sb.Append(options.Delimiter);
+                WriteCsvField(sb, columns[i].Name, options.Delimiter, options.Quote, CsvInjectionProtection.None);
+            }
+            sb.Append(options.NewLine);
+            await writer.WriteAsync(sb.ToString().AsMemory(), cancellationToken).ConfigureAwait(false);
+        }
+
+        int recordLength = columns.Sum(c => c.Width);
+
+        while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
+        {
+            if (string.IsNullOrEmpty(line))
+                continue;
+
+            string paddedLine = line.Length >= recordLength ? line : line + new string(' ', recordLength - line.Length);
+            sb.Clear();
+
+            int offset = 0;
+            for (int i = 0; i < columns.Count; i++)
+            {
+                if (i > 0) sb.Append(options.Delimiter);
+
+                var col = columns[i];
+                var field = paddedLine.Substring(offset, Math.Min(col.Width, paddedLine.Length - offset));
+                offset += col.Width;
+
+                var trimmed = col.Alignment switch
+                {
+                    FieldAlignment.Right => field.TrimStart(col.PadChar),
+                    FieldAlignment.Center => field.Trim(col.PadChar),
+                    _ => field.TrimEnd(col.PadChar)
+                };
+
+                WriteCsvField(sb, trimmed, options.Delimiter, options.Quote, options.InjectionProtection);
+            }
+            sb.Append(options.NewLine);
+            await writer.WriteAsync(sb.ToString().AsMemory(), cancellationToken).ConfigureAwait(false);
+        }
+
+        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Asynchronously converts a fixed-width file to a CSV file, supporting transparent <c>.gz</c>, <c>.br</c>, and <c>.zst</c>/<c>.zstd</c> compression.
+    /// </summary>
+    /// <param name="fixedWidthPath">The source fixed-width file path.</param>
+    /// <param name="csvPath">The destination CSV file path.</param>
+    /// <param name="columns">The field definitions describing the layout.</param>
+    /// <param name="options">Optional conversion options.</param>
+    /// <param name="cancellationToken">A token to monitor for cancellation requests.</param>
+    public static async ValueTask ConvertFileAsync(
+        string fixedWidthPath,
+        string csvPath,
+        IReadOnlyList<FixedWidthFieldDefinition> columns,
+        FixedWidthToCsvOptions? options = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fixedWidthPath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(csvPath);
+        ArgumentNullException.ThrowIfNull(columns);
+        if (columns.Count == 0)
+            throw new ArgumentException("At least one column definition is required.", nameof(columns));
+
+        await using var inputStream = new CompressedFile(fixedWidthPath).OpenRead(
+            bufferSize: 16 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var outputStream = new CompressedFile(csvPath).OpenWrite();
+        await ConvertAsync(inputStream, outputStream, columns, options, cancellationToken).ConfigureAwait(false);
     }
 
     private static void WriteCsvField(System.Text.StringBuilder sb, string value, char delimiter, char quote, CsvInjectionProtection injectionProtection)

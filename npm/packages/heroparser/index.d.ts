@@ -26,6 +26,24 @@ export interface ExcelSheetDefinition<T extends object = Record<string, unknown>
   records: readonly T[] | string;
 }
 
+export interface ExcelReadOptions {
+  sheetName?: string;
+  hasHeader?: boolean;
+}
+
+export interface ExcelWriteOptions {
+  sheetName?: string;
+  hasHeader?: boolean;
+}
+
+export interface ExcelMultiSheetWriteOptions {
+  hasHeader?: boolean;
+}
+
+export interface JsonlWriteOptions {
+  inputFormat?: JsonlInputFormat;
+}
+
 export interface CsvValidationOptions {
   delimiter?: string;
   hasHeader?: boolean;
@@ -104,16 +122,14 @@ export function readCsv<T = Record<string, string>>(
   options?: CsvOptions,
 ): T[] | string[][];
 export function readFixedWidth<T = Record<string, string>>(text: string, specs: readonly ColumnSpec[]): T[];
-export function readExcel(excelBytes: Uint8Array, sheetName: string | undefined, hasHeader: false): string[][];
+export function readExcel(excelBytes: Uint8Array, options: ExcelReadOptions & { hasHeader: false }): string[][];
 export function readExcel<T = Record<string, string>>(
   excelBytes: Uint8Array,
-  sheetName?: string,
-  hasHeader?: true | undefined,
+  options?: Omit<ExcelReadOptions, "hasHeader"> & { hasHeader?: true | undefined },
 ): T[];
 export function readExcel<T = Record<string, string>>(
   excelBytes: Uint8Array,
-  sheetName?: string,
-  hasHeader?: boolean,
+  options?: ExcelReadOptions,
 ): T[] | string[][];
 export function getExcelSheetNames(excelBytes: Uint8Array): string[];
 export function detectCsvDelimiter(sampleRows: string): string;
@@ -135,12 +151,11 @@ export function convertFixedWidthToCsv(
 ): string;
 export function writeExcel<T extends object = Record<string, unknown>>(
   records: readonly T[] | string,
-  sheetName?: string,
-  hasHeader?: boolean,
+  options?: ExcelWriteOptions,
 ): Uint8Array;
 export function writeExcelMultiSheet(
   sheets: readonly ExcelSheetDefinition<object>[] | string,
-  hasHeader?: boolean,
+  options?: ExcelMultiSheetWriteOptions,
 ): Uint8Array;
 
 export function validateCsv(csvText: string, options?: CsvValidationOptions): CsvValidationResult;
@@ -155,7 +170,7 @@ export type JsonlInputFormat = "jsonl" | "json-array";
 
 export function readJsonl<T = Record<string, unknown>>(jsonlText: string): T[];
 export function readJsonlAsJson(jsonlText: string, options?: { indented?: boolean }): string;
-export function writeJsonl(records: readonly unknown[] | string, inputFormat?: JsonlInputFormat): string;
+export function writeJsonl(records: readonly unknown[] | string, options?: JsonlWriteOptions): string;
 export function convertJsonlToCsv(
   jsonlText: string,
   options?: Pick<CsvOptions, "delimiter">,

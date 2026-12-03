@@ -100,7 +100,10 @@ export function useExcel() {
     excelError.value = "";
     const t0 = performance.now();
     try {
-      const result = readExcel(loadedExcelBytes, excelSheetName.value || "", excelHasHeader.value);
+      const result = readExcel(loadedExcelBytes, {
+        sheetName: excelSheetName.value || "",
+        hasHeader: excelHasHeader.value,
+      });
       const t1 = performance.now();
       excelOutputKind.value = "json";
       excelOutputTitle.value = excelSheetName.value
@@ -129,7 +132,7 @@ export function useExcel() {
       }
       const sheet = excelSheetName.value.trim() || "Sheet1";
       const t0 = performance.now();
-      const bytes = writeExcel(rawJson, sheet, excelHasHeader.value);
+      const bytes = writeExcel(rawJson, { sheetName: sheet, hasHeader: excelHasHeader.value });
       const t1 = performance.now();
       if (bytes.byteLength === 0) {
         throw new Error("Provide a non-empty JSON array of records.");
@@ -150,7 +153,10 @@ export function useExcel() {
     excelError.value = "";
     try {
       const sheet = excelSheetName.value.trim() || "Sales";
-      loadedExcelBytes = writeExcel(DEFAULT_EXCEL_JSON, sheet, excelHasHeader.value);
+      loadedExcelBytes = writeExcel(DEFAULT_EXCEL_JSON, {
+        sheetName: sheet,
+        hasHeader: excelHasHeader.value,
+      });
       loadedExcelFilename = "heroparser-sample.xlsx";
       refreshSheetNames();
       excelSheetName.value = excelSheetNames.value[0] ?? sheet;
@@ -174,7 +180,7 @@ export function useExcel() {
           { name: "Sales", records: rawJson },
           { name: "Team", records: MULTI_SHEET_TEAM },
         ],
-        excelHasHeader.value,
+        { hasHeader: excelHasHeader.value },
       );
       const t1 = performance.now();
       if (bytes.byteLength === 0) {
@@ -201,7 +207,10 @@ export function useExcel() {
     excelError.value = "";
     const t0 = performance.now();
     try {
-      const rows = readExcel(loadedExcelBytes, excelSheetName.value || "", false);
+      const rows = readExcel(loadedExcelBytes, {
+        sheetName: excelSheetName.value || "",
+        hasHeader: false,
+      });
       const csv = writeCsv(rows, { delimiter: ",", hasHeader: false });
       const t1 = performance.now();
       excelOutputKind.value = "csv";

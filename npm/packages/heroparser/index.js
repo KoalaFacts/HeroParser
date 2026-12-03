@@ -40,13 +40,13 @@ export function readFixedWidth(text, specs = []) {
   return JSON.parse(resultJson);
 }
 
-export function readExcel(excelBytes, sheetName = "", hasHeader = true) {
+export function readExcel(excelBytes, options = {}) {
   ensureInitialized();
   // Uint8Array maps cleanly to C# byte[] in .NET WebAssembly interop
   const resultJson = exports.HeroParser.Wasm.HeroParserWasm.ParseExcelToJson(
     excelBytes,
-    sheetName,
-    hasHeader,
+    options?.sheetName ?? "",
+    options?.hasHeader ?? true,
   );
   return JSON.parse(resultJson);
 }
@@ -98,16 +98,16 @@ export function convertFixedWidthToCsv(fixedWidthText, specs = [], options = {})
   );
 }
 
-export function writeExcel(records, sheetName = "Sheet1", hasHeader = true) {
+export function writeExcel(records, options = {}) {
   ensureInitialized();
   return exports.HeroParser.Wasm.HeroParserWasm.WriteExcel(
     typeof records === "string" ? records : JSON.stringify(records),
-    sheetName,
-    hasHeader,
+    options?.sheetName ?? "Sheet1",
+    options?.hasHeader ?? true,
   );
 }
 
-export function writeExcelMultiSheet(sheets, hasHeader = true) {
+export function writeExcelMultiSheet(sheets, options = {}) {
   ensureInitialized();
   let sheetsJson;
   if (typeof sheets === "string") {
@@ -123,7 +123,10 @@ export function writeExcelMultiSheet(sheets, hasHeader = true) {
     });
     sheetsJson = `[${serialized.join(",")}]`;
   }
-  return exports.HeroParser.Wasm.HeroParserWasm.WriteExcelMultiSheet(sheetsJson, hasHeader);
+  return exports.HeroParser.Wasm.HeroParserWasm.WriteExcelMultiSheet(
+    sheetsJson,
+    options?.hasHeader ?? true,
+  );
 }
 
 export function validateCsv(csvText, options = {}) {
@@ -182,10 +185,13 @@ export function readJsonlAsJson(jsonlText, options = {}) {
   );
 }
 
-export function writeJsonl(records, inputFormat) {
+export function writeJsonl(records, options = {}) {
   ensureInitialized();
   if (typeof records === "string") {
-    return exports.HeroParser.Wasm.HeroParserWasm.RewriteJsonl(records, inputFormat ?? "jsonl");
+    return exports.HeroParser.Wasm.HeroParserWasm.RewriteJsonl(
+      records,
+      options?.inputFormat ?? "jsonl",
+    );
   }
   return exports.HeroParser.Wasm.HeroParserWasm.WriteJsonl(JSON.stringify(records));
 }

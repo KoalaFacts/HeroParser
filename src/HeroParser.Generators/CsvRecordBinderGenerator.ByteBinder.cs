@@ -1,0 +1,341 @@
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading;
+
+namespace HeroParser.Generators;
+
+public sealed partial class CsvRecordBinderGenerator
+{
+    private static void EmitInlineByteBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<MemberDescriptor> members)
+    {
+        var binderClassName = $"CsvInlineByteSourceBinder_{safeClassName}";
+        var allHaveExplicitIndex = members.All(m => m.AttributeIndex.HasValue);
+
+        builder.AppendLine($"internal sealed class {binderClassName} : {BYTE_BINDER_INTERFACE_TYPE}{fullyQualifiedName}>");
+        builder.AppendLine("{");
+        builder.Indent();
+
+        // Emit static Regex fields for Pattern validation
+        foreach (var member in members)
+        {
+            if (member.Validation.Pattern != null)
+            {
+                var escapedPattern = new CSharpStringLiteral(member.Validation.Pattern).Escaped;
+                builder.AppendLine($"private static readonly System.Text.RegularExpressions.Regex _pattern_{member.MemberName} = new(\"{escapedPattern}\", System.Text.RegularExpressions.RegexOptions.None, TimeSpan.FromMilliseconds({member.Validation.PatternTimeoutMs}));");
+            }
+        }
+
+        // Emit fields
+        builder.AppendLine("private readonly CultureInfo _culture;");
+        builder.AppendLine("private readonly bool _caseSensitiveHeaders;");
+        builder.AppendLine("private readonly bool _allowMissingColumns;");
+        builder.AppendLine("private readonly byte[][]? _nullValuesUtf8;");
+        bool hasStrings = members.Any(member => member.BaseTypeName == "string");
+        if (hasStrings)
+            builder.AppendLine("private readonly char[][]? _nullValuesChar;");
+        builder.AppendLine();
+
+        // Emit column index fields
+        foreach (var member in members)
+        {
+            var defaultIndex = member.AttributeIndex?.ToString() ?? "-1";
+            builder.AppendLine($"private int _{member.MemberName}Index = {defaultIndex};");
+        }
+        builder.AppendLine($"private bool _resolved = {(allHaveExplicitIndex ? "true" : "false")};");
+        builder.AppendLine();
+
+        // Emit constructor
+        builder.AppendLine($"public {binderClassName}({OPTIONS_TYPE}? options)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("_culture = options?.Culture ?? CultureInfo.InvariantCulture;");
+        builder.AppendLine("_caseSensitiveHeaders = options?.CaseSensitiveHeaders ?? false;");
+        builder.AppendLine("_allowMissingColumns = options?.AllowMissingColumns ?? false;");
+        builder.AppendLine("_nullValuesUtf8 = options?.NullValues is { Count: > 0 }");
+        builder.AppendLine("    ? CreateNullValues(options.NullValues)");
+        builder.AppendLine("    : null;");
+        if (hasStrings)
+        {
+            builder.AppendLine("_nullValuesChar = options?.NullValues is { Count: > 0 }");
+            builder.AppendLine("    ? CreateNullValuesChar(options.NullValues)");
+            builder.AppendLine("    : null;");
+        }
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+
+        // Emit NeedsHeaderResolution property
+        builder.AppendLine("public bool NeedsHeaderResolution => !_resolved;");
+        builder.AppendLine();
+
+        // Emit BindHeader method
+        EmitByteBindHeaderMethod(builder, members);
+
+        // Emit Bind method
+        EmitByteBindMethod(builder, fullyQualifiedName);
+
+        // Emit BindInto method (the hot path with inline code)
+        EmitByteBindIntoMethod(builder, fullyQualifiedName, members);
+
+        // Emit helper methods
+        EmitByteFindHeaderIndexMethod(builder);
+        EmitByteIsNullValueMethod(builder);
+        EmitByteCreateParseExceptionMethod(builder);
+        EmitByteIsAllAsciiWhiteSpaceMethod(builder);
+        if (hasStrings)
+        {
+            EmitCharIsNullValueMethod(builder, "CreateNullValuesChar");
+            EmitCharIsAllAsciiWhiteSpaceMethod(builder);
+        }
+
+        // Emit factory method for registration
+        builder.AppendLine($"public static {BYTE_BINDER_INTERFACE_TYPE}{fullyQualifiedName}> Create({OPTIONS_TYPE}? options)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine($"return new {binderClassName}(options);");
+        builder.Unindent();
+        builder.AppendLine("}");
+
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitByteBindHeaderMethod(SourceBuilder builder, IReadOnlyList<MemberDescriptor> members)
+    {
+        builder.AppendLine($"public void BindHeader({BYTE_ROW_TYPE} headerRow, int rowNumber)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("if (_resolved) return;");
+        builder.AppendLine();
+        builder.AppendLine("var comparer = _caseSensitiveHeaders ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;");
+        builder.AppendLine();
+
+        foreach (var member in members)
+        {
+            builder.AppendLine($"_{member.MemberName}Index = FindHeaderIndex(headerRow, \"{member.HeaderName}\", comparer);");
+        }
+        builder.AppendLine();
+
+        // Validate required columns
+        foreach (var member in members)
+        {
+            var isRequired = !member.IsNullable && member.BaseTypeName != "string";
+            if (isRequired)
+            {
+                builder.AppendLine($"if (_{member.MemberName}Index < 0 && !_allowMissingColumns)");
+                builder.AppendLine("{");
+                builder.Indent();
+                builder.AppendLine($"throw new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, \"Required column '{member.HeaderName}' not found in header row.\", rowNumber, 0);");
+                builder.Unindent();
+                builder.AppendLine("}");
+            }
+        }
+
+        builder.AppendLine();
+        builder.AppendLine("_resolved = true;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitByteBindMethod(SourceBuilder builder, string fullyQualifiedName)
+    {
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine($"public bool TryBind({BYTE_ROW_TYPE} row, int rowNumber, out {fullyQualifiedName} result, List<ValidationError>? errors = null)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine($"result = new {fullyQualifiedName}();");
+        builder.AppendLine("return BindInto(ref result, row, rowNumber, errors);");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitByteBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
+    {
+        bool anyValidation = HasAnyValidation(members);
+
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, {BYTE_ROW_TYPE} row, int rowNumber, List<ValidationError>? errors = null)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("var columnCount = row.ColumnCount;");
+        builder.AppendLine();
+
+        if (anyValidation)
+        {
+            builder.AppendLine("bool valid = true;");
+            builder.AppendLine();
+        }
+
+        foreach (var member in members)
+        {
+            if (member.BaseTypeName == "string")
+                EmitCharInlinePropertyBinding(builder, member);
+            else
+                EmitByteInlinePropertyBinding(builder, member);
+        }
+
+        builder.AppendLine(anyValidation ? "return valid;" : "return true;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitByteInlinePropertyBinding(SourceBuilder builder, MemberDescriptor member)
+    {
+        var indexField = $"_{member.MemberName}Index";
+        var isRequired = !member.IsNullable && member.BaseTypeName != "string";
+
+        builder.AppendLine($"if ((uint){indexField} < (uint)columnCount)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine($"var column = row.GetValue({indexField});");
+        builder.AppendLine("var utf8 = column.Span;");
+        builder.AppendLine("bool isNullVal = _nullValuesUtf8 is not null && IsNullValue(utf8, _nullValuesUtf8);");
+
+        if (member.Validation.NotNull || member.Validation.NotEmpty)
+        {
+            builder.AppendLine("if (isNullVal || IsAllAsciiWhiteSpace(utf8))");
+            builder.AppendLine("{");
+            builder.Indent();
+            if (member.Validation.NotNull)
+            {
+                EmitAddValidationError(builder, member, "NotNull", "Value is required");
+            }
+            else
+            {
+                EmitAddValidationError(builder, member, "NotEmpty", "Value must not be empty or whitespace");
+            }
+            builder.AppendLine("valid = false;");
+            builder.Unindent();
+            builder.AppendLine("}");
+        }
+
+        builder.AppendLine("if (!isNullVal)");
+        builder.AppendLine("{");
+        builder.Indent();
+
+        // Emit inline parsing logic
+        bool useLocalForValidation = member.GetterFactory is null && HasAnyValidation(member, excludeNotNull: true);
+        if (useLocalForValidation)
+            builder.AppendLine($"{member.TypeName} _val_{member.MemberName} = default!;");
+
+        EmitByteInlineParsingLogic(builder, member, useLocalForValidation);
+
+        // Emit validation checks after parsing
+        if (HasAnyValidation(member, excludeNotNull: true))
+        {
+            EmitValidationChecks(builder, member, excludeNotNull: true);
+        }
+
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.Unindent();
+        builder.AppendLine("}");
+
+        // Required column check for missing data
+        if (isRequired)
+        {
+            builder.AppendLine($"else if ({indexField} >= 0 && !_allowMissingColumns)");
+            builder.AppendLine("{");
+            builder.Indent();
+            builder.AppendLine($"throw new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, $\"Row has only {{columnCount}} columns but '{member.HeaderName}' expects index {{{indexField}}}.\", rowNumber, {indexField} + 1);");
+            builder.Unindent();
+            builder.AppendLine("}");
+        }
+        builder.AppendLine();
+    }
+
+    private static void EmitByteFindHeaderIndexMethod(SourceBuilder builder)
+    {
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine($"private static int FindHeaderIndex({BYTE_ROW_TYPE} headerRow, string name, StringComparer comparer)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("var count = headerRow.ColumnCount;");
+        builder.AppendLine("for (int i = 0; i < count; i++)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("if (comparer.Equals(headerRow.GetValueString(i), name))");
+        builder.AppendLine("    return i;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine("return -1;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitByteIsNullValueMethod(SourceBuilder builder)
+    {
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine("private static byte[][] CreateNullValues(IReadOnlyList<string> nullValues)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("var encoded = new byte[nullValues.Count][];");
+        builder.AppendLine("for (int i = 0; i < nullValues.Count; i++)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("encoded[i] = Encoding.UTF8.GetBytes(nullValues[i]);");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine("return encoded;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine("private static bool IsNullValue(ReadOnlySpan<byte> value, byte[][] nullValues)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("for (int i = 0; i < nullValues.Length; i++)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("if (value.SequenceEqual(nullValues[i]))");
+        builder.AppendLine("    return true;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine("return false;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitByteCreateParseExceptionMethod(SourceBuilder builder)
+    {
+        builder.AppendLine("private static Exception CreateParseException(ReadOnlySpan<byte> value, string columnName, int rowNumber, int columnIndex)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("var str = Encoding.UTF8.GetString(value);");
+        builder.AppendLine("var fieldValue = str.Length > 100 ? str[..100] + \"...\" : str;");
+        builder.AppendLine($"return new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, $\"Failed to parse column '{{columnName}}'.\", rowNumber, columnIndex + 1, fieldValue);");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitByteIsAllAsciiWhiteSpaceMethod(SourceBuilder builder)
+    {
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine("private static bool IsAllAsciiWhiteSpace(ReadOnlySpan<byte> value)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("if (value.IsEmpty) return true;");
+        builder.AppendLine("for (int i = 0; i < value.Length; i++)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("byte b = value[i];");
+        builder.AppendLine("if (b != (byte)' ' && b != (byte)'\\t' && b != (byte)'\\r' && b != (byte)'\\n')");
+        builder.AppendLine("    return false;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine("return true;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+}

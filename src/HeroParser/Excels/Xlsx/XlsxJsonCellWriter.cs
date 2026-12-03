@@ -10,7 +10,6 @@ namespace HeroParser.Excels.Xlsx;
 internal readonly struct XlsxJsonCellWriter
 {
     private const long MAX_EXCEL_EXACT_INTEGER = 999_999_999_999_999L;
-    private const double MIN_NORMAL_DOUBLE = 2.2250738585072014e-308;
 
     private readonly XlsxWriter.SheetWriter sheetWriter;
 
@@ -77,7 +76,7 @@ internal readonly struct XlsxJsonCellWriter
             return false;
         }
 
-        if (d != 0d && Math.Abs(d) < MIN_NORMAL_DOUBLE)
+        if (double.IsSubnormal(d))
         {
             number = 0;
             return false;

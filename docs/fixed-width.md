@@ -742,6 +742,11 @@ string csv = FixedWidthToCsvConverter.Convert(fixedWidthData, columns, new Fixed
     IncludeHeader = true,
     NewLine       = "\r\n",
 });
+
+// File and async stream conversion (supports .gz, .br, and .zst/.zstd on .NET 11+)
+FixedWidthToCsvConverter.ConvertFile("input.dat", "output.csv", columns);
+await FixedWidthToCsvConverter.ConvertAsync(stream, Stream.Null, columns, cancellationToken: cancellationToken);
+await FixedWidthToCsvConverter.ConvertFileAsync("input.dat.gz", "output.csv.gz", columns, cancellationToken: cancellationToken);
 ```
 
 ### CSV to Fixed-Width
@@ -755,6 +760,11 @@ string fixedWidth = CsvToFixedWidthConverter.Convert(csvData, columns, new CsvTo
     Delimiter = ',',
     NewLine   = "\r\n",
 });
+
+// File and async stream conversion (supports .gz, .br, and .zst/.zstd on .NET 11+)
+CsvToFixedWidthConverter.ConvertFile("input.csv", "output.dat", columns);
+await CsvToFixedWidthConverter.ConvertAsync(stream, Stream.Null, columns, cancellationToken: cancellationToken);
+await CsvToFixedWidthConverter.ConvertFileAsync("input.csv.gz", "output.dat.gz", columns, cancellationToken: cancellationToken);
 ```
 
 Both converters operate on `IReadOnlyList<FixedWidthFieldDefinition>`. Each `FixedWidthFieldDefinition` takes `(string name, int width, FieldAlignment alignment = Left, char padChar = ' ')`.

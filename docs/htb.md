@@ -286,12 +286,16 @@ HeroParser provides direct converter classes (`CsvToHtbConverter` and `HtbToCsvC
 
 ### 4.1 CSV → HTB Conversion
 
-To convert CSV data to the binary HTB format, you need to provide a schema description (`HtbSchema`):
+You can infer an `HtbSchema` automatically from the CSV header and sample rows, or provide an explicit `HtbSchema`:
 
 ```csharp
 using HeroParser.Htbs.Records;
 
-// 1. Manually define the schema
+// 1. Automatic schema inference (headered or headerless)
+Htb.ConvertFromCsv("data.csv", "data.htb");
+await Htb.ConvertFromCsvAsync(csvStream, htbStream);
+
+// 2. Manually define the schema (or derive it from a [GenerateBinder] record)
 var schema = new HtbSchema([
     new HtbColumn("Id", HtbDataType.Int32, isNullable: false),
     new HtbColumn("Name", HtbDataType.String, isNullable: true),
@@ -301,10 +305,8 @@ var schema = new HtbSchema([
 // Or dynamically derive the schema from a model type
 schema = HtbSchema.FromType<Product>();
 
-// 2. Perform file conversion
+// 3. Perform file or async stream conversion (returns ValueTask)
 Htb.ConvertFromCsv("data.csv", "data.htb", schema);
-
-// Or convert streams asynchronously
 await Htb.ConvertFromCsvAsync(csvStream, htbStream, schema);
 ```
 

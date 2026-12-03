@@ -1,0 +1,30 @@
+# Normalize text files to LF across Windows, macOS, and Linux
+* text=auto eol=lf
+
+# Script line endings
+*.sh text eol=lf
+*.cmd text eol=crlf
+*.bat text eol=crlf
+
+# Binary files
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.webp binary
+*.wasm binary
+*.dll binary
+*.exe binary
+*.pdb binary
+*.nupkg binary
+*.snupkg binary
+*.xlsx binary
+*.htb binary
+*.zip binary
+*.gz binary
+*.br binary
+*.zst binary
+*.zstd binary
+*.woff binary
+*.woff2 binary

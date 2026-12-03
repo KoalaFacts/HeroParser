@@ -26,6 +26,8 @@
     <InternalsVisibleTo Include="HeroParser.Tests" />
     <InternalsVisibleTo Include="HeroParser.Generators.Tests" />
     <InternalsVisibleTo Include="HeroParser.Benchmarks" />
+    <InternalsVisibleTo Include="HeroParser.Cli" />
+    <InternalsVisibleTo Include="HeroParser.Wasm" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">

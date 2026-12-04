@@ -87,7 +87,7 @@ public static class ExtendedTypesAotTests
 
         using var ms = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         var byteParsed = new List<ExtendedTabularAotRecord>();
-        using (var byteReader = Csv.Read<ExtendedTabularAotRecord>().FromStream(ms, out _))
+        using (var byteReader = Csv.Read<ExtendedTabularAotRecord>().FromStream(ms))
         {
             while (byteReader.MoveNext())
             {
@@ -158,7 +158,7 @@ public static class ExtendedTypesAotTests
             }
         ];
 
-        string serialized = Jsonl.SerializeRecords(bigIntRecords, options: null, ExtendedJsonlBigIntegerAotContext.Default.ExtendedJsonlBigIntegerAotRecord);
+        string serialized = Jsonl.WriteToText(bigIntRecords, ExtendedJsonlBigIntegerAotContext.Default.ExtendedJsonlBigIntegerAotRecord, options: null);
         if (serialized.Contains("IsPowerOfTwo", StringComparison.Ordinal))
             throw new Exception($"BigIntegerJsonConverter was not applied during AOT serialization: {serialized}");
 
@@ -213,7 +213,7 @@ public static class ExtendedTypesAotTests
         using var exportMs = new MemoryStream();
         using (var dr = Htb.CreateDataReader(ms, leaveOpen: true))
         {
-            Htb.WriteFromDataReader(dr, exportMs, leaveOpen: true);
+            Htb.WriteFromDataReader(exportMs, dr, leaveOpen: true);
         }
 
         exportMs.Position = 0;

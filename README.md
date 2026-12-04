@@ -103,7 +103,7 @@ using var binderReader = Jsonl.Read<Product>().FromFile("products.jsonl");
 var jsonlProducts = binderReader.ToList();
 
 // AOT-safe writing (and custom System.Text.Json options) via JsonTypeInfo<T>
-Jsonl.Write<Product>().ToFile("out.jsonl", jsonlProducts, ProductJsonContext.Default.Product);
+Jsonl.Write(ProductJsonContext.Default.Product).ToFile("out.jsonl", jsonlProducts);
 
 [JsonSerializable(typeof(Product))]
 internal partial class ProductJsonContext : JsonSerializerContext { }
@@ -183,6 +183,7 @@ See the [Benchmarks Guide](docs/benchmarks.md) for methodology, dependencies, an
 * [Console Guide](docs/console.md) — ANSI markup, tables, panels, progress bars, and prompts.
 * [CLI Guide](docs/cli.md) — `heroparser` commands, conversions, stdin streaming, and AI workflows.
 * [Benchmarks Guide](docs/benchmarks.md) — Hardware environments, methodology, and comparisons.
+* [Migrating to v3.0](docs/migrating-to-v3.md) — Breaking changes and upgrade guide from HeroParser v2.x.
 
 ---
 

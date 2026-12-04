@@ -253,16 +253,21 @@ async function run() {
   ) {
     throw new Error(`Excel round trip with header failed! Got ${JSON.stringify(sheetRows)}`);
   }
-  const rawRows = readExcel(xlsx, "", false);
+  const rawRows = readExcel(xlsx, { hasHeader: false });
   if (rawRows.length !== 3 || rawRows[0][0] !== "Name" || rawRows[2][0] !== "Bob, Jr.") {
     throw new Error(`Excel read without header failed! Got ${JSON.stringify(rawRows)}`);
+  }
+  const customSheetXlsx = writeExcel([{ Name: "Carol", Age: 40 }], { sheetName: "Custom" });
+  const customSheetNames = getExcelSheetNames(customSheetXlsx);
+  if (JSON.stringify(customSheetNames) !== JSON.stringify(["Custom"])) {
+    throw new Error(`Expected sheetName 'Custom', got ${JSON.stringify(customSheetNames)}`);
   }
   const multiXlsx = writeExcelMultiSheet([
     { name: "Sales", records: [{ Region: "North", Units: 120, Active: true }] },
     { name: "Team", records: [{ Name: "Alice", Role: "Developer" }] },
   ]);
   const multiNames = getExcelSheetNames(multiXlsx);
-  const teamSheetRows = readExcel(multiXlsx, "Team", true);
+  const teamSheetRows = readExcel(multiXlsx, { sheetName: "Team", hasHeader: true });
   if (
     multiNames.length !== 2 ||
     multiNames[0] !== "Sales" ||
@@ -272,6 +277,20 @@ async function run() {
   ) {
     throw new Error(
       `Multi-sheet Excel failed! Names=${JSON.stringify(multiNames)}, Team=${JSON.stringify(teamSheetRows)}`,
+    );
+  }
+  const headerlessMultiXlsx = writeExcelMultiSheet(
+    [{ name: "Matrix", records: [["ColA", "ColB"], ["x", "y"]] }],
+    { hasHeader: false },
+  );
+  const headerlessMultiRows = readExcel(headerlessMultiXlsx, { sheetName: "Matrix", hasHeader: false });
+  if (
+    headerlessMultiRows.length !== 2 ||
+    headerlessMultiRows[0][0] !== "ColA" ||
+    headerlessMultiRows[1][1] !== "y"
+  ) {
+    throw new Error(
+      `Headerless multi-sheet Excel failed! Got ${JSON.stringify(headerlessMultiRows)}`,
     );
   }
   const precisionXlsx = writeExcel([
@@ -390,8 +409,8 @@ async function run() {
   }
   const losslessLineOut = writeJsonl('{"id":9007199254740993}');
   const singleArrayLineOut = writeJsonl("[1, 2, 3]");
-  const expandedArrayOut = writeJsonl("[1, 2, 3]", "json-array");
-  const losslessArrayOut = writeJsonl('[{"id":9007199254740993}]', "json-array");
+  const expandedArrayOut = writeJsonl("[1, 2, 3]", { inputFormat: "json-array" });
+  const losslessArrayOut = writeJsonl('[{"id":9007199254740993}]', { inputFormat: "json-array" });
   const multiLineArrayJsonl = writeJsonl("[1,2]\n[3,4]");
   if (
     losslessLineOut.trim() !== '{"id":9007199254740993}' ||
@@ -406,13 +425,13 @@ async function run() {
   }
   let threwInvalidFormat = false;
   try {
-    writeJsonl("{}", "invalid");
+    writeJsonl("{}", { inputFormat: "invalid" });
   } catch {
     threwInvalidFormat = true;
   }
   let threwNonArray = false;
   try {
-    writeJsonl('{"a":1}', "json-array");
+    writeJsonl('{"a":1}', { inputFormat: "json-array" });
   } catch {
     threwNonArray = true;
   }
@@ -620,7 +639,7 @@ async function run() {
   const exactBigIntMultiExcel = writeExcelMultiSheet([
     { name: "Big", records: '[{"id":9007199254740993}]' },
   ]);
-  const exactBigIntMultiRows = readExcel(exactBigIntMultiExcel, "Big", true);
+  const exactBigIntMultiRows = readExcel(exactBigIntMultiExcel, { sheetName: "Big", hasHeader: true });
   if (exactBigIntMultiRows.length !== 1 || exactBigIntMultiRows[0].id !== "9007199254740993") {
     throw new Error(
       `Raw JSON writeExcelMultiSheet precision failed! Got ${JSON.stringify(exactBigIntMultiRows)}`,
@@ -644,10 +663,9 @@ async function run() {
       ["Price", "Price", ""],
       ["10", "20", "30"],
     ],
-    "Sheet1",
-    false,
+    { sheetName: "Sheet1", hasHeader: false },
   );
-  const positionalExcelRows = readExcel(dupHeaderXlsx, "", false);
+  const positionalExcelRows = readExcel(dupHeaderXlsx, { hasHeader: false });
   const positionalExcelCsv = writeCsv(positionalExcelRows, { delimiter: ",", hasHeader: false });
   if (positionalExcelCsv !== "Price,Price,\r\n10,20,30\r\n") {
     throw new Error(

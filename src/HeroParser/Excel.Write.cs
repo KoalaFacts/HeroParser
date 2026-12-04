@@ -23,6 +23,12 @@ public static partial class Excel
     public static ExcelWriterBuilder<T> Write<T>() where T : new() => new();
 
     /// <summary>
+    /// Creates a non-generic fluent builder for writing Excel (.xlsx) output from an <see cref="System.Data.IDataReader"/> without reflection.
+    /// </summary>
+    /// <returns>An <see cref="ExcelWriterBuilder"/> for configuring options and executing the export.</returns>
+    public static ExcelWriterBuilder Write() => new();
+
+    /// <summary>
     /// Creates a fluent builder for writing multiple typed sheets to a single Excel (.xlsx) file.
     /// </summary>
     /// <returns>An <see cref="ExcelMultiSheetWriterBuilder"/> for registering sheets and producing the output.</returns>
@@ -94,7 +100,7 @@ public static partial class Excel
     /// <returns>The .xlsx file content as a byte array.</returns>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public static byte[] SerializeRecords<T>(IEnumerable<T> records, ExcelWriteOptions? options = null, string sheetName = "Sheet1") where T : new()
+    public static byte[] WriteToBytes<T>(IEnumerable<T> records, ExcelWriteOptions? options = null, string sheetName = "Sheet1") where T : new()
     {
         ArgumentNullException.ThrowIfNull(records);
 
@@ -111,15 +117,15 @@ public static partial class Excel
     /// <param name="records">The records to write.</param>
     /// <param name="options">Optional writer configuration; uses <see cref="ExcelWriteOptions.Default"/> when <see langword="null"/>.</param>
     /// <param name="sheetName">Optional worksheet name; defaults to "Sheet1".</param>
-    /// <param name="ct">A cancellation token.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public static Task WriteToFileAsync<T>(string path, IEnumerable<T> records, ExcelWriteOptions? options = null, string sheetName = "Sheet1", CancellationToken ct = default) where T : new()
+    public static ValueTask WriteToFileAsync<T>(string path, IEnumerable<T> records, ExcelWriteOptions? options = null, string sheetName = "Sheet1", CancellationToken cancellationToken = default) where T : new()
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(records);
 
-        return Task.Run(() => WriteToFile(path, records, options, sheetName), ct);
+        return new ValueTask(Task.Run(() => WriteToFile(path, records, options, sheetName), cancellationToken));
     }
 
     /// <summary>
@@ -131,15 +137,15 @@ public static partial class Excel
     /// <param name="options">Optional writer configuration; uses <see cref="ExcelWriteOptions.Default"/> when <see langword="null"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, the stream is not closed after writing.</param>
     /// <param name="sheetName">Optional worksheet name; defaults to "Sheet1".</param>
-    /// <param name="ct">A cancellation token.</param>
+    /// <param name="cancellationToken">A cancellation token.</param>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public static Task WriteToStreamAsync<T>(Stream stream, IEnumerable<T> records, ExcelWriteOptions? options = null, bool leaveOpen = true, string sheetName = "Sheet1", CancellationToken ct = default) where T : new()
+    public static ValueTask WriteToStreamAsync<T>(Stream stream, IEnumerable<T> records, ExcelWriteOptions? options = null, bool leaveOpen = true, string sheetName = "Sheet1", CancellationToken cancellationToken = default) where T : new()
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
 
-        return Task.Run(() => WriteToStream(stream, records, options, leaveOpen, sheetName), ct);
+        return new ValueTask(Task.Run(() => WriteToStream(stream, records, options, leaveOpen, sheetName), cancellationToken));
     }
 
     /// <summary>
@@ -149,14 +155,14 @@ public static partial class Excel
     /// <param name="records">The records to serialize.</param>
     /// <param name="options">Optional writer configuration; uses <see cref="ExcelWriteOptions.Default"/> when <see langword="null"/>.</param>
     /// <param name="sheetName">Optional worksheet name; defaults to "Sheet1".</param>
-    /// <param name="ct">A cancellation token.</param>
-    /// <returns>A task that returns the .xlsx file content as a byte array.</returns>
+    /// <param name="cancellationToken">A cancellation token.</param>
+    /// <returns>A ValueTask that returns the .xlsx file content as a byte array.</returns>
     [RequiresUnreferencedCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT/trimming support.")]
     [RequiresDynamicCode("Falls back to reflection when no generated writer is registered. Use [GenerateBinder] for AOT support.")]
-    public static Task<byte[]> SerializeRecordsAsync<T>(IEnumerable<T> records, ExcelWriteOptions? options = null, string sheetName = "Sheet1", CancellationToken ct = default) where T : new()
+    public static ValueTask<byte[]> WriteToBytesAsync<T>(IEnumerable<T> records, ExcelWriteOptions? options = null, string sheetName = "Sheet1", CancellationToken cancellationToken = default) where T : new()
     {
         ArgumentNullException.ThrowIfNull(records);
 
-        return Task.Run(() => SerializeRecords(records, options, sheetName), ct);
+        return new ValueTask<byte[]>(Task.Run(() => WriteToBytes(records, options, sheetName), cancellationToken));
     }
 }

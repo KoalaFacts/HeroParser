@@ -154,7 +154,7 @@ public class CoveragePushTests20
         try
         {
             File.WriteAllText(path, "a,b\n1,2\n3,4\n");
-            using var reader = Csv.Read().FromFile(path, out _);
+            using var reader = Csv.Read().FromFile(path);
             int n = 0;
             while (reader.MoveNext()) n++;
             Assert.Equal(3, n);
@@ -182,7 +182,7 @@ public class CoveragePushTests20
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public void CsvRowReaderBuilder_FromFile_NullPath_Throws()
     {
-        Assert.Throws<ArgumentException>(() => Csv.Read().FromFile("", out _));
+        Assert.Throws<ArgumentException>(() => Csv.Read().FromFile(""));
     }
 
     [Fact]
@@ -190,7 +190,7 @@ public class CoveragePushTests20
     public void CsvRowReaderBuilder_FromStream_LeaveOpenFalse()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b\n1,2\n"));
-        using (var reader = Csv.Read().FromStream(stream, out _, leaveOpen: false))
+        using (var reader = Csv.Read().FromStream(stream, leaveOpen: false))
         {
             while (reader.MoveNext()) { }
         }
@@ -220,7 +220,7 @@ public class CoveragePushTests20
         try
         {
             File.WriteAllText(path, "a,b\n1,2\n3,4\n");
-            using var reader = Csv.ReadFromFile(path, out _);
+            using var reader = Csv.ReadFromFile(path);
             int n = 0;
             while (reader.MoveNext()) n++;
             Assert.Equal(3, n);
@@ -233,7 +233,7 @@ public class CoveragePushTests20
     public void Csv_ReadFromStream_Static()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b\n1,2\n3,4\n"));
-        using var reader = Csv.ReadFromStream(stream, out _);
+        using var reader = Csv.ReadFromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(3, n);
@@ -262,13 +262,12 @@ public class CoveragePushTests20
 
     [Fact]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
-    public void Csv_ReadFromText_OutBytes_Static()
+    public void Csv_FromUtf8Span_Builder()
     {
-        using var reader = Csv.ReadFromText("a,b\n1,2\n", out byte[] bytes);
+        using var reader = Csv.Read().FromUtf8Span(Encoding.UTF8.GetBytes("a,b\n1,2\n"));
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(2, n);
-        Assert.NotNull(bytes);
     }
 
     // ---------- FixedWidth row.Equals/HashCode for sanity (ref struct can't, but ImmutableRow can) ----------
@@ -292,7 +291,7 @@ public class CoveragePushTests20
     public void CsvRow_GetString_BytePath()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b\n1,2\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext()); // header
         Assert.True(reader.MoveNext()); // data
         var row = reader.Current;

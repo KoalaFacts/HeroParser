@@ -38,7 +38,7 @@ public class AsciiMinusCultureTests
     public void GeneratedByteBinder_AsciiMinus_ParsesNegativeDecimal(string cultureName)
     {
         var records = new List<SimpleProduct>();
-        foreach (var record in HeroParser.Csv.Read<SimpleProduct>().WithCulture(cultureName).FromText(Csv(cultureName), out _))
+        foreach (var record in HeroParser.Csv.Read<SimpleProduct>().WithCulture(cultureName).FromUtf8Span(System.Text.Encoding.UTF8.GetBytes(Csv(cultureName))))
             records.Add(record);
 
         Assert.Equal(-1.5m, Assert.Single(records).Price);

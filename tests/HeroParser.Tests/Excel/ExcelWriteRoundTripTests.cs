@@ -222,7 +222,7 @@ public class ExcelWriteRoundTripTests
             new() { Name = "Serialize2", Price = 2.22m, Quantity = 22 },
         };
 
-        var bytes = HeroParser.Excel.SerializeRecords(records);
+        var bytes = HeroParser.Excel.WriteToBytes(records);
 
         using var ms = new MemoryStream(bytes);
         var readBack = HeroParser.Excel.DeserializeRecords<SimpleProduct>(ms);

@@ -59,7 +59,7 @@ public class HtbBenchmark
         int csvCount = 0;
         using (var csvStream = new MemoryStream(csvBytes, writable: false))
         {
-            foreach (FlatRow record in Csv.Read<FlatRow>().WithMaxRows(Rows + 10).FromStream(csvStream, out _))
+            foreach (FlatRow record in Csv.Read<FlatRow>().WithMaxRows(Rows + 10).FromStream(csvStream))
             {
                 ValidateRecord(record, csvCount, "CSV");
                 csvCount++;
@@ -121,7 +121,7 @@ public class HtbBenchmark
     {
         using var ms = new MemoryStream(csvBytes, writable: false);
         long total = 0;
-        foreach (FlatRow row in Csv.Read<FlatRow>().WithMaxRows(Rows + 10).FromStream(ms, out _))
+        foreach (FlatRow row in Csv.Read<FlatRow>().WithMaxRows(Rows + 10).FromStream(ms))
         {
             total += row.Id;
         }

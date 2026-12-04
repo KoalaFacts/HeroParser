@@ -591,10 +591,7 @@ public class CsvReaderBuilderTests
             var csvContent = "Name,Age,City\r\nAlice,30,NYC\r\nBob,25,LA\r\n";
             File.WriteAllBytes(tempFile, System.Text.Encoding.UTF8.GetBytes(csvContent));
 
-            var reader = Csv.Read().FromFile(tempFile, out var fileBytes);
-
-            Assert.NotNull(fileBytes);
-            Assert.True(fileBytes.Length > 0);
+            var reader = Csv.Read().FromFile(tempFile);
 
             var rows = new List<string>();
             foreach (var row in reader)
@@ -620,10 +617,7 @@ public class CsvReaderBuilderTests
         var csvContent = "Name,Age,City\r\nAlice,30,NYC\r\nBob,25,LA\r\n";
         using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(csvContent));
 
-        var reader = Csv.Read().FromStream(stream, out var streamBytes);
-
-        Assert.NotNull(streamBytes);
-        Assert.True(streamBytes.Length > 0);
+        var reader = Csv.Read().FromStream(stream);
 
         var rows = new List<string>();
         foreach (var row in reader)
@@ -648,10 +642,7 @@ public class CsvReaderBuilderTests
             var csvContent = "Name,Age,City\r\nAlice,30,NYC\r\nBob,25,LA\r\n";
             File.WriteAllBytes(tempFile, System.Text.Encoding.UTF8.GetBytes(csvContent));
 
-            var reader = Csv.Read<TestPerson>().FromFile(tempFile, out var fileBytes);
-
-            Assert.NotNull(fileBytes);
-            Assert.True(fileBytes.Length > 0);
+            var reader = Csv.Read<TestPerson>().FromFile(tempFile);
 
             var records = new List<TestPerson>();
             foreach (var record in reader)
@@ -680,10 +671,7 @@ public class CsvReaderBuilderTests
         var csvContent = "Name,Age,City\r\nAlice,30,NYC\r\nBob,25,LA\r\n";
         using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(csvContent));
 
-        var reader = Csv.Read<TestPerson>().FromStream(stream, out var streamBytes);
-
-        Assert.NotNull(streamBytes);
-        Assert.True(streamBytes.Length > 0);
+        var reader = Csv.Read<TestPerson>().FromStream(stream);
 
         var records = new List<TestPerson>();
         foreach (var record in reader)
@@ -737,7 +725,7 @@ public class CsvReaderBuilderTests
             contentBytes.CopyTo(fullBytes, bom.Length);
             File.WriteAllBytes(tempFile, fullBytes);
 
-            var reader = Csv.Read().FromFile(tempFile, out _);
+            var reader = Csv.Read().FromFile(tempFile);
 
             var firstRow = true;
             foreach (var row in reader)
@@ -764,7 +752,7 @@ public class CsvReaderBuilderTests
         var csvContent = "Name,Age\r\nAlice,30\r\n";
         using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(csvContent));
 
-        var reader = Csv.Read().FromStream(stream, out _, leaveOpen: true);
+        var reader = Csv.Read().FromStream(stream, leaveOpen: true);
 
         foreach (var _ in reader) { }  // Consume the reader
 
@@ -779,7 +767,7 @@ public class CsvReaderBuilderTests
         var csvContent = "Name,Age\r\nAlice,30\r\n";
         using var stream = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(csvContent));
 
-        var reader = Csv.Read().FromStream(stream, out _, leaveOpen: false);
+        var reader = Csv.Read().FromStream(stream, leaveOpen: false);
 
         foreach (var _ in reader) { }  // Consume the reader
 

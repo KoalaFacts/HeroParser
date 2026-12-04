@@ -163,7 +163,7 @@ public class CoveragePushTests17
         for (int i = 0; i < 1000; i++) sb.Append("alpha,beta,gamma,delta,epsilon,zeta,eta,theta\n");
 
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(1001, n);
@@ -186,7 +186,7 @@ public class CoveragePushTests17
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
         Assert.Throws<CsvException>(() =>
         {
-            using var reader = Csv.Read().FromStream(stream, out _);
+            using var reader = Csv.Read().FromStream(stream);
             while (reader.MoveNext()) { }
         });
     }
@@ -201,7 +201,7 @@ public class CoveragePushTests17
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         Assert.Throws<CsvException>(() =>
         {
-            using var reader = Csv.Read().WithMaxFieldSize(3).FromStream(stream, out _);
+            using var reader = Csv.Read().WithMaxFieldSize(3).FromStream(stream);
             while (reader.MoveNext()) { }
         });
     }
@@ -218,7 +218,7 @@ public class CoveragePushTests17
             sb.Append('"').Append("line ").Append(i).Append("\nline2 ").Append(i).Append('"').Append(',').Append(i).Append('\n');
         }
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().AllowNewlinesInQuotes().FromStream(stream, out _);
+        using var reader = Csv.Read().AllowNewlinesInQuotes().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(101, n);
@@ -233,7 +233,7 @@ public class CoveragePushTests17
         var sb = new StringBuilder("a,b\n");
         for (int i = 0; i < 200; i++) sb.Append("  value").Append(i).Append("  ,  other  \n");
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().TrimFields().FromStream(stream, out _);
+        using var reader = Csv.Read().TrimFields().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(201, n);
@@ -252,7 +252,7 @@ public class CoveragePushTests17
             else sb.Append("v").Append(i).Append(",x\n");
         }
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().WithCommentCharacter('#').FromStream(stream, out _);
+        using var reader = Csv.Read().WithCommentCharacter('#').FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.True(n >= 100);
@@ -267,7 +267,7 @@ public class CoveragePushTests17
         var sb = new StringBuilder("a,b\n");
         for (int i = 0; i < 200; i++) sb.Append("hi\\,").Append(i).Append(",x\n");
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().WithEscapeCharacter('\\').FromStream(stream, out _);
+        using var reader = Csv.Read().WithEscapeCharacter('\\').FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(201, n);
@@ -442,7 +442,7 @@ public class CoveragePushTests17
             sb.Append('"').Append("text ").Append(i).Append("\"\"q\"\"").Append('"').Append(',').Append(i).Append('\n');
         }
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(301, n);

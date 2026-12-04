@@ -321,19 +321,19 @@ foreach (var record in Csv.DeserializeRecords<MyRecord>(csv, recordOptions))
 
 ```csharp
 // Read a whole file into memory, then parse it
-using var fileReader = Csv.ReadFromFile("data.csv", out byte[] fileBytes);
+using var fileReader = Csv.ReadFromFile("data.csv");
 
 // From an already-open stream (leaveOpen defaults to true)
 using var stream = File.OpenRead("data.csv");
-using var streamReader = Csv.ReadFromStream(stream, out byte[] streamBytes);
+using var streamReader = Csv.ReadFromStream(stream);
 ```
 
-Both overloads buffer the whole input into the returned byte array, which must stay alive while you read, and reject inputs above the buffered-size limit. File paths ending in `.gz`, `.br`, or `.zst`/`.zstd` (`.NET 11+` for Zstandard) are decompressed transparently. For large files use the async streaming reader in [1.3](#13-async-io). Rows remain valid until the next `MoveNext` call.
+Both overloads buffer the whole input and keep the byte array alive for the lifetime of the reader, rejecting inputs above the buffered-size limit. File paths ending in `.gz`, `.br`, or `.zst`/`.zstd` (`.NET 11+` for Zstandard) are decompressed transparently. For large files use the async streaming reader in [1.3](#13-async-io). Rows remain valid until the next `MoveNext` call.
 
 **Row by row:**
 
 ```csharp
-using var reader = Csv.ReadFromStream(File.OpenRead("data.csv"), out byte[] bytes, leaveOpen: false);
+using var reader = Csv.ReadFromStream(File.OpenRead("data.csv"), leaveOpen: false);
 while (reader.MoveNext())
 {
     var row = reader.Current;
@@ -347,7 +347,7 @@ while (reader.MoveNext())
 using var fileReader = Csv.Read()
     .WithMaxFieldSize(10_000)
     .AllowNewlinesInQuotes()
-    .FromFile("data.csv", out byte[] fileBytes);
+    .FromFile("data.csv");
 ```
 
 ---
@@ -757,6 +757,10 @@ table.Rows.Add(1, new DateOnly(2026, 1, 15));
 using var tableReader = table.CreateDataReader();
 string exportedCsv = Csv.WriteFromDataReaderToText(tableReader);
 
+// Or configure export options via the non-generic fluent builder:
+using var builderReader = table.CreateDataReader();
+string noHeaderCsv = Csv.Write().WithoutHeader().ToText(builderReader);
+
 // Also supports files (including .gz/.br/.zst), streams, and async DbDataReader
 using var fileSourceReader = table.CreateDataReader();
 Csv.WriteFromDataReaderToFile("export.csv.gz", fileSourceReader);
@@ -935,7 +939,7 @@ await writer.FlushAsync();
 await Csv.Write<Person>()
     .WithDelimiter(',')
     .WithHeader()
-    .ToStreamAsyncStreaming(stream, records);
+    .ToStreamAsync(stream, records);
 ```
 
 The async writer uses sync fast paths when data fits in the buffer, avoiding async overhead for small writes while supporting true non-blocking I/O for large datasets.
@@ -1354,7 +1358,7 @@ var options = new CsvReadOptions
     MaxRowSize     = 512 * 1024   // 512 KB row limit for streaming readers
 };
 
-using var reader = Csv.ReadFromFile("untrusted.csv", out byte[] fileBytes, options);
+using var reader = Csv.ReadFromFile("untrusted.csv", options);
 ```
 
 **Recommended limits for untrusted input:**
@@ -1663,7 +1667,7 @@ public class Trade
 | Configuration | Attributes or fluent map at design time | Fluent map at runtime |
 | SIMD path | UTF-8 byte path | Char path (no SIMD) |
 
-Use `[GenerateBinder]` for production code paths. Use fluent maps (`CsvMap<T>`) when the schema is known only at runtime.
+Use `[GenerateBinder]` for production code paths. Use fluent maps (`TabularMap<T>` / `CsvMap<T>`) when the schema is known only at runtime.
 
 ---
 
@@ -1682,7 +1686,7 @@ public partial class BankingDispatcher { }
 **Usage:**
 
 ```csharp
-using var reader = Csv.ReadFromText(csv, out byte[] textBytes);   // UTF-8 rows
+using var reader = Csv.Read().FromUtf8Span(System.Text.Encoding.UTF8.GetBytes(csv));   // UTF-8 rows
 if (reader.MoveNext()) { }   // Skip header row
 int rowNumber = 1;
 while (reader.MoveNext())
@@ -1711,7 +1715,7 @@ while (reader.MoveNext())
 
 ## 8. Fluent Mapping
 
-Define column-to-property mappings at runtime using `CsvMap<T>` — no attributes required. Maps are reusable objects that work with both the read and write builders.
+Define column-to-property mappings at runtime using format-agnostic `TabularMap<T>` (`HeroParser.Mapping`) or `CsvMap<T>` (subclass of `TabularMap<T>`) — no attributes required. Maps are reusable objects that work with both CSV and Excel read/write builders (`ITabularReadMapSource<T>`, `ITabularWriteMapSource<T>`, configured via `TabularColumnBuilder`).
 
 ### 8.1 WithMap() for read
 

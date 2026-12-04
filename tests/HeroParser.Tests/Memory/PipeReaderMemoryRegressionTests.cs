@@ -132,7 +132,7 @@ public sealed class PipeReaderMemoryRegressionTests
             stream.Position = 0;
             long sum = 0;
             await foreach (var row in FixedWidth.Read<PrimitiveFixedStreamRow>()
-                .WithMaxRecords(LARGE_ROWS + 10)
+                .WithMaxRows(LARGE_ROWS + 10)
                 .FromStreamAsync(stream, ct))
             {
                 sum += row.Id + (row.BigId & 0xFF);

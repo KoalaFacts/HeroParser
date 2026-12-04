@@ -739,7 +739,7 @@ public class ExtendedTypesTests
 
         using var ms = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         var fromByte = new List<CsvExtendedRecord>();
-        using (var byteReader = Csv.Read<CsvExtendedRecord>().FromStream(ms, out _))
+        using (var byteReader = Csv.Read<CsvExtendedRecord>().FromStream(ms))
         {
             while (byteReader.MoveNext())
             {
@@ -799,7 +799,7 @@ public class ExtendedTypesTests
 
         using var ms = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         var fromByte = new List<CsvExtendedNullableRecord>();
-        using (var byteReader = Csv.Read<CsvExtendedNullableRecord>().FromStream(ms, out _))
+        using (var byteReader = Csv.Read<CsvExtendedNullableRecord>().FromStream(ms))
         {
             while (byteReader.MoveNext())
             {
@@ -1330,7 +1330,7 @@ public class ExtendedTypesTests
         htbStream.Position = 0;
         using (var srcReader = HeroParser.Htb.CreateDataReader(htbStream, leaveOpen: true))
         {
-            HeroParser.Htb.WriteFromDataReader(srcReader, exportedFromReader, leaveOpen: true);
+            HeroParser.Htb.WriteFromDataReader(exportedFromReader, srcReader, leaveOpen: true);
         }
         exportedFromReader.Position = 0;
         var exportedRecords = HeroParser.Htb.Read<HtbExtendedRecord>().FromStream(exportedFromReader).ToList();
@@ -1530,7 +1530,7 @@ public class ExtendedTypesTests
         };
         Assert.Throws<ValidationException>(() => { _ = Csv.WriteToText([invalidWrite]); });
         Assert.Throws<ValidationException>(() => { _ = FixedWidth.WriteToText([invalidWrite]); });
-        Assert.Throws<ValidationException>(() => { _ = HeroParser.Excel.SerializeRecords([invalidWrite]); });
+        Assert.Throws<ValidationException>(() => { _ = HeroParser.Excel.WriteToBytes([invalidWrite]); });
 
         // Boundary passing values (1, 1, 1, -1)
         const string goodCsv = "PosInt128,PosUInt128,PosBigInt,NegInt128\n1,1,1,-1\n";
@@ -1698,7 +1698,7 @@ public class ExtendedTypesTests
         // Strict write rejection (WritePropertyValidation)
         Assert.Throws<ValidationException>(() => { _ = Csv.WriteToText([failing]); });
         Assert.Throws<ValidationException>(() => { _ = FixedWidth.WriteToText([failing]); });
-        Assert.Throws<ValidationException>(() => { _ = HeroParser.Excel.SerializeRecords([failing]); });
+        Assert.Throws<ValidationException>(() => { _ = HeroParser.Excel.WriteToBytes([failing]); });
 
         // Source-generated CSV, FixedWidth, JSONL reads
         const string badCsv = "BigSigned,BigUnsigned,Arbitrary,WideLong\n9007199254740993,9007199254740993,9007199254740993,9007199254740993\n";
@@ -1793,7 +1793,7 @@ public class ExtendedTypesTests
         Assert.Equal((sbyte)-2, csvChar[0].SByteVal);
 
         using var csvStream = new MemoryStream(Encoding.UTF8.GetBytes(csvText));
-        using var csvReader = Csv.Read<BidiCultureSignedGeneratedRecord>().WithCulture(culture).FromStream(csvStream, out _);
+        using var csvReader = Csv.Read<BidiCultureSignedGeneratedRecord>().WithCulture(culture).FromStream(csvStream);
         var csvByte = new List<BidiCultureSignedGeneratedRecord>();
         while (csvReader.MoveNext())
         {
@@ -1997,7 +1997,7 @@ public class ExtendedTypesTests
             new() { RequiredBytes = [1, 2, 3], OptionalBytes = [4, 5] }
         ];
 
-        byte[] escapedXlsx = HeroParser.Excel.SerializeRecords(
+        byte[] escapedXlsx = HeroParser.Excel.WriteToBytes(
             generatedInput,
             new HeroParser.Excels.Core.ExcelWriteOptions
             {
@@ -2099,7 +2099,7 @@ public class ExtendedTypesTests
 
         using (var asyncCsvMs = new MemoryStream())
         {
-            await Csv.Write<ExcelByteArrayGeneratedRecord>().ToStreamFromEnumerableAsync(asyncCsvMs, csvGenInput, leaveOpen: true, ct);
+            await Csv.Write<ExcelByteArrayGeneratedRecord>().ToStreamAsync(asyncCsvMs, csvGenInput, leaveOpen: true, ct);
             asyncCsvMs.Position = 0;
             AssertCsvByteArrayRecords(ReadCsvStream(asyncCsvMs));
         }
@@ -2107,7 +2107,7 @@ public class ExtendedTypesTests
         static List<ExcelByteArrayGeneratedRecord> ReadCsvStream(MemoryStream stream)
         {
             var list = new List<ExcelByteArrayGeneratedRecord>();
-            using var reader = Csv.Read<ExcelByteArrayGeneratedRecord>().FromStream(stream, out _);
+            using var reader = Csv.Read<ExcelByteArrayGeneratedRecord>().FromStream(stream);
             while (reader.MoveNext())
                 list.Add(reader.Current);
             reader.ThrowOnStrictErrors();
@@ -2149,7 +2149,7 @@ public class ExtendedTypesTests
                 new(nameof(FixedWidthByteArrayGeneratedRecord.OptionalBytes), 12)
             };
             using var fwSw = new StringWriter();
-            FixedWidth.WriteFromDataReader(dr2, fwSw, fwCols);
+            FixedWidth.WriteFromDataReader(fwSw, dr2, fwCols);
             AssertFwByteArrayGeneratedRecords([.. FixedWidth.DeserializeRecords<FixedWidthByteArrayGeneratedRecord>(fwSw.ToString())]);
         }
 
@@ -2257,7 +2257,7 @@ public class ExtendedTypesTests
             }
         ];
 
-        string jsonl = Jsonl.SerializeRecords(records, options: null, JsonlBigIntegerAotContext.Default.JsonlBigIntegerAotRecord);
+        string jsonl = Jsonl.WriteToText(records, JsonlBigIntegerAotContext.Default.JsonlBigIntegerAotRecord, options: null);
         Assert.DoesNotContain("IsPowerOfTwo", jsonl, StringComparison.Ordinal);
         Assert.Contains("1234567890123456789012345678901234567890", jsonl, StringComparison.Ordinal);
 
@@ -2275,7 +2275,7 @@ public class ExtendedTypesTests
         }
 
         await using var ms = new MemoryStream();
-        await Jsonl.WriteEnumerableToStreamAsync(ms, records, options: null, JsonlBigIntegerAotContext.Default.JsonlBigIntegerAotRecord, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.WriteToStreamAsync(ms, records, options: null, JsonlBigIntegerAotContext.Default.JsonlBigIntegerAotRecord, leaveOpen: true, cancellationToken: ct);
         ms.Position = 0;
         var asyncRoundTrip = new List<JsonlBigIntegerAotRecord>();
         await foreach (var item in Jsonl.Read<JsonlBigIntegerAotRecord>().FromStreamAsync(ms, JsonlBigIntegerAotContext.Default.JsonlBigIntegerAotRecord, cancellationToken: ct))

@@ -223,8 +223,14 @@ using var reader = table.CreateDataReader();
 string output = FixedWidth.WriteFromDataReaderToText(
     reader,
     columns,
-    new FixedWidthWriteOptions { DateOnlyFormat = "yyyy-MM-dd" },
-    writeHeader: true);
+    new FixedWidthWriteOptions { DateOnlyFormat = "yyyy-MM-dd", WriteHeader = true });
+
+// Or use the non-generic fluent builder:
+using var builderReader = table.CreateDataReader();
+string fluentOutput = FixedWidth.Write()
+    .WithHeader()
+    .WithDateOnlyFormat("yyyy-MM-dd")
+    .ToText(builderReader, columns);
 ```
 
 ### ForEach (Object Reuse)
@@ -273,7 +279,7 @@ var records = FixedWidth.Read<Employee>()
     .AllowShortRows()                              // Short rows yield empty values; alias: AllowMissingColumns()
 
     // Limits (DoS protection)
-    .WithMaxRecords(10_000)
+    .WithMaxRows(10_000)
     .WithMaxInputSize(50 * 1024 * 1024)            // 50 MB; null = unlimited
 
     // Diagnostics
@@ -553,7 +559,7 @@ FixedWidth.Write<Employee>()
     .WithValidationMode(ValidationMode.Strict)
 
     // Limits (DoS protection)
-    .WithMaxRowCount(1_000_000)
+    .WithMaxRows(1_000_000)
     .WithMaxOutputSize(500 * 1024 * 1024L)         // 500 MB
 
     .ToFile("output.dat", employees);
@@ -736,6 +742,11 @@ string csv = FixedWidthToCsvConverter.Convert(fixedWidthData, columns, new Fixed
     IncludeHeader = true,
     NewLine       = "\r\n",
 });
+
+// File and async stream conversion (supports .gz, .br, and .zst/.zstd on .NET 11+)
+FixedWidthToCsvConverter.ConvertFile("input.dat", "output.csv", columns);
+await FixedWidthToCsvConverter.ConvertAsync(stream, Stream.Null, columns, cancellationToken: cancellationToken);
+await FixedWidthToCsvConverter.ConvertFileAsync("input.dat.gz", "output.csv.gz", columns, cancellationToken: cancellationToken);
 ```
 
 ### CSV to Fixed-Width
@@ -749,6 +760,11 @@ string fixedWidth = CsvToFixedWidthConverter.Convert(csvData, columns, new CsvTo
     Delimiter = ',',
     NewLine   = "\r\n",
 });
+
+// File and async stream conversion (supports .gz, .br, and .zst/.zstd on .NET 11+)
+CsvToFixedWidthConverter.ConvertFile("input.csv", "output.dat", columns);
+await CsvToFixedWidthConverter.ConvertAsync(stream, Stream.Null, columns, cancellationToken: cancellationToken);
+await CsvToFixedWidthConverter.ConvertFileAsync("input.csv.gz", "output.dat.gz", columns, cancellationToken: cancellationToken);
 ```
 
 Both converters operate on `IReadOnlyList<FixedWidthFieldDefinition>`. Each `FixedWidthFieldDefinition` takes `(string name, int width, FieldAlignment alignment = Left, char padChar = ' ')`.

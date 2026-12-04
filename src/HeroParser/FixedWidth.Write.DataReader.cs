@@ -14,55 +14,53 @@ public static partial class FixedWidth
     /// <summary>
     /// Streams rows from an <see cref="IDataReader"/> into a <see cref="TextWriter"/> in fixed-width format without reflection.
     /// </summary>
-    /// <param name="reader">The source data reader providing columns and rows.</param>
     /// <param name="writer">The destination text writer.</param>
+    /// <param name="reader">The source data reader providing columns and rows.</param>
     /// <param name="columns">The fixed-width field layout definitions.</param>
     /// <param name="options">Optional fixed-width formatting options; defaults to <see cref="FixedWidthWriteOptions.Default"/>.</param>
-    /// <param name="writeHeader">When <see langword="true"/>, writes a fixed-width header row using column names from <paramref name="columns"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="writer"/> open after writing completes.</param>
     public static void WriteFromDataReader(
-        IDataReader reader,
         TextWriter writer,
+        IDataReader reader,
         IReadOnlyList<FixedWidthFieldDefinition> columns,
         FixedWidthWriteOptions? options = null,
-        bool writeHeader = false,
         bool leaveOpen = true)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(writer);
+        ArgumentNullException.ThrowIfNull(reader);
         ValidateColumns(columns);
 
+        bool effectiveWriteHeader = options?.WriteHeader ?? false;
         using var fixedWriter = new FixedWidthStreamWriter(writer, options, leaveOpen);
-        WriteDataReaderRows(reader, fixedWriter, columns, writeHeader);
+        WriteDataReaderRows(reader, fixedWriter, columns, effectiveWriteHeader);
     }
 
     /// <summary>
     /// Streams rows from an <see cref="IDataReader"/> into a <see cref="Stream"/> in fixed-width format without reflection.
     /// </summary>
-    /// <param name="reader">The source data reader providing columns and rows.</param>
     /// <param name="stream">The destination writable stream.</param>
+    /// <param name="reader">The source data reader providing columns and rows.</param>
     /// <param name="columns">The fixed-width field layout definitions.</param>
     /// <param name="options">Optional fixed-width formatting options; defaults to <see cref="FixedWidthWriteOptions.Default"/>.</param>
     /// <param name="encoding">Optional text encoding; defaults to UTF-8.</param>
-    /// <param name="writeHeader">When <see langword="true"/>, writes a fixed-width header row using column names from <paramref name="columns"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
     public static void WriteFromDataReader(
-        IDataReader reader,
         Stream stream,
+        IDataReader reader,
         IReadOnlyList<FixedWidthFieldDefinition> columns,
         FixedWidthWriteOptions? options = null,
         Encoding? encoding = null,
-        bool writeHeader = false,
         bool leaveOpen = true)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(reader);
         ValidateColumns(columns);
 
         encoding ??= Encoding.UTF8;
+        bool effectiveWriteHeader = options?.WriteHeader ?? false;
         using var textWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
         using var fixedWriter = new FixedWidthStreamWriter(textWriter, options, leaveOpen: true);
-        WriteDataReaderRows(reader, fixedWriter, columns, writeHeader);
+        WriteDataReaderRows(reader, fixedWriter, columns, effectiveWriteHeader);
     }
 
     /// <summary>
@@ -73,21 +71,19 @@ public static partial class FixedWidth
     /// <param name="columns">The fixed-width field layout definitions.</param>
     /// <param name="options">Optional fixed-width formatting options; defaults to <see cref="FixedWidthWriteOptions.Default"/>.</param>
     /// <param name="encoding">Optional text encoding; defaults to UTF-8.</param>
-    /// <param name="writeHeader">When <see langword="true"/>, writes a fixed-width header row using column names from <paramref name="columns"/>.</param>
     public static void WriteFromDataReaderToFile(
         string path,
         IDataReader reader,
         IReadOnlyList<FixedWidthFieldDefinition> columns,
         FixedWidthWriteOptions? options = null,
-        Encoding? encoding = null,
-        bool writeHeader = false)
+        Encoding? encoding = null)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         ArgumentNullException.ThrowIfNull(reader);
         ValidateColumns(columns);
 
         using var stream = new CompressedFile(path).OpenWrite();
-        WriteFromDataReader(reader, stream, columns, options, encoding, writeHeader, leaveOpen: true);
+        WriteFromDataReader(stream, reader, columns, options, encoding, leaveOpen: true);
     }
 
     /// <summary>
@@ -96,21 +92,20 @@ public static partial class FixedWidth
     /// <param name="reader">The source data reader providing columns and rows.</param>
     /// <param name="columns">The fixed-width field layout definitions.</param>
     /// <param name="options">Optional fixed-width formatting options; defaults to <see cref="FixedWidthWriteOptions.Default"/>.</param>
-    /// <param name="writeHeader">When <see langword="true"/>, writes a fixed-width header row using column names from <paramref name="columns"/>.</param>
     /// <returns>The serialized fixed-width text.</returns>
     public static string WriteFromDataReaderToText(
         IDataReader reader,
         IReadOnlyList<FixedWidthFieldDefinition> columns,
-        FixedWidthWriteOptions? options = null,
-        bool writeHeader = false)
+        FixedWidthWriteOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(reader);
         ValidateColumns(columns);
 
+        bool effectiveWriteHeader = options?.WriteHeader ?? false;
         using var sw = new StringWriter();
         using (var fixedWriter = new FixedWidthStreamWriter(sw, options, leaveOpen: true))
         {
-            WriteDataReaderRows(reader, fixedWriter, columns, writeHeader);
+            WriteDataReaderRows(reader, fixedWriter, columns, effectiveWriteHeader);
         }
         return sw.ToString();
     }
@@ -118,33 +113,32 @@ public static partial class FixedWidth
     /// <summary>
     /// Asynchronously streams rows from a <see cref="DbDataReader"/> into a <see cref="Stream"/> in fixed-width format without reflection.
     /// </summary>
-    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
     /// <param name="stream">The destination writable stream.</param>
+    /// <param name="reader">The async-capable database data reader providing columns and rows.</param>
     /// <param name="columns">The fixed-width field layout definitions.</param>
     /// <param name="options">Optional fixed-width formatting options; defaults to <see cref="FixedWidthWriteOptions.Default"/>.</param>
     /// <param name="encoding">Optional text encoding; defaults to UTF-8.</param>
-    /// <param name="writeHeader">When <see langword="true"/>, writes a fixed-width header row using column names from <paramref name="columns"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
     /// <param name="cancellationToken">Token used to cancel async I/O.</param>
     public static async ValueTask WriteFromDataReaderAsync(
-        DbDataReader reader,
         Stream stream,
+        DbDataReader reader,
         IReadOnlyList<FixedWidthFieldDefinition> columns,
         FixedWidthWriteOptions? options = null,
         Encoding? encoding = null,
-        bool writeHeader = false,
         bool leaveOpen = true,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(reader);
         ValidateColumns(columns);
 
         encoding ??= Encoding.UTF8;
+        bool effectiveWriteHeader = options?.WriteHeader ?? false;
         var fixedWriter = new FixedWidthAsyncStreamWriter(stream, options, encoding, leaveOpen);
         await using (fixedWriter.ConfigureAwait(false))
         {
-            await WriteDataReaderRowsAsync(reader, fixedWriter, columns, writeHeader, cancellationToken).ConfigureAwait(false);
+            await WriteDataReaderRowsAsync(reader, fixedWriter, columns, effectiveWriteHeader, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -156,7 +150,6 @@ public static partial class FixedWidth
     /// <param name="columns">The fixed-width field layout definitions.</param>
     /// <param name="options">Optional fixed-width formatting options; defaults to <see cref="FixedWidthWriteOptions.Default"/>.</param>
     /// <param name="encoding">Optional text encoding; defaults to UTF-8.</param>
-    /// <param name="writeHeader">When <see langword="true"/>, writes a fixed-width header row using column names from <paramref name="columns"/>.</param>
     /// <param name="cancellationToken">Token used to cancel async I/O.</param>
     public static async ValueTask WriteFromDataReaderToFileAsync(
         string path,
@@ -164,7 +157,6 @@ public static partial class FixedWidth
         IReadOnlyList<FixedWidthFieldDefinition> columns,
         FixedWidthWriteOptions? options = null,
         Encoding? encoding = null,
-        bool writeHeader = false,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
@@ -177,7 +169,7 @@ public static partial class FixedWidth
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         await using (stream.ConfigureAwait(false))
         {
-            await WriteFromDataReaderAsync(reader, stream, columns, options, encoding, writeHeader, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+            await WriteFromDataReaderAsync(stream, reader, columns, options, encoding, leaveOpen: true, cancellationToken).ConfigureAwait(false);
         }
     }
 

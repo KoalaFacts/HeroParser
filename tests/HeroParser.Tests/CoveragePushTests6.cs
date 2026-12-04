@@ -484,7 +484,7 @@ public class CoveragePushTests6
     {
         string csv = "abc,xyz,!!!,foo\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.False(reader.Current[0].TryParseInt32(out _));
         Assert.False(reader.Current[1].TryParseDouble(out _));
@@ -522,7 +522,7 @@ public class CoveragePushTests6
     {
         string csv = "Hello,World\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.True(reader.Current[0].Equals("Hello"));
         Assert.False(reader.Current[0].Equals("HELLO"));

@@ -1275,7 +1275,7 @@ public sealed class CliTests
             using (var swAsyncFail = new StringWriter())
             {
                 var ex = await Assert.ThrowsAsync<HtbException>(() =>
-                    HtbToCsvConverter.ConvertAsync(htbStream, swAsyncFail, new HtbToCsvOptions { MaxRowCount = 2 }, ct));
+                    HtbToCsvConverter.ConvertAsync(htbStream, swAsyncFail, new HtbToCsvOptions { MaxRowCount = 2 }, ct).AsTask());
                 Assert.Equal(HtbErrorCode.LimitExceeded, ex.ErrorCode);
             }
 

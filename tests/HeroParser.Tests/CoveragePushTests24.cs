@@ -74,7 +74,7 @@ public class CoveragePushTests24
     public void Csv_SerializeRecords_Static()
     {
         var rows = new[] { new CoveragePerson { Name = "Alice", Age = 30 } };
-        string csv = Csv.SerializeRecords(rows);
+        string csv = Csv.WriteToText(rows);
         Assert.Contains("Alice", csv);
     }
 
@@ -254,7 +254,7 @@ public class CoveragePushTests24
     public void CsvRow_BytePath_LineNumber()
     {
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes("a,b\n1,2\n"));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.True(reader.MoveNext());
         Assert.True(reader.Current.LineNumber > 0);

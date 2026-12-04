@@ -85,7 +85,7 @@ public class FixedWidthReaderBuilderTerminalTests
         var r = FixedWidth.Read<Row>()
             .WithDefaultPadChar(' ')
             .WithDefaultAlignment(FieldAlignment.Left)
-            .WithMaxRecords(1000)
+            .WithMaxRows(1000)
             .TrackLineNumbers()
             .SkipEmptyLines()
             .AllowShortRows(false)
@@ -114,7 +114,7 @@ public class FixedWidthReaderBuilderTerminalTests
     public void WithMaxRecords_Throws_OnOverflow()
     {
         Assert.Throws<FixedWidthException>(() =>
-            FixedWidth.Read<Row>().WithMaxRecords(2).FromText(Sample(5)));
+            FixedWidth.Read<Row>().WithMaxRows(2).FromText(Sample(5)));
     }
 
     [Fact]
@@ -248,7 +248,7 @@ public class FixedWidthReaderBuilderTerminalTests
             .LineBased()
             .WithDefaultPadChar(' ')
             .WithDefaultAlignment(FieldAlignment.Left)
-            .WithMaxRecords(100)
+            .WithMaxRows(100)
             .TrackLineNumbers()
             .SkipEmptyLines()
             .IncludeEmptyLines()

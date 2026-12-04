@@ -65,12 +65,13 @@ public sealed class ExcelMultiSheetBuilder
     /// Reads all registered sheets from a stream containing .xlsx data.
     /// </summary>
     /// <param name="stream">A seekable stream containing .xlsx data.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after reading.</param>
     /// <returns>The multi-sheet result containing typed record lists.</returns>
-    public ExcelMultiSheetResult FromStream(Stream stream)
+    public ExcelMultiSheetResult FromStream(Stream stream, bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        using var xlsxReader = new XlsxReader(stream);
+        using var xlsxReader = new XlsxReader(stream, leaveOpen);
         var resultData = new Dictionary<Type, object>();
 
         foreach (var registration in registrations)

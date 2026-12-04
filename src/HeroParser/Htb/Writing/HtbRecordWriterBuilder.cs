@@ -21,9 +21,9 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     /// <summary>
     /// Sets the maximum number of rows allowed to be written.
     /// </summary>
-    public HtbRecordWriterBuilder<T> WithMaxRowCount(int count)
+    public HtbRecordWriterBuilder<T> WithMaxRows(int? maxRows)
     {
-        maxRowCount = count;
+        maxRowCount = maxRows;
         return this;
     }
 
@@ -67,8 +67,11 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     /// <summary>
     /// Serializes records synchronously into the specified stream.
     /// </summary>
+    /// <param name="stream">Destination stream.</param>
+    /// <param name="records">Records to serialize.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after writing.</param>
     [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public void ToStream(Stream stream, IEnumerable<T> records, bool leaveOpen = false)
+    public void ToStream(Stream stream, IEnumerable<T> records, bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
@@ -94,21 +97,31 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     }
 
     /// <summary>
-    /// Serializes records asynchronously into the specified stream.
+    /// Serializes records synchronously into an in-memory HTB byte array.
     /// </summary>
     [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public Task ToStreamAsync(Stream stream, IEnumerable<T> records, bool leaveOpen = false)
-        => ToStreamAsync(stream, records, leaveOpen, CancellationToken.None);
+    public byte[] ToBytes(IEnumerable<T> records)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+
+        using var ms = new MemoryStream();
+        ToStream(ms, records, leaveOpen: true);
+        return ms.ToArray();
+    }
 
     /// <summary>
     /// Serializes records asynchronously into the specified stream with explicit stream ownership and cancellation support.
     /// </summary>
     /// <param name="stream">Destination stream.</param>
     /// <param name="records">Records to serialize.</param>
-    /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after writing.</param>
     /// <param name="cancellationToken">Token used to cancel async I/O.</param>
     [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public async Task ToStreamAsync(Stream stream, IEnumerable<T> records, bool leaveOpen, CancellationToken cancellationToken)
+    public async ValueTask ToStreamAsync(
+        Stream stream,
+        IEnumerable<T> records,
+        bool leaveOpen = true,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
@@ -122,13 +135,6 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
             await writer.WriteRecordsAsync(records, cancellationToken).ConfigureAwait(false);
         }
     }
-
-    /// <summary>
-    /// Serializes records asynchronously to the specified file path.
-    /// </summary>
-    [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public Task ToFileAsync(string path, IEnumerable<T> records)
-        => ToFileAsync(path, records, CancellationToken.None);
 
     /// <summary>
     /// Serializes records asynchronously to the specified file path with cancellation support.
@@ -137,7 +143,10 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     /// <param name="records">Records to serialize.</param>
     /// <param name="cancellationToken">Token used to cancel async I/O.</param>
     [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public async Task ToFileAsync(string path, IEnumerable<T> records, CancellationToken cancellationToken)
+    public async ValueTask ToFileAsync(
+        string path,
+        IEnumerable<T> records,
+        CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(records);
@@ -151,21 +160,33 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     }
 
     /// <summary>
-    /// Serializes an async enumerable sequence of records into the specified stream.
+    /// Serializes records asynchronously into an in-memory HTB byte array.
     /// </summary>
     [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public Task ToStreamAsync(Stream stream, IAsyncEnumerable<T> records, bool leaveOpen = false)
-        => ToStreamAsync(stream, records, leaveOpen, CancellationToken.None);
+    public async ValueTask<byte[]> ToBytesAsync(
+        IEnumerable<T> records,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+
+        using var ms = new MemoryStream();
+        await ToStreamAsync(ms, records, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+        return ms.ToArray();
+    }
 
     /// <summary>
     /// Serializes an async enumerable sequence of records into the specified stream with explicit stream ownership and cancellation support.
     /// </summary>
     /// <param name="stream">Destination stream.</param>
     /// <param name="records">Async enumerable records to serialize.</param>
-    /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after writing.</param>
     /// <param name="cancellationToken">Token used to cancel enumeration and async I/O.</param>
     [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public async Task ToStreamAsync(Stream stream, IAsyncEnumerable<T> records, bool leaveOpen, CancellationToken cancellationToken)
+    public async ValueTask ToStreamAsync(
+        Stream stream,
+        IAsyncEnumerable<T> records,
+        bool leaveOpen = true,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
@@ -181,20 +202,16 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     }
 
     /// <summary>
-    /// Serializes an async enumerable sequence of records to the specified file path.
-    /// </summary>
-    [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public Task ToFileAsync(string path, IAsyncEnumerable<T> records)
-        => ToFileAsync(path, records, CancellationToken.None);
-
-    /// <summary>
     /// Serializes an async enumerable sequence of records to the specified file path with cancellation support.
     /// </summary>
     /// <param name="path">Destination file path.</param>
     /// <param name="records">Async enumerable records to serialize.</param>
     /// <param name="cancellationToken">Token used to cancel enumeration and async I/O.</param>
     [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
-    public async Task ToFileAsync(string path, IAsyncEnumerable<T> records, CancellationToken cancellationToken)
+    public async ValueTask ToFileAsync(
+        string path,
+        IAsyncEnumerable<T> records,
+        CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         ArgumentNullException.ThrowIfNull(records);
@@ -205,5 +222,20 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
         {
             await ToStreamAsync(stream, records, leaveOpen: true, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Serializes an async enumerable sequence of records into an in-memory HTB byte array.
+    /// </summary>
+    [RequiresUnreferencedCode("Reflection-based HTB serialization is not Native AOT-safe.")]
+    public async ValueTask<byte[]> ToBytesAsync(
+        IAsyncEnumerable<T> records,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(records);
+
+        using var ms = new MemoryStream();
+        await ToStreamAsync(ms, records, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+        return ms.ToArray();
     }
 }

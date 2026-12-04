@@ -81,7 +81,7 @@ const workbookBytes = writeExcelMultiSheet([
 ]);
 
 const sheetNames = getExcelSheetNames(workbookBytes); // ["Sales", "Team"]
-const teamRows = readExcel(workbookBytes, "Team", true);
+const teamRows = readExcel(workbookBytes, { sheetName: "Team", hasHeader: true });
 ```
 
 ### 4. JSONL & HTB Binary
@@ -148,16 +148,16 @@ Initializes the underlying WebAssembly runtime. Must be awaited once before invo
 
 ### Excel (.xlsx) APIs
 
-- `readExcel(excelBytes: Uint8Array, sheetName?: string, hasHeader?: boolean): any[]` — Reads rows from the named sheet (or first sheet if omitted).
+- `readExcel(excelBytes: Uint8Array, options?: ExcelReadOptions): any[]` — Reads rows from the named sheet (or first sheet if omitted) with `{ sheetName?: string; hasHeader?: boolean }`.
 - `getExcelSheetNames(excelBytes: Uint8Array): string[]` — Lists worksheet names in workbook order.
-- `writeExcel(records: any[], sheetName?: string, hasHeader?: boolean): Uint8Array` — Writes a single-sheet `.xlsx` workbook (preserving numbers and booleans cleanly).
-- `writeExcelMultiSheet(sheets: ExcelSheetDefinition[], hasHeader?: boolean): Uint8Array` — Writes a multi-sheet `.xlsx` workbook.
+- `writeExcel(records: any[] | string, options?: ExcelWriteOptions): Uint8Array` — Writes a single-sheet `.xlsx` workbook (preserving numbers and booleans cleanly) with `{ sheetName?: string; hasHeader?: boolean }`.
+- `writeExcelMultiSheet(sheets: ExcelSheetDefinition[] | string, options?: ExcelMultiSheetWriteOptions): Uint8Array` — Writes a multi-sheet `.xlsx` workbook with `{ hasHeader?: boolean }`.
 
 ### JSONL & HTB Binary APIs
 
 - `convertCsvToJsonl(csvText: string, options?: CsvOptions): string` — Converts CSV rows into flat JSONL lines.
 - `readJsonl(jsonlText: string): any[]` — Parses JSONL lines into an array of JSON values.
-- `writeJsonl(records: any[]): string` — Serializes an array of JSON values into JSONL.
+- `writeJsonl(records: any[] | string, options?: JsonlWriteOptions): string` — Serializes JSON values or rewrites JSON/JSONL text (`{ inputFormat?: "jsonl" | "json-array" }`) into JSONL.
 - `convertJsonlToCsv(jsonlText: string, options?: Pick<CsvOptions, "delimiter">): string` — Infers union headers from leading JSONL records and converts to CSV.
 - `convertCsvToHtb(csvText: string, options?: HtbEncodeOptions): Uint8Array` — Infers typed columns and encodes CSV into compact HTB binary bytes.
 - `inspectHtb(htbBytes: Uint8Array): HtbInspectResult` — Inspects binary size, record count, and schema columns from an HTB payload.

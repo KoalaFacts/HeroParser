@@ -41,7 +41,7 @@ public class GeneratedCsvValueTests
             var options = new CsvReadOptions { Quote = quote, EscapeCharacter = escape, EnableQuotedFields = quotes, UseSimdIfAvailable = simd };
             var records = new CsvRecordOptions { HasHeaderRow = false };
             var personByteBinder = CsvRecordBinderFactory.GetByteBinder<GeneratedPerson>(records);
-            using var bytes = Csv.ReadFromText("Name,Age\n" + csv + "\n", out _, options);
+            using var bytes = Csv.ReadFromByteSpan(Encoding.UTF8.GetBytes("Name,Age\n" + csv + "\n"), options);
             Assert.True(bytes.MoveNext());
             personByteBinder.BindHeader(bytes.Current, 1);
             Assert.True(bytes.MoveNext());
@@ -169,7 +169,7 @@ public class GeneratedCsvValueTests
     {
         const string csv = "\"true\",\"1,25\",\"2025-06-15\",\"Ready\"";
         var records = new CsvRecordOptions { Culture = System.Globalization.CultureInfo.GetCultureInfo("fr-FR") };
-        using var bytes = Csv.ReadFromText(csv, out _);
+        using var bytes = Csv.ReadFromByteSpan(Encoding.UTF8.GetBytes(csv));
         Assert.True(bytes.MoveNext());
         Assert.True(CsvRecordBinderFactory.GetByteBinder<GeneratedQuotedScalars>(records).TryBind(bytes.Current, 1, out var byteRecord));
         Assert.True(byteRecord.Enabled);
@@ -207,7 +207,7 @@ public class GeneratedCsvValueTests
         using var reader = Csv.ReadFromByteSpan(data, new CsvReadOptions { EscapeCharacter = '\\' });
         Assert.True(reader.MoveNext());
         var binder = CsvRecordBinderFactory.GetByteBinder<GeneratedPerson>();
-        using var header = Csv.ReadFromText("Name,Age", out _);
+        using var header = Csv.ReadFromByteSpan("Name,Age"u8);
         Assert.True(header.MoveNext());
         binder.BindHeader(header.Current, 1);
         Assert.True(binder.TryBind(reader.Current, 2, out var record));
@@ -224,7 +224,7 @@ public class GeneratedCsvValueTests
         string csv = $"{quote}{name}{quote},{quote}Age{quote}\nAlice,42\n";
         var options = new CsvReadOptions { Quote = quote, EscapeCharacter = escape };
         {
-            using var reader = Csv.DeserializeRecords<GeneratedPerson>(csv, out _, parserOptions: options);
+            using var reader = Csv.DeserializeRecordsFromBytes<GeneratedPerson>(Encoding.UTF8.GetBytes(csv), parserOptions: options);
             Assert.True(reader.MoveNext());
             Assert.Equal("Alice", reader.Current.Name);
             Assert.Equal(42, reader.Current.Age);
@@ -248,7 +248,7 @@ public class GeneratedCsvValueTests
     public void NullAndValidation_UseLogicalValues(string csv, bool isNull)
     {
         var binder = CsvRecordBinderFactory.GetByteBinder<GeneratedValidatedValue>(new CsvRecordOptions { NullValues = ["NULL"] });
-        using var reader = Csv.ReadFromText(csv, out _);
+        using var reader = Csv.ReadFromByteSpan(Encoding.UTF8.GetBytes(csv));
         Assert.True(reader.MoveNext());
         var errors = new List<ValidationError>();
         Assert.False(binder.TryBind(reader.Current, 1, out var result, errors));
@@ -274,7 +274,7 @@ public class GeneratedCsvValueTests
     [InlineData("\"a\"\"b\",42", "a\"b")]
     public void StringLengthValidation_UsesDecodedLength(string csv, string expected)
     {
-        using var reader = Csv.ReadFromText(csv, out _);
+        using var reader = Csv.ReadFromByteSpan(Encoding.UTF8.GetBytes(csv));
         Assert.True(reader.MoveNext());
         var errors = new List<ValidationError>();
         var binder = CsvRecordBinderFactory.GetByteBinder<GeneratedValidatedValue>();
@@ -293,7 +293,7 @@ public class GeneratedCsvValueTests
         {
             if (bytes)
             {
-                using var reader = Csv.ReadFromText(csv, out _);
+                using var reader = Csv.ReadFromByteSpan(Encoding.UTF8.GetBytes(csv));
                 Assert.True(reader.MoveNext());
                 var binder = CsvRecordBinderFactory.GetByteBinder<GeneratedPerson>();
                 binder.BindHeader(reader.Current, 1);

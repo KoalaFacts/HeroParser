@@ -109,7 +109,7 @@ public class CsvWriterBuilderTerminalTests
     public async Task ToStreamAsyncStreaming_IAsyncEnumerable()
     {
         using var ms = new MemoryStream();
-        await Csv.Write<Person>().ToStreamAsyncStreaming(ms, SampleAsync(), leaveOpen: true,
+        await Csv.Write<Person>().ToStreamAsync(ms, SampleAsync(), leaveOpen: true,
             cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
@@ -118,7 +118,7 @@ public class CsvWriterBuilderTerminalTests
     public async Task ToStreamAsyncStreaming_IEnumerable()
     {
         using var ms = new MemoryStream();
-        await Csv.Write<Person>().ToStreamAsyncStreaming(ms, Sample(), leaveOpen: true,
+        await Csv.Write<Person>().ToStreamAsync(ms, Sample(), leaveOpen: true,
             cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
@@ -189,7 +189,7 @@ public class CsvWriterBuilderTerminalTests
     [Fact]
     public void WithMaxRowCount_Throws()
     {
-        var builder = Csv.Write<Person>().WithMaxRowCount(1);
+        var builder = Csv.Write<Person>().WithMaxRows(1);
         Assert.Throws<CsvException>(() => builder.ToText(Sample()));
     }
 

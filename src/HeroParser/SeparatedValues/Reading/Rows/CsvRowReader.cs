@@ -26,6 +26,7 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
 {
     private readonly ReadOnlySpan<T> data;
     private readonly CsvReadOptions options;
+    private readonly byte[]? ownedBuffer;
     private readonly PooledColumnEnds? columnEndsBuffer;
     private readonly int[] columnEnds;
     private readonly bool trackLineNumbers;
@@ -38,12 +39,17 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     private readonly CsvRowBatchCursor? cursor;
 
     internal CsvRowReader(ReadOnlySpan<T> data, CsvReadOptions options)
-        : this(data, options, CsvRowBatchScanner.DEFAULT_ENDS_CAPACITY)
+        : this(data, options, CsvRowBatchScanner.DEFAULT_ENDS_CAPACITY, allowBatchScan: true, ownedBuffer: null)
+    {
+    }
+
+    internal CsvRowReader(ReadOnlySpan<T> data, CsvReadOptions options, byte[]? ownedBuffer)
+        : this(data, options, CsvRowBatchScanner.DEFAULT_ENDS_CAPACITY, allowBatchScan: true, ownedBuffer: ownedBuffer)
     {
     }
 
     internal CsvRowReader(ReadOnlySpan<T> data, CsvReadOptions options, bool allowBatchScan)
-        : this(data, options, CsvRowBatchScanner.DEFAULT_ENDS_CAPACITY, allowBatchScan)
+        : this(data, options, CsvRowBatchScanner.DEFAULT_ENDS_CAPACITY, allowBatchScan, ownedBuffer: null)
     {
     }
 
@@ -52,14 +58,15 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     /// batch boundaries; the capacity is raised to the minimum a single row needs.
     /// </summary>
     internal CsvRowReader(ReadOnlySpan<T> data, CsvReadOptions options, int batchEndsCapacity)
-        : this(data, options, batchEndsCapacity, allowBatchScan: true)
+        : this(data, options, batchEndsCapacity, allowBatchScan: true, ownedBuffer: null)
     {
     }
 
-    private CsvRowReader(ReadOnlySpan<T> data, CsvReadOptions options, int batchEndsCapacity, bool allowBatchScan)
+    private CsvRowReader(ReadOnlySpan<T> data, CsvReadOptions options, int batchEndsCapacity, bool allowBatchScan, byte[]? ownedBuffer)
     {
         this.data = data;
         this.options = options;
+        this.ownedBuffer = ownedBuffer;
         trackLineNumbers = options.TrackSourceLineNumbers;
         enableQuotedFields = options.EnableQuotedFields;
         position = 0;
@@ -198,6 +205,7 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     /// </summary>
     public readonly void Dispose()
     {
+        _ = ownedBuffer;
         columnEndsBuffer?.Dispose();
         cursor?.Dispose();
     }

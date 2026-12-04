@@ -547,7 +547,7 @@ public class JsonlRecordBinderGeneratorTests
         using (var ms = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<ValidationException>(async () =>
-                await Jsonl.Write<JsonlWriteValidatedRecord>().ToStreamFromEnumerableAsync(ms, [validGen, invalidGen], leaveOpen: true, cancellationToken: ct));
+                await Jsonl.Write<JsonlWriteValidatedRecord>().ToStreamAsync(ms, [validGen, invalidGen], leaveOpen: true, cancellationToken: ct));
             Assert.All(ex.Errors, e => Assert.Equal(2, e.RowNumber));
         }
 
@@ -804,7 +804,7 @@ public class JsonlRecordBinderGeneratorTests
         using (var ms = new MemoryStream())
         {
             var ex = await Assert.ThrowsAsync<ValidationException>(async () =>
-                await Jsonl.Write<JsonlTypeInfoOnlyValidatedRecord>().ToStreamFromEnumerableAsync(ms, [valid, invalid], typeInfo, leaveOpen: true, cancellationToken: ct));
+                await Jsonl.Write<JsonlTypeInfoOnlyValidatedRecord>().ToStreamAsync(ms, [valid, invalid], typeInfo, leaveOpen: true, cancellationToken: ct));
             Assert.All(ex.Errors, e => Assert.Equal(2, e.RowNumber));
         }
 
@@ -969,7 +969,7 @@ public class JsonlRecordBinderGeneratorTests
         await using (var ms = new MemoryStream())
         {
             var asyncEx = await Assert.ThrowsAsync<JsonlException>(async () =>
-                await Jsonl.Write<JsonlTypeInfoOnlyValidatedRecord>().ToStreamFromEnumerableAsync(ms, [invalidNoBinder], noBinderInfo, leaveOpen: true, cancellationToken: ct));
+                await Jsonl.Write<JsonlTypeInfoOnlyValidatedRecord>().ToStreamAsync(ms, [invalidNoBinder], noBinderInfo, leaveOpen: true, cancellationToken: ct));
             Assert.Equal(JsonlErrorCode.InvalidOptions, asyncEx.ErrorCode);
             Assert.Equal(0, ms.Length);
         }
@@ -1012,7 +1012,7 @@ public class JsonlRecordBinderGeneratorTests
         await using (var ms = new MemoryStream())
         {
             var asyncParamEx = await Assert.ThrowsAsync<JsonlException>(async () =>
-                await Jsonl.Write<JsonlParameterizedSerializationRecord>().ToStreamFromEnumerableAsync(ms, [paramInvalid], paramSerInfo, leaveOpen: true, cancellationToken: ct));
+                await Jsonl.Write<JsonlParameterizedSerializationRecord>().ToStreamAsync(ms, [paramInvalid], paramSerInfo, leaveOpen: true, cancellationToken: ct));
             Assert.Equal(JsonlErrorCode.InvalidOptions, asyncParamEx.ErrorCode);
             Assert.Equal(0, ms.Length);
         }
@@ -1033,7 +1033,7 @@ public class JsonlRecordBinderGeneratorTests
 
         var strictEmptyInfo = JsonlMetadataEmptyContext.Default.JsonlStrictEmptyMetadataStruct;
         await using var ms = new MemoryStream();
-        await Jsonl.Write<JsonlStrictEmptyMetadataStruct>().ToStreamFromEnumerableAsync(ms, [default], strictEmptyInfo, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.Write<JsonlStrictEmptyMetadataStruct>().ToStreamAsync(ms, [default], strictEmptyInfo, leaveOpen: true, cancellationToken: ct);
         Assert.Equal("{}", Encoding.UTF8.GetString(ms.ToArray()));
     }
 
@@ -1473,7 +1473,7 @@ public class JsonlRecordBinderGeneratorTests
         Assert.Equal(/*lang=json,strict*/ """{"Id":1}""", syncJson);
 
         await using var ms = new MemoryStream();
-        await Jsonl.Write<JsonlGeneratedAlwaysIgnoredValidatedRecord>().ToStreamFromEnumerableAsync(ms, [row], typeInfo, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.Write<JsonlGeneratedAlwaysIgnoredValidatedRecord>().ToStreamAsync(ms, [row], typeInfo, leaveOpen: true, cancellationToken: ct);
         Assert.Equal(/*lang=json,strict*/ """{"Id":1}""", Encoding.UTF8.GetString(ms.ToArray()));
     }
 
@@ -1521,7 +1521,7 @@ public class JsonlRecordBinderGeneratorTests
 
         await using (var ms = new MemoryStream())
         {
-            await Jsonl.Write<JsonlReflectionContractDto>().ToStreamFromEnumerableAsync(ms, [valid], leaveOpen: true, cancellationToken: ct);
+            await Jsonl.Write<JsonlReflectionContractDto>().ToStreamAsync(ms, [valid], leaveOpen: true, cancellationToken: ct);
             Assert.Equal(/*lang=json,strict*/ """{"Code":"OK"}""", Encoding.UTF8.GetString(ms.ToArray()));
         }
 
@@ -1533,7 +1533,7 @@ public class JsonlRecordBinderGeneratorTests
         await using (var ms = new MemoryStream())
         {
             var asyncEx = await Assert.ThrowsAsync<ValidationException>(async () =>
-                await Jsonl.Write<JsonlReflectionContractDto>().ToStreamFromEnumerableAsync(ms, [invalid], leaveOpen: true, cancellationToken: ct));
+                await Jsonl.Write<JsonlReflectionContractDto>().ToStreamAsync(ms, [invalid], leaveOpen: true, cancellationToken: ct));
             Assert.Contains(asyncEx.Errors, e => e.PropertyName == nameof(JsonlReflectionContractDto.Code) && e.Rule == "NotEmpty");
         }
     }
@@ -1584,7 +1584,7 @@ public class JsonlRecordBinderGeneratorTests
         Assert.Equal("\"42\"", Jsonl.Write<JsonlCustomConverterDto>().ToText([item]));
 
         await using var ms = new MemoryStream();
-        await Jsonl.Write<JsonlCustomConverterDto>().ToStreamFromEnumerableAsync(ms, [item], typeInfo, leaveOpen: true, cancellationToken: ct);
+        await Jsonl.Write<JsonlCustomConverterDto>().ToStreamAsync(ms, [item], typeInfo, leaveOpen: true, cancellationToken: ct);
         Assert.Equal("\"42\"", Encoding.UTF8.GetString(ms.ToArray()));
     }
 
@@ -1669,7 +1669,7 @@ public class JsonlRecordBinderGeneratorTests
 
         var ignoreReadOnlyContext = new JsonlIgnoreReadOnlyContext(new JsonSerializerOptions { IgnoreReadOnlyProperties = true });
         await using var outMs = new MemoryStream();
-        await Jsonl.Write<JsonlPlainReadOnlyValidatedRecord>().ToStreamFromEnumerableAsync(
+        await Jsonl.Write<JsonlPlainReadOnlyValidatedRecord>().ToStreamAsync(
             outMs,
             [plainReadOnlyRow],
             ignoreReadOnlyContext.JsonlPlainReadOnlyValidatedRecord,
@@ -2122,7 +2122,7 @@ public class JsonlRecordBinderGeneratorTests
         Assert.Equal(["1", "2"], syncResult.Split('\n', StringSplitOptions.RemoveEmptyEntries));
 
         await using var asyncOut = new MemoryStream();
-        await Jsonl.WriteEnumerableToStreamAsync<object?>(
+        await Jsonl.WriteToStreamAsync<object?>(
             asyncOut,
             mixedWithDelegate,
             skipOptions,

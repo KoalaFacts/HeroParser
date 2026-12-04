@@ -12,8 +12,8 @@ public sealed partial class CsvRowReaderBuilder
     /// Uses scalar parsing only (no SIMD acceleration).
     /// </summary>
     /// <remarks>
-    /// For optimal performance with SIMD acceleration, use the overload with the out parameter
-    /// or use <see cref="FromFile"/> / <see cref="FromStream"/>.
+    /// For optimal performance with SIMD acceleration, use <see cref="FromUtf8Span"/>,
+    /// <see cref="FromFile"/>, or <see cref="FromStream"/>.
     /// </remarks>
     public CsvRowReader<char> FromText(string csvText)
     {
@@ -24,50 +24,44 @@ public sealed partial class CsvRowReaderBuilder
     }
 
     /// <summary>
-    /// Creates a reader from CSV text for manual row-by-row reading.
-    /// The string is encoded to UTF-8 for SIMD-accelerated parsing.
+    /// Creates a reader over UTF-8 encoded CSV bytes for SIMD-accelerated manual row-by-row reading.
     /// </summary>
-    /// <param name="csvText">The CSV text to parse.</param>
-    /// <param name="textBytes">The UTF-8 encoded bytes. Must be kept alive for the duration of parsing.</param>
-    /// <returns>A row reader over the UTF-8 encoded text.</returns>
-    public CsvRowReader<byte> FromText(string csvText, out byte[] textBytes)
+    /// <param name="utf8Data">The UTF-8 encoded CSV bytes.</param>
+    /// <returns>A row reader over the UTF-8 span.</returns>
+    public CsvRowReader<byte> FromUtf8Span(ReadOnlySpan<byte> utf8Data)
     {
-        ArgumentNullException.ThrowIfNull(csvText);
-        var reader = Csv.ReadFromText(csvText, out textBytes, GetOptions());
+        var reader = Csv.ReadFromByteSpan(utf8Data, GetOptions());
         SkipInitialRows(ref reader);
         return reader;
     }
 
     /// <summary>
-    /// Creates a reader from a CSV file, reading as raw UTF-8 bytes for efficiency.
+    /// Creates a reader from a CSV file, reading as raw UTF-8 bytes for SIMD-accelerated parsing.
     /// </summary>
     /// <param name="path">Path to the CSV file.</param>
-    /// <param name="fileBytes">The file bytes. Must be kept alive for the duration of parsing.</param>
     /// <returns>A row reader over the file bytes.</returns>
     /// <remarks>
     /// This method reads the file directly as UTF-8 bytes, avoiding the 2x memory overhead
     /// of UTF-16 string conversion. Use <see cref="CsvRow{T}.GetString(int)"/> to lazily
     /// materialize strings from individual columns.
     ///
-    /// The returned byte array must be kept alive for the duration of parsing.
     /// For very large files that don't fit in memory, use streaming APIs instead.
     /// </remarks>
-    public CsvRowReader<byte> FromFile(string path, out byte[] fileBytes)
+    public CsvRowReader<byte> FromFile(string path)
     {
         ArgumentNullException.ThrowIfNull(path);
         var options = GetOptions();
         if (!new CompressedFile(path).IsCompressed)
             options.ValidateInputSize(new FileInfo(path).Length);
-        var reader = Csv.ReadFromFile(path, out fileBytes, options);
+        var reader = Csv.ReadFromFile(path, options);
         SkipInitialRows(ref reader);
         return reader;
     }
 
     /// <summary>
-    /// Creates a reader from a stream, reading as raw UTF-8 bytes for efficiency.
+    /// Creates a reader from a stream, reading as raw UTF-8 bytes for SIMD-accelerated parsing.
     /// </summary>
     /// <param name="stream">The stream containing UTF-8 CSV data.</param>
-    /// <param name="streamBytes">The stream bytes. Must be kept alive for the duration of parsing.</param>
     /// <param name="leaveOpen">Whether to leave the stream open after reading.</param>
     /// <returns>A row reader over the stream bytes.</returns>
     /// <remarks>
@@ -77,13 +71,13 @@ public sealed partial class CsvRowReaderBuilder
     ///
     /// For very large streams that don't fit in memory, use streaming APIs instead.
     /// </remarks>
-    public CsvRowReader<byte> FromStream(Stream stream, out byte[] streamBytes, bool leaveOpen = true)
+    public CsvRowReader<byte> FromStream(Stream stream, bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
         var options = GetOptions();
         if (stream.CanSeek)
             options.ValidateInputSize(stream.Length);
-        var reader = Csv.ReadFromStream(stream, out streamBytes, options, leaveOpen);
+        var reader = Csv.ReadFromStream(stream, options, leaveOpen);
         SkipInitialRows(ref reader);
         return reader;
     }
@@ -148,30 +142,7 @@ public sealed partial class CsvRowReaderBuilder
                 read += n;
             }
 
-            if (read == 4 && bom[0] == 0xFF && bom[1] == 0xFE && bom[2] == 0x00 && bom[3] == 0x00)
-            {
-                input = new Utf16ToUtf8ReadStream(countingStream, Encoding.UTF32);
-            }
-            else if (read == 4 && bom[0] == 0x00 && bom[1] == 0x00 && bom[2] == 0xFE && bom[3] == 0xFF)
-            {
-                input = new Utf16ToUtf8ReadStream(countingStream, new UTF32Encoding(bigEndian: true, byteOrderMark: true));
-            }
-            else if (read >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
-            {
-                Encoding utf16 = bom[0] == 0xFF ? Encoding.Unicode : Encoding.BigEndianUnicode;
-                Stream remainder = read > 2
-                    ? new PrefixReadStream(countingStream, bom[2..read], leaveOpen: false)
-                    : countingStream;
-                input = new Utf16ToUtf8ReadStream(remainder, utf16);
-            }
-            else if (countingStream.CanSeek)
-            {
-                countingStream.Position = 0;
-            }
-            else if (read > 0)
-            {
-                input = new PrefixReadStream(countingStream, bom[..read], leaveOpen: false);
-            }
+            input = EncodingBomSniffer.WrapStreamAsUtf8(countingStream, bom.AsSpan(0, read), leaveOpen: false, out _);
 
             // MaxInputSizeReadStream already counted the raw decompressed bytes before BOM/UTF-16 transcoding.
             var readerOptions = options.MaxInputSize is not null

@@ -68,7 +68,7 @@ export function useJsonl() {
   const runJsonlWrite = () => {
     const t0 = performance.now();
     try {
-      const output = writeJsonl(jsonlInput.value, jsonlInputFormat.value);
+      const output = writeJsonl(jsonlInput.value, { inputFormat: jsonlInputFormat.value });
       const t1 = performance.now();
       const lines = output.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
       jsonlOutputKind.value = "jsonl";

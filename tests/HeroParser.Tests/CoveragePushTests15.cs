@@ -33,7 +33,7 @@ public class CoveragePushTests15
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
         Assert.Throws<CsvException>(() =>
         {
-            using var reader = Csv.Read().FromStream(stream, out _);
+            using var reader = Csv.Read().FromStream(stream);
             while (reader.MoveNext()) { }
         });
     }
@@ -71,7 +71,7 @@ public class CoveragePushTests15
         sb.Append('\n');
 
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.Equal(100, reader.Current.ColumnCount);
     }
@@ -93,7 +93,7 @@ public class CoveragePushTests15
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
         using var reader = Csv.Read()
             .WithMaxColumns(1000)
-            .FromStream(stream, out _);
+            .FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.Equal(500, reader.Current.ColumnCount);
     }
@@ -108,7 +108,7 @@ public class CoveragePushTests15
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
         Assert.Throws<CsvException>(() =>
         {
-            using var reader = Csv.Read().WithMaxFieldSize(3).FromStream(stream, out _);
+            using var reader = Csv.Read().WithMaxFieldSize(3).FromStream(stream);
             while (reader.MoveNext()) { }
         });
     }
@@ -310,7 +310,7 @@ public class CoveragePushTests15
         }
         sb.Append("\",end\n");
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().AllowNewlinesInQuotes().FromStream(stream, out _);
+        using var reader = Csv.Read().AllowNewlinesInQuotes().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(2, n);
@@ -344,7 +344,7 @@ public class CoveragePushTests15
             sb.Append("  field").Append(i).Append("  ,  more  \n");
         }
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().TrimFields().FromStream(stream, out _);
+        using var reader = Csv.Read().TrimFields().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(1001, n);
@@ -369,7 +369,7 @@ public class CoveragePushTests15
     {
         string csv = "# comment line\n\"quoted value\",2\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().WithCommentCharacter('#').FromStream(stream, out _);
+        using var reader = Csv.Read().WithCommentCharacter('#').FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(1, n);

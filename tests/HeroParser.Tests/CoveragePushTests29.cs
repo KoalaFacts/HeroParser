@@ -222,7 +222,7 @@ public class CoveragePushTests29
         string csv = "Name,Age\n,30\n";
         using var reader = Csv.Read<RequiredFieldRow>()
             .WithValidationMode(ValidationMode.Strict)
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         // The single data row has a missing required field and is filtered in strict mode.
@@ -236,7 +236,7 @@ public class CoveragePushTests29
         string csv = "Name,Age\nValid,30\n,25\nOther,40\n";
         using var reader = Csv.Read<RequiredFieldRow>()
             .WithValidationMode(ValidationMode.Lenient)
-            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)), out _);
+            .FromStream(new MemoryStream(Encoding.UTF8.GetBytes(csv)));
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.True(n >= 1);
@@ -287,7 +287,7 @@ public class CoveragePushTests29
     {
         byte[] bytes = Encoding.UTF8.GetBytes("Name,Age\nAlice,30\nBob,25\n");
         using var ms = new MemoryStream(bytes);
-        using var reader = Csv.Read<CoveragePerson>().FromStream(ms, out _);
+        using var reader = Csv.Read<CoveragePerson>().FromStream(ms);
         int n = 0;
         foreach (var _ in reader) n++;
         Assert.Equal(2, n);

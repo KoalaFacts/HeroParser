@@ -182,7 +182,7 @@ public class MultiSchemaBenchmarks
         int rowNumber = 0;
 
         // Bind named fields from the header before dispatching data rows.
-        var reader = Csv.Read().FromText(multiTypeCsv, out byte[] _);
+        var reader = Csv.Read().FromUtf8Span(System.Text.Encoding.UTF8.GetBytes(multiTypeCsv));
         if (reader.MoveNext())
         {
             rowNumber++; // header

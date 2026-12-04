@@ -84,7 +84,7 @@ await foreach (Product p in Htb.Read<Product>().FromFileAsync("data.htb"))
 
 ```csharp
 var products = Htb.Read<Product>()
-    .WithMaxRowCount(5_000_000)      // Max row limit (default: 1,000,000)
+    .WithMaxRows(5_000_000)          // Max row limit (default: 1,000,000)
     .SkipRows(100)                    // Skip first 100 data records
     .WithValidationMode(ValidationMode.Strict)
     .WithProgress(new Progress<HtbProgress>(p =>
@@ -159,7 +159,11 @@ table.Rows.Add(1, 19.95m);
 
 using var sourceReader = table.CreateDataReader();
 using var ms = new MemoryStream();
-Htb.WriteFromDataReader(sourceReader, ms, leaveOpen: true);
+Htb.WriteFromDataReader(ms, sourceReader, leaveOpen: true);
+
+// Or configure schema/limits via Htb.Write() non-generic builder:
+using var builderReader = table.CreateDataReader();
+byte[] htbBytes = Htb.Write().ToBytes(builderReader);
 
 ms.Position = 0;
 using var htbReader = Htb.CreateDataReader(ms);
@@ -194,7 +198,7 @@ await Htb.Write<Product>().ToFileAsync("out.htb", products);
 
 ```csharp
 Htb.Write<Product>()
-    .WithMaxRowCount(10_000_000)       // Set row count limit
+    .WithMaxRows(10_000_000)          // Set row count limit
     .WithMaxOutputSize(500 * 1024 * 1024) // 500 MB output cap (DoS guard)
     .WithProgress(new Progress<HtbWriteProgress>(p =>
         Console.WriteLine($"Written {p.RecordsWritten} records / {p.BytesWritten} bytes")))
@@ -282,12 +286,16 @@ HeroParser provides direct converter classes (`CsvToHtbConverter` and `HtbToCsvC
 
 ### 4.1 CSV → HTB Conversion
 
-To convert CSV data to the binary HTB format, you need to provide a schema description (`HtbSchema`):
+You can infer an `HtbSchema` automatically from the CSV header and sample rows, or provide an explicit `HtbSchema`:
 
 ```csharp
 using HeroParser.Htbs.Records;
 
-// 1. Manually define the schema
+// 1. Automatic schema inference (headered or headerless)
+Htb.ConvertFromCsv("data.csv", "data.htb");
+await Htb.ConvertFromCsvAsync(csvStream, htbStream);
+
+// 2. Manually define the schema (or derive it from a [GenerateBinder] record)
 var schema = new HtbSchema([
     new HtbColumn("Id", HtbDataType.Int32, isNullable: false),
     new HtbColumn("Name", HtbDataType.String, isNullable: true),
@@ -297,10 +305,8 @@ var schema = new HtbSchema([
 // Or dynamically derive the schema from a model type
 schema = HtbSchema.FromType<Product>();
 
-// 2. Perform file conversion
+// 3. Perform file or async stream conversion (returns ValueTask)
 Htb.ConvertFromCsv("data.csv", "data.htb", schema);
-
-// Or convert streams asynchronously
 await Htb.ConvertFromCsvAsync(csvStream, htbStream, schema);
 ```
 

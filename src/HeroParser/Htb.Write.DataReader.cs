@@ -15,20 +15,20 @@ public static partial class Htb
     /// <summary>
     /// Streams rows from an <see cref="IDataReader"/> into an HTB <see cref="Stream"/> without reflection.
     /// </summary>
-    /// <param name="reader">The source data reader providing columns and rows.</param>
     /// <param name="stream">The destination writable stream.</param>
+    /// <param name="reader">The source data reader providing columns and rows.</param>
     /// <param name="options">Optional HTB write options; defaults to <see cref="HtbWriteOptions.Default"/>.</param>
     /// <param name="schema">Optional explicit HTB schema; inferred from <paramref name="reader"/> when <see langword="null"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
     public static void WriteFromDataReader(
-        IDataReader reader,
         Stream stream,
+        IDataReader reader,
         HtbWriteOptions? options = null,
         HtbSchema? schema = null,
         bool leaveOpen = true)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(reader);
 
         bool streamOwnedByWriter = false;
         try
@@ -159,7 +159,7 @@ public static partial class Htb
         ArgumentNullException.ThrowIfNull(reader);
 
         using var ms = new MemoryStream();
-        WriteFromDataReader(reader, ms, options, schema, leaveOpen: true);
+        WriteFromDataReader(ms, reader, options, schema, leaveOpen: true);
         return ms.ToArray();
     }
 
@@ -180,28 +180,28 @@ public static partial class Htb
         ArgumentNullException.ThrowIfNull(reader);
 
         using var stream = new CompressedFile(path).OpenWrite();
-        WriteFromDataReader(reader, stream, options, schema, leaveOpen: true);
+        WriteFromDataReader(stream, reader, options, schema, leaveOpen: true);
     }
 
     /// <summary>
     /// Asynchronously streams rows from a <see cref="DbDataReader"/> into an HTB <see cref="Stream"/> without reflection.
     /// </summary>
-    /// <param name="reader">The async-capable source database reader.</param>
     /// <param name="stream">The destination writable stream.</param>
+    /// <param name="reader">The async-capable source database reader.</param>
     /// <param name="options">Optional HTB write options; defaults to <see cref="HtbWriteOptions.Default"/>.</param>
     /// <param name="schema">Optional explicit HTB schema; inferred from <paramref name="reader"/> when <see langword="null"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after writing completes.</param>
     /// <param name="cancellationToken">Token used to cancel async I/O.</param>
     public static async ValueTask WriteFromDataReaderAsync(
-        DbDataReader reader,
         Stream stream,
+        DbDataReader reader,
         HtbWriteOptions? options = null,
         HtbSchema? schema = null,
         bool leaveOpen = true,
         CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(reader);
         ArgumentNullException.ThrowIfNull(stream);
+        ArgumentNullException.ThrowIfNull(reader);
 
         bool streamOwnedByWriter = false;
         try
@@ -355,8 +355,29 @@ public static partial class Htb
         var stream = new CompressedFile(path).OpenWrite(bufferSize: 4096, FileOptions.Asynchronous);
         await using (stream.ConfigureAwait(false))
         {
-            await WriteFromDataReaderAsync(reader, stream, options, schema, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+            await WriteFromDataReaderAsync(stream, reader, options, schema, leaveOpen: true, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    /// <summary>
+    /// Asynchronously serializes rows from a <see cref="DbDataReader"/> into an in-memory HTB byte array without reflection.
+    /// </summary>
+    /// <param name="reader">The async-capable source database reader.</param>
+    /// <param name="options">Optional HTB write options; defaults to <see cref="HtbWriteOptions.Default"/>.</param>
+    /// <param name="schema">Optional explicit HTB schema; inferred from <paramref name="reader"/> when <see langword="null"/>.</param>
+    /// <param name="cancellationToken">Token used to cancel async I/O.</param>
+    /// <returns>A <see cref="ValueTask{TResult}"/> resolving to the generated HTB binary payload.</returns>
+    public static async ValueTask<byte[]> WriteFromDataReaderToBytesAsync(
+        DbDataReader reader,
+        HtbWriteOptions? options = null,
+        HtbSchema? schema = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(reader);
+
+        using var ms = new MemoryStream();
+        await WriteFromDataReaderAsync(ms, reader, options, schema, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+        return ms.ToArray();
     }
 
     private static HtbSchema ResolveDataReaderSchema(IDataReader reader, HtbSchema? schema)

@@ -57,14 +57,15 @@ public static partial class FixedWidth
         var recordWriter = FixedWidthRecordWriterFactory.GetWriter<T>(options);
 
         // Pre-allocate capacity to eliminate StringBuilder resizing overhead
+        int headerRows = options.WriteHeader ? 1 : 0;
         int capacity = 4096;
         if (records is System.Collections.ICollection collection)
         {
-            capacity = collection.Count * (recordWriter.RecordLength + Environment.NewLine.Length);
+            capacity = (collection.Count + headerRows) * (recordWriter.RecordLength + Environment.NewLine.Length);
         }
         else if (records is IReadOnlyCollection<T> readOnlyCollection)
         {
-            capacity = readOnlyCollection.Count * (recordWriter.RecordLength + Environment.NewLine.Length);
+            capacity = (readOnlyCollection.Count + headerRows) * (recordWriter.RecordLength + Environment.NewLine.Length);
         }
 
         var sb = new StringBuilder(capacity);
@@ -276,16 +277,6 @@ public static partial class FixedWidth
         await recordWriter.WriteRecordsAsync(writer, records, cancellationToken).ConfigureAwait(false);
         await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
-
-    /// <summary>
-    /// Serializes records to fixed-width format (symmetric counterpart to DeserializeRecords).
-    /// </summary>
-    /// <typeparam name="T">The record type to serialize.</typeparam>
-    /// <param name="records">The records to serialize.</param>
-    /// <param name="options">Optional writer options.</param>
-    /// <returns>The fixed-width content as a string.</returns>
-    public static string SerializeRecords<T>(IEnumerable<T> records, FixedWidthWriteOptions? options = null)
-        => WriteToText(records, options);
 
     /// <summary>
     /// Asynchronously writes records to fixed-width format and returns the result as a string.

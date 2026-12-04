@@ -131,19 +131,6 @@ public static partial class Csv
     }
 
     /// <summary>
-    /// Serializes records to CSV format and returns the result as a string.
-    /// </summary>
-    /// <typeparam name="T">The record type.</typeparam>
-    /// <param name="records">The records to serialize.</param>
-    /// <param name="options">Optional writer configuration.</param>
-    /// <returns>The CSV content as a string.</returns>
-    /// <remarks>
-    /// This is the symmetric counterpart to <see cref="DeserializeRecords{T}(string, HeroParser.SeparatedValues.Reading.Records.CsvRecordOptions?, SeparatedValues.Core.CsvReadOptions?)"/>.
-    /// </remarks>
-    public static string SerializeRecords<T>(IEnumerable<T> records, CsvWriteOptions? options = null)
-        => WriteToText(records, options);
-
-    /// <summary>
     /// Asynchronously writes records to a stream using IAsyncEnumerable.
     /// </summary>
     /// <typeparam name="T">The record type.</typeparam>

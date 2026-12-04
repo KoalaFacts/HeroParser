@@ -122,7 +122,7 @@ public partial class FileCompressionTests
             AssertZstdMagicHeader(zstdPath);
 
             var readBack = new List<CompressionPerson>();
-            using (var reader = Csv.Read<CompressionPerson>().FromFile(zstdPath, out _))
+            using (var reader = Csv.Read<CompressionPerson>().FromFile(zstdPath))
             {
                 foreach (var item in reader)
                     readBack.Add(item);
@@ -229,7 +229,7 @@ public partial class FileCompressionTests
                 Assert.False(File.Exists(csvPath));
                 Assert.Throws<PlatformNotSupportedException>(() =>
                 {
-                    using var csvReader = Csv.ReadFromFile(csvPath, out _);
+                    using var csvReader = Csv.ReadFromFile(csvPath);
                 });
 
                 string jsonlPath = Path.Combine(dir, $"people.jsonl{ext}");
@@ -281,7 +281,7 @@ public partial class FileCompressionTests
             assertCompressedFormat(compPath);
 
             // Sync buffered ReadFromFile
-            using (var rowReader = Csv.ReadFromFile(compPath, out _))
+            using (var rowReader = Csv.ReadFromFile(compPath))
             {
                 var rows = new List<string>();
                 while (rowReader.MoveNext())
@@ -291,7 +291,7 @@ public partial class FileCompressionTests
 
             // Fluent builder sync + async
             var builderSync = new List<CompressionPerson>();
-            using (var syncReader = Csv.Read<CompressionPerson>().FromFile(compPath, out _))
+            using (var syncReader = Csv.Read<CompressionPerson>().FromFile(compPath))
             {
                 foreach (var item in syncReader)
                     builderSync.Add(item);
@@ -342,7 +342,7 @@ public partial class FileCompressionTests
 
             // MaxInputSize zip-bomb guard on decompressed size
             var smallLimit = new CsvReadOptions { MaxInputSize = 10 };
-            Assert.Throws<CsvException>(() => Csv.ReadFromFile(compPath, out _, smallLimit));
+            Assert.Throws<CsvException>(() => Csv.ReadFromFile(compPath, smallLimit));
 
             // WriteToFileAsync & WriteFromDataReaderToFileAsync -> compressed output
             string asyncPath = Path.Combine(dir, $"people-async.csv{extension}");
@@ -585,7 +585,7 @@ public partial class FileCompressionTests
             Assert.True(cli.Convert(jsonlMid, csvOut, null, null, null));
 
             var roundTripped = new List<CompressionPerson>();
-            using (var reader = Csv.Read<CompressionPerson>().FromFile(csvOut, out _))
+            using (var reader = Csv.Read<CompressionPerson>().FromFile(csvOut))
             {
                 foreach (var item in reader)
                     roundTripped.Add(item);
@@ -838,7 +838,7 @@ public partial class FileCompressionTests
 
             var noBomUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
             Jsonl.WriteToFile(jsonlSync, Array.Empty<CompressionPerson>());
-            await Jsonl.WriteEnumerableToFileAsync(jsonlAsync, Array.Empty<CompressionPerson>(), cancellationToken: ct);
+            await Jsonl.WriteToFileAsync(jsonlAsync, Array.Empty<CompressionPerson>(), cancellationToken: ct);
             Csv.WriteToFile(csvSync, Array.Empty<CompressionPerson>(), new CsvWriteOptions { WriteHeader = false }, noBomUtf8);
             await Csv.WriteToFileAsync(csvAsync, Array.Empty<CompressionPerson>(), new CsvWriteOptions { WriteHeader = false }, noBomUtf8, cancellationToken: ct);
 
@@ -874,7 +874,7 @@ public partial class FileCompressionTests
             await File.WriteAllBytesAsync(rowPath, CompressGzip("a,b\n"), ct);
             Assert.True(new FileInfo(rowPath).Length > 4);
 
-            using (var reader = Csv.Read().WithMaxInputSize(4).FromFile(rowPath, out _))
+            using (var reader = Csv.Read().WithMaxInputSize(4).FromFile(rowPath))
             {
                 Assert.True(reader.MoveNext());
                 Assert.Equal("a", reader.Current[0].ToString());
@@ -882,7 +882,7 @@ public partial class FileCompressionTests
                 Assert.False(reader.MoveNext());
             }
 
-            Assert.Throws<CsvException>(() => Csv.Read().WithMaxInputSize(3).FromFile(rowPath, out _));
+            Assert.Throws<CsvException>(() => Csv.Read().WithMaxInputSize(3).FromFile(rowPath));
 
             await using (var okAsync = Csv.Read().WithMaxInputSize(4).FromFileAsync(rowPath))
             {

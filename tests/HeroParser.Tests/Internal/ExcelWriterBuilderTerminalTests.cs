@@ -126,7 +126,7 @@ public class ExcelWriterBuilderTerminalTests
     {
         using var ms = new MemoryStream();
         await HeroParser.Excel.Write<Person>().ToStreamAsync(ms, Sample(), leaveOpen: true,
-            ct: TestContext.Current.CancellationToken);
+            cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 
@@ -135,7 +135,7 @@ public class ExcelWriterBuilderTerminalTests
     {
         using var ms = new MemoryStream();
         await HeroParser.Excel.Write<Person>().ToStreamAsync(ms, SampleAsync(), leaveOpen: true,
-            ct: TestContext.Current.CancellationToken);
+            cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 
@@ -150,7 +150,7 @@ public class ExcelWriterBuilderTerminalTests
             .WithDateOnlyFormat("yyyy-MM-dd")
             .WithTimeOnlyFormat("HH:mm:ss")
             .WithNumberFormat("N0")
-            .WithMaxRowCount(100)
+            .WithMaxRows(100)
             .WithValidationMode(ValidationMode.Lenient)
             .WithHeader()
             .WithoutHeader()
@@ -179,7 +179,7 @@ public class ExcelWriterBuilderTerminalTests
     [Fact]
     public void WithMaxRowCount_Throws_WhenExceeded()
     {
-        var builder = HeroParser.Excel.Write<Person>().WithMaxRowCount(1);
+        var builder = HeroParser.Excel.Write<Person>().WithMaxRows(1);
         Assert.Throws<ExcelException>(() => builder.ToBytes(Sample()));
     }
 

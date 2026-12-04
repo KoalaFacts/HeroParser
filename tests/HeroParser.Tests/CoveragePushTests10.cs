@@ -238,7 +238,7 @@ public class CoveragePushTests10
             sb.Append("alpha,beta,gamma,delta,epsilon\n");
         }
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(sb.ToString()));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         int n = 0;
         while (reader.MoveNext()) n++;
         Assert.Equal(50001, n);
@@ -302,7 +302,7 @@ public class CoveragePushTests10
     {
         var rows = new[] { new CoveragePerson { Name = "Alice", Age = 30 } };
         using var ms = new MemoryStream();
-        await global::HeroParser.Excel.Write<CoveragePerson>().ToStreamAsync(ms, rows, ct: TestContext.Current.CancellationToken);
+        await global::HeroParser.Excel.Write<CoveragePerson>().ToStreamAsync(ms, rows, cancellationToken: TestContext.Current.CancellationToken);
         Assert.True(ms.Length > 0);
     }
 

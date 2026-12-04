@@ -110,11 +110,11 @@ public class CsvBuilderApiParityTests
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
     public void OnError_WithByteReader_SkipsBadRow()
     {
-        // Act — use out-byte[] overload (byte path) to verify OnError works through the byte binder path
+        // Act — use FromUtf8Span (byte path) to verify OnError works through the byte binder path
         var records = new List<PersonRecord>();
         using var reader = Csv.Read<PersonRecord>()
             .OnError((_, _) => CsvDeserializeErrorAction.SkipRecord)
-            .FromText(INVALID_AGE_CSV, out _);
+            .FromUtf8Span(System.Text.Encoding.UTF8.GetBytes(INVALID_AGE_CSV));
 
         while (reader.MoveNext())
             records.Add(reader.Current);
@@ -158,7 +158,7 @@ public class CsvBuilderApiParityTests
             {
                 _ = Csv.Read<PersonRecord>()
                     .WithMaxInputSize(fileSize - 1)
-                    .FromFile(tempFile, out _);
+                    .FromFile(tempFile);
             });
 
             Assert.Contains("exceeds maximum", ex.Message);
@@ -183,7 +183,7 @@ public class CsvBuilderApiParityTests
             // Act — limit exactly at file size should succeed
             using var reader = Csv.Read<PersonRecord>()
                 .WithMaxInputSize(fileSize)
-                .FromFile(tempFile, out _);
+                .FromFile(tempFile);
 
             var records = new List<PersonRecord>();
             while (reader.MoveNext())
@@ -211,7 +211,7 @@ public class CsvBuilderApiParityTests
         {
             _ = Csv.Read<PersonRecord>()
                 .WithMaxInputSize(bytes.Length - 1)
-                .FromStream(stream, out _, leaveOpen: false);
+                .FromStream(stream, leaveOpen: false);
         });
 
         Assert.Contains("exceeds maximum", ex.Message);
@@ -230,7 +230,7 @@ public class CsvBuilderApiParityTests
             // Act — null explicitly disables the limit
             using var reader = Csv.Read<PersonRecord>()
                 .WithMaxInputSize(null)
-                .FromFile(tempFile, out _);
+                .FromFile(tempFile);
 
             var records = new List<PersonRecord>();
             while (reader.MoveNext())
@@ -261,7 +261,7 @@ public class CsvBuilderApiParityTests
             {
                 _ = Csv.Read()
                     .WithMaxInputSize(fileSize - 1)
-                    .FromFile(tempFile, out _);
+                    .FromFile(tempFile);
             });
         }
         finally

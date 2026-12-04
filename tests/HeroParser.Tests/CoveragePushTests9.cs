@@ -168,7 +168,7 @@ public class CoveragePushTests9
     {
         string csv = "\"quoted\",unquoted\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         var col = reader.Current[0];
         // The unquoted span should not include the outer quotes.
@@ -203,7 +203,7 @@ public class CoveragePushTests9
     {
         string csv = "hello\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         var span = reader.Current[0].Span;
         Assert.Equal(5, span.Length);
@@ -323,7 +323,7 @@ public class CoveragePushTests9
         try
         {
             File.WriteAllText(path, "a,b\n1,2\n3,4\n");
-            using var reader = Csv.Read().FromFile(path, out _);
+            using var reader = Csv.Read().FromFile(path);
             int n = 0;
             while (reader.MoveNext()) n++;
             Assert.Equal(3, n);
@@ -341,7 +341,7 @@ public class CoveragePushTests9
             File.WriteAllText(path, "Name,Age\nAlice,30\nBob,25\n");
             int n = 0;
             using (var fs = File.OpenRead(path))
-            using (var reader = Csv.Read<CoveragePerson>().FromStream(fs, out _))
+            using (var reader = Csv.Read<CoveragePerson>().FromStream(fs))
             {
                 foreach (var _ in reader) n++;
             }

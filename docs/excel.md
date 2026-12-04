@@ -73,7 +73,8 @@ using HeroParser.Excels.Core;
 using HeroParser.Excels.Reading;
 using HeroParser.Excels.Reading.Data;
 using HeroParser.Excels.Writing;
-using HeroParser.SeparatedValues.Mapping; // CsvMap<T>, shared with CSV
+using HeroParser.Mapping; // TabularMap<T>, shared with CSV
+using HeroParser.SeparatedValues.Mapping; // CsvMap<T> (inherits TabularMap<T>)
 using HeroParser.Validation;
 ```
 
@@ -308,7 +309,7 @@ List<OrderRecord> orders = Excel.Read<OrderRecord>()
 Use `WithMap` or inline `Map()` calls to configure column bindings without attributes:
 
 ```csharp
-var map = new CsvMap<OrderRecord>()
+var map = new TabularMap<OrderRecord>()
     .Map(o => o.Id, col => col.Index(0))
     .Map(o => o.CustomerName, col => col.Name("Customer Name"))
     .Map(o => o.Amount, col => col.Name("Total"));
@@ -373,6 +374,13 @@ table.Rows.Add(1001, new DateOnly(2026, 2, 10));
 
 using var reader = table.CreateDataReader();
 byte[] xlsxBytes = Excel.WriteFromDataReaderToBytes(reader, sheetName: "Orders");
+
+// Or configure options fluently via Excel.Write() (AOT-safe, returns ValueTask on async overloads)
+using var builderReader = table.CreateDataReader();
+byte[] fluentBytes = Excel.Write()
+    .WithSheetName("Orders")
+    .WithDateOnlyFormat("yyyy-MM-dd")
+    .ToBytes(builderReader);
 ```
 
 ---
@@ -459,7 +467,7 @@ byte[] bytes = Excel.Write<OrderRecord>()
 // return File(bytes, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "orders.xlsx");
 
 // Convenience method
-byte[] bytes = Excel.SerializeRecords(orders, sheetName: "Orders");
+byte[] bytes = Excel.WriteToBytes(orders, sheetName: "Orders");
 ```
 
 ### Async Writing
@@ -475,13 +483,13 @@ byte[] bytes = await Excel.Write<OrderRecord>().ToBytesAsync(orders, ct);
 
 // Write IAsyncEnumerable (materializes the sequence first, then writes)
 await Excel.Write<OrderRecord>().ToFileAsync("orders.xlsx", asyncOrders, ct);
-await Excel.Write<OrderRecord>().ToStreamAsync(stream, asyncOrders, ct: ct);
+await Excel.Write<OrderRecord>().ToStreamAsync(stream, asyncOrders, cancellationToken: ct);
 byte[] bytes = await Excel.Write<OrderRecord>().ToBytesAsync(asyncOrders, ct);
 
 // Async convenience methods
 await Excel.WriteToFileAsync("orders.xlsx", orders);
 await Excel.WriteToStreamAsync(stream, orders);
-byte[] bytes = await Excel.SerializeRecordsAsync(orders);
+byte[] bytes = await Excel.WriteToBytesAsync(orders);
 ```
 
 > Note: `IAsyncEnumerable` overloads buffer the entire sequence in memory before writing, because the OOXML format cannot be written incrementally.
@@ -551,10 +559,10 @@ Excel.Write<OrderRecord>()
 
 ### Fluent Column Mapping (Writing)
 
-Override the default attribute-based mapping with a `CsvMap<T>` or compatible `ICsvWriteMapSource<T>`:
+Override the default attribute-based mapping with a `TabularMap<T>`, `CsvMap<T>`, or custom `ITabularWriteMapSource<T>`:
 
 ```csharp
-var map = new CsvMap<OrderRecord>()
+var map = new TabularMap<OrderRecord>()
     .Map(o => o.Id, col => col.Name("Order ID"))
     .Map(o => o.CustomerName, col => col.Name("Customer"));
 
@@ -575,7 +583,7 @@ Excel.Write<OrderRecord>()
     .WithDateOnlyFormat("yyyy-MM-dd")          // string format (stored as shared string)
     .WithTimeOnlyFormat("HH:mm:ss")            // string format for TimeOnly
     .WithNumberFormat("N2")                    // numeric format string
-    .WithMaxRowCount(50_000)                   // stop after N data rows
+    .WithMaxRows(50_000)                      // stop after N data rows
     .WithValidationMode(ValidationMode.Strict) // enforce [Validate] attributes
     .ToFile("orders.xlsx", orders);
 ```

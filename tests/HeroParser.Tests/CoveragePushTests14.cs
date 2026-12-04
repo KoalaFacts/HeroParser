@@ -31,7 +31,7 @@ public class CoveragePushTests14
     {
         string csv = "\"hello \\\"world\\\"\"\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().WithEscapeCharacter('\\').FromStream(stream, out _);
+        using var reader = Csv.Read().WithEscapeCharacter('\\').FromStream(stream);
         Assert.True(reader.MoveNext());
         var col = reader.Current[0];
         var s = col.UnquoteToString((byte)'"', (byte)'\\');
@@ -55,7 +55,7 @@ public class CoveragePushTests14
     {
         string csv = "\"hello\"\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.Equal("hello", reader.Current[0].UnquoteToString((byte)'"'));
         Assert.Equal("hello", reader.Current[0].UnquoteToString());
@@ -80,7 +80,7 @@ public class CoveragePushTests14
     {
         string csv = "UTC\n";
         using var stream = new MemoryStream(Encoding.UTF8.GetBytes(csv));
-        using var reader = Csv.Read().FromStream(stream, out _);
+        using var reader = Csv.Read().FromStream(stream);
         Assert.True(reader.MoveNext());
         Assert.True(reader.Current[0].TryParseTimeZoneInfo(out var tz));
         Assert.Equal(TimeZoneInfo.Utc.Id, tz.Id);

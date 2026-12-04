@@ -157,7 +157,7 @@ public class ExcelWriteApiParityTests
 
         using var ms = new MemoryStream();
         await HeroParser.Excel.Write<SimpleWriteRecord>()
-            .ToStreamAsync(ms, records, leaveOpen: true, ct: TestContext.Current.CancellationToken);
+            .ToStreamAsync(ms, records, leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
 
         ms.Position = 0;
         var readBack = HeroParser.Excel.Read<SimpleWriteRecord>().FromStream(ms);
@@ -170,7 +170,7 @@ public class ExcelWriteApiParityTests
     {
         using var ms = new MemoryStream();
         await HeroParser.Excel.Write<SimpleWriteRecord>()
-            .ToStreamAsync(ms, AsyncRecords(), leaveOpen: true, ct: TestContext.Current.CancellationToken);
+            .ToStreamAsync(ms, AsyncRecords(), leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
 
         ms.Position = 0;
         var readBack = HeroParser.Excel.Read<SimpleWriteRecord>().FromStream(ms);
@@ -234,7 +234,7 @@ public class ExcelWriteApiParityTests
 
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
                 HeroParser.Excel.Write<SimpleWriteRecord>()
-                    .ToFileAsync(path, records, cts.Token));
+                    .ToFileAsync(path, records, cts.Token).AsTask());
         }
         finally
         {
@@ -253,7 +253,7 @@ public class ExcelWriteApiParityTests
         var path = Path.GetTempFileName() + ".xlsx";
         try
         {
-            await HeroParser.Excel.WriteToFileAsync(path, records, ct: TestContext.Current.CancellationToken);
+            await HeroParser.Excel.WriteToFileAsync(path, records, cancellationToken: TestContext.Current.CancellationToken);
             var readBack = HeroParser.Excel.Read<SimpleWriteRecord>().FromFile(path);
             Assert.Single(readBack);
             Assert.Equal("StaticAsync", readBack[0].Name);
@@ -273,7 +273,7 @@ public class ExcelWriteApiParityTests
         };
 
         using var ms = new MemoryStream();
-        await HeroParser.Excel.WriteToStreamAsync(ms, records, leaveOpen: true, ct: TestContext.Current.CancellationToken);
+        await HeroParser.Excel.WriteToStreamAsync(ms, records, leaveOpen: true, cancellationToken: TestContext.Current.CancellationToken);
 
         ms.Position = 0;
         var readBack = HeroParser.Excel.Read<SimpleWriteRecord>().FromStream(ms);
@@ -288,7 +288,7 @@ public class ExcelWriteApiParityTests
             new() { Name = "StaticBytesAsync", Value = 3 },
         };
 
-        var bytes = await HeroParser.Excel.SerializeRecordsAsync(records, ct: TestContext.Current.CancellationToken);
+        var bytes = await HeroParser.Excel.WriteToBytesAsync(records, cancellationToken: TestContext.Current.CancellationToken);
         Assert.NotEmpty(bytes);
 
         using var ms = new MemoryStream(bytes);
@@ -506,10 +506,10 @@ public class SimpleWriteRecord
 
 /// <summary>
 /// A minimal inline fluent map for Excel writing, used in tests.
-/// Implements <see cref="SeparatedValues.Mapping.ICsvWriteMapSource{T}"/> so it works
+/// Implements <see cref="HeroParser.Mapping.ITabularWriteMapSource{T}"/> so it works
 /// with <see cref="ExcelWriterBuilder{T}.WithMap"/>.
 /// </summary>
-internal sealed class ExcelWriteMap<T> : SeparatedValues.Mapping.ICsvWriteMapSource<T>
+internal sealed class ExcelWriteMap<T> : HeroParser.Mapping.ITabularWriteMapSource<T>
 {
     private readonly List<(string Header, Func<T, object?> Getter)> columns = [];
 
@@ -521,13 +521,13 @@ internal sealed class ExcelWriteMap<T> : SeparatedValues.Mapping.ICsvWriteMapSou
 
     [System.Diagnostics.CodeAnalysis.RequiresUnreferencedCode("Fluent mapping uses reflection.")]
     [System.Diagnostics.CodeAnalysis.RequiresDynamicCode("Fluent mapping uses expression compilation.")]
-    public SeparatedValues.Writing.CsvRecordWriter<T>.WriterTemplate[] BuildWriteTemplates()
+    public HeroParser.Mapping.TabularWriteColumn<T>[] BuildWriteColumns()
     {
-        var result = new SeparatedValues.Writing.CsvRecordWriter<T>.WriterTemplate[columns.Count];
+        var result = new HeroParser.Mapping.TabularWriteColumn<T>[columns.Count];
         for (int i = 0; i < columns.Count; i++)
         {
             var (header, getter) = columns[i];
-            result[i] = new SeparatedValues.Writing.CsvRecordWriter<T>.WriterTemplate(
+            result[i] = new HeroParser.Mapping.TabularWriteColumn<T>(
                 header,
                 typeof(object),
                 header,

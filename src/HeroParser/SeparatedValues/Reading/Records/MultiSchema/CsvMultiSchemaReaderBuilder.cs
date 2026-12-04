@@ -143,9 +143,9 @@ public sealed class CsvMultiSchemaReaderBuilder
     }
 
     /// <summary>Sets the maximum number of rows to parse.</summary>
-    public CsvMultiSchemaReaderBuilder WithMaxRowCount(int count)
+    public CsvMultiSchemaReaderBuilder WithMaxRows(int maxRows)
     {
-        maxRowCount = count;
+        maxRowCount = maxRows;
         return this;
     }
 
@@ -481,9 +481,9 @@ public sealed class CsvMultiSchemaReaderBuilder
     /// </summary>
     /// <param name="stream">The stream to read from.</param>
     /// <param name="encoding">The encoding to use (defaults to UTF-8).</param>
-    /// <param name="leaveOpen">Whether to leave the stream open after the reader is disposed.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves the stream open after the reader is disposed.</param>
     /// <returns>A streaming reader that yields records of the registered types.</returns>
-    public CsvMultiSchemaStreamingRecordReader FromStream(Stream stream, Encoding? encoding = null, bool leaveOpen = false)
+    public CsvMultiSchemaStreamingRecordReader FromStream(Stream stream, Encoding? encoding = null, bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ValidateConfiguration();

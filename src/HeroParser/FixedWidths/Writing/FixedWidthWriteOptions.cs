@@ -89,6 +89,12 @@ public enum OverflowBehavior
 public sealed record FixedWidthWriteOptions
 {
     /// <summary>
+    /// Gets or sets a value indicating whether to write a header row using field or column names.
+    /// Default is <see langword="false"/>.
+    /// </summary>
+    public bool WriteHeader { get; init; } = false;
+
+    /// <summary>
     /// Gets or sets the newline sequence to use between rows (CRLF by default).
     /// </summary>
     public string NewLine { get; init; } = "\r\n";

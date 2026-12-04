@@ -24,9 +24,9 @@ public sealed class HtbRecordReaderBuilder<T> where T : new()
     /// <summary>
     /// Sets the maximum number of rows allowed in the file.
     /// </summary>
-    public HtbRecordReaderBuilder<T> WithMaxRowCount(int count)
+    public HtbRecordReaderBuilder<T> WithMaxRows(int maxRows)
     {
-        maxRowCount = count;
+        maxRowCount = maxRows;
         return this;
     }
 
@@ -81,7 +81,7 @@ public sealed class HtbRecordReaderBuilder<T> where T : new()
     /// Reads records from the specified stream.
     /// </summary>
     [RequiresUnreferencedCode("Reflection-based HTB deserialization is not Native AOT-safe.")]
-    public IEnumerable<T> FromStream(Stream stream, bool leaveOpen = false)
+    public IEnumerable<T> FromStream(Stream stream, bool leaveOpen = true)
     {
         ArgumentNullException.ThrowIfNull(stream);
         var options = BuildOptions();
@@ -109,23 +109,16 @@ public sealed class HtbRecordReaderBuilder<T> where T : new()
     }
 
     /// <summary>
-    /// Streams records asynchronously from the specified stream.
-    /// </summary>
-    [RequiresUnreferencedCode("Reflection-based HTB deserialization is not Native AOT-safe.")]
-    public IAsyncEnumerable<T> FromStreamAsync(Stream stream, bool leaveOpen = false)
-        => FromStreamAsync(stream, leaveOpen, CancellationToken.None);
-
-    /// <summary>
     /// Streams records asynchronously from the specified stream with explicit stream ownership and cancellation support.
     /// </summary>
     /// <param name="stream">The HTB stream to read from.</param>
-    /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open after enumeration completes.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after enumeration completes.</param>
     /// <param name="cancellationToken">Token used to cancel async I/O and enumeration.</param>
     [RequiresUnreferencedCode("Reflection-based HTB deserialization is not Native AOT-safe.")]
     public async IAsyncEnumerable<T> FromStreamAsync(
         Stream stream,
-        bool leaveOpen,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+        bool leaveOpen = true,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(stream);
         var options = BuildOptions();
@@ -145,13 +138,6 @@ public sealed class HtbRecordReaderBuilder<T> where T : new()
     }
 
     /// <summary>
-    /// Streams records asynchronously from the specified file path.
-    /// </summary>
-    [RequiresUnreferencedCode("Reflection-based HTB deserialization is not Native AOT-safe.")]
-    public IAsyncEnumerable<T> FromFileAsync(string path)
-        => FromFileAsync(path, CancellationToken.None);
-
-    /// <summary>
     /// Streams records asynchronously from the specified file path with cancellation support.
     /// </summary>
     /// <param name="path">The HTB file path to read from.</param>
@@ -159,7 +145,7 @@ public sealed class HtbRecordReaderBuilder<T> where T : new()
     [RequiresUnreferencedCode("Reflection-based HTB deserialization is not Native AOT-safe.")]
     public async IAsyncEnumerable<T> FromFileAsync(
         string path,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         cancellationToken.ThrowIfCancellationRequested();

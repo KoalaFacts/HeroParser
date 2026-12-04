@@ -637,7 +637,7 @@ public class HtbConversionTests
                 outMs,
                 schema,
                 new CsvToHtbOptions { MapByOrdinal = true, RejectExtraColumns = true },
-                ct));
+                ct).AsTask());
             Assert.Contains("row 2", ex.Message, StringComparison.OrdinalIgnoreCase);
         }
 
@@ -682,7 +682,7 @@ public class HtbConversionTests
 
         using var badDecIn = new MemoryStream(Encoding.UTF8.GetBytes("Code,Amount\n123,1.000000000000000000000000000001\n"));
         using var badDecOut = new MemoryStream();
-        await Assert.ThrowsAsync<HtbException>(() => CsvToHtbConverter.ConvertAsync(badDecIn, badDecOut, schema, opts, ct));
+        await Assert.ThrowsAsync<HtbException>(() => CsvToHtbConverter.ConvertAsync(badDecIn, badDecOut, schema, opts, ct).AsTask());
     }
 
     private static (int? Id, string? Name) ReadSingleRow(MemoryStream htbStream)
@@ -757,7 +757,7 @@ public class HtbConversionTests
 
             using var inMs = new MemoryStream(Encoding.UTF8.GetBytes(lossyCsv));
             using var asyncOut = new MemoryStream();
-            await Assert.ThrowsAsync<HtbException>(() => CsvToHtbConverter.ConvertAsync(inMs, asyncOut, schema, opts, ct));
+            await Assert.ThrowsAsync<HtbException>(() => CsvToHtbConverter.ConvertAsync(inMs, asyncOut, schema, opts, ct).AsTask());
         }
     }
 
@@ -882,7 +882,7 @@ public class HtbConversionTests
 
             using var inMs = new MemoryStream(Encoding.UTF8.GetBytes(badDtCsv));
             using var asyncOut = new MemoryStream();
-            var asyncEx = await Assert.ThrowsAsync<HtbException>(() => CsvToHtbConverter.ConvertAsync(inMs, asyncOut, dtSchema, opts, ct));
+            var asyncEx = await Assert.ThrowsAsync<HtbException>(() => CsvToHtbConverter.ConvertAsync(inMs, asyncOut, dtSchema, opts, ct).AsTask());
             Assert.Equal(HtbErrorCode.SerializationError, asyncEx.ErrorCode);
         }
 
@@ -895,7 +895,7 @@ public class HtbConversionTests
         using (var inMs = new MemoryStream(Encoding.UTF8.GetBytes(badDtoCsv)))
         using (var asyncOut = new MemoryStream())
         {
-            var asyncEx = await Assert.ThrowsAsync<HtbException>(() => CsvToHtbConverter.ConvertAsync(inMs, asyncOut, dtoSchema, opts, ct));
+            var asyncEx = await Assert.ThrowsAsync<HtbException>(() => CsvToHtbConverter.ConvertAsync(inMs, asyncOut, dtoSchema, opts, ct).AsTask());
             Assert.Equal(HtbErrorCode.SerializationError, asyncEx.ErrorCode);
         }
     }

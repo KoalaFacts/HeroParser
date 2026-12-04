@@ -14,6 +14,12 @@ public static partial class Jsonl
     public static JsonLines.Reading.JsonlRecordReaderBuilder<T> Read<T>() => new();
 
     /// <summary>
+    /// Creates an AOT-safe fluent reader builder for the specified record type using a <see cref="JsonTypeInfo{T}"/>.
+    /// </summary>
+    public static JsonLines.Reading.JsonlAotRecordReaderBuilder<T> Read<T>(JsonTypeInfo<T> typeInfo)
+        => new(typeInfo);
+
+    /// <summary>
     /// Deserializes records from a JSONL string using reflection-based <c>System.Text.Json</c>.
     /// </summary>
     [RequiresUnreferencedCode("JSONL deserialization without a JsonTypeInfo<T> uses reflection. Use the overload taking a JsonTypeInfo<T> for AOT/trimming.")]

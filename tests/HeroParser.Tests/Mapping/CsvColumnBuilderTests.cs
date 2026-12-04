@@ -1,15 +1,15 @@
-using HeroParser.SeparatedValues.Mapping;
+using HeroParser.Mapping;
 using Xunit;
 
 namespace HeroParser.Tests.Mapping;
 
 [Trait("Category", "Unit")]
-public class CsvColumnBuilderTests
+public class TabularColumnBuilderTests
 {
     [Fact]
     public void Name_SetsHeaderName()
     {
-        var builder = new CsvColumnBuilder();
+        var builder = new TabularColumnBuilder();
         builder.Name("Ticker");
         Assert.Equal("Ticker", builder.HeaderName);
     }
@@ -17,7 +17,7 @@ public class CsvColumnBuilderTests
     [Fact]
     public void Index_SetsColumnIndex()
     {
-        var builder = new CsvColumnBuilder();
+        var builder = new TabularColumnBuilder();
         builder.Index(3);
         Assert.Equal(3, builder.ColumnIndex);
     }
@@ -25,7 +25,7 @@ public class CsvColumnBuilderTests
     [Fact]
     public void Format_SetsFormatString()
     {
-        var builder = new CsvColumnBuilder();
+        var builder = new TabularColumnBuilder();
         builder.Format("yyyy-MM-dd");
         Assert.Equal("yyyy-MM-dd", builder.FormatString);
     }
@@ -33,7 +33,7 @@ public class CsvColumnBuilderTests
     [Fact]
     public void NotNull_SetsFlag()
     {
-        var builder = new CsvColumnBuilder();
+        var builder = new TabularColumnBuilder();
         builder.NotNull();
         Assert.True(builder.IsNotNull);
     }
@@ -41,7 +41,7 @@ public class CsvColumnBuilderTests
     [Fact]
     public void Validation_BuildsCorrectly()
     {
-        var builder = new CsvColumnBuilder();
+        var builder = new TabularColumnBuilder();
         builder.NotEmpty().MaxLength(50).MinLength(1).Range(0, 100).Pattern(@"^\d+$", 500);
         var validation = builder.BuildValidation();
         Assert.NotNull(validation);
@@ -56,7 +56,7 @@ public class CsvColumnBuilderTests
     [Fact]
     public void BuildValidation_ReturnsNull_WhenNoRulesConfigured()
     {
-        var builder = new CsvColumnBuilder();
+        var builder = new TabularColumnBuilder();
         builder.Name("Col");
         Assert.Null(builder.BuildValidation());
     }
@@ -64,7 +64,7 @@ public class CsvColumnBuilderTests
     [Fact]
     public void FluentChaining_ReturnsThis()
     {
-        var builder = new CsvColumnBuilder();
+        var builder = new TabularColumnBuilder();
         var result = builder.Name("A").Index(0).Format("F2").NotNull().NotEmpty()
             .MaxLength(10).MinLength(1).Range(0, 99).Pattern(@"\w+");
         Assert.Same(builder, result);

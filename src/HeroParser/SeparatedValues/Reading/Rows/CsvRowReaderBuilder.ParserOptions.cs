@@ -136,8 +136,8 @@ public sealed partial class CsvRowReaderBuilder
     /// <param name="maxBytes">The maximum size in bytes, or <see langword="null"/> to disable the limit (the default).</param>
     /// <returns>This builder for method chaining.</returns>
     /// <remarks>
-    /// When set, <see cref="FromFile(string, out byte[])"/> and
-    /// <see cref="FromStream(Stream, out byte[], bool)"/> will throw a
+    /// When set, <see cref="FromFile(string)"/> and
+    /// <see cref="FromStream(Stream, bool)"/> will throw a
     /// <see cref="Core.CsvException"/> if the input exceeds this size.
     /// </remarks>
     public CsvRowReaderBuilder WithMaxInputSize(long? maxBytes)

@@ -17,11 +17,12 @@ internal sealed class XlsxReader : IDisposable
     /// Opens an .xlsx file from the given stream.
     /// </summary>
     /// <param name="stream">A seekable stream containing the .xlsx file data.</param>
-    public XlsxReader(Stream stream)
+    /// <param name="leaveOpen">When <see langword="true"/>, leaves <paramref name="stream"/> open when this reader is disposed.</param>
+    public XlsxReader(Stream stream, bool leaveOpen = false)
     {
         try
         {
-            archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: false);
+            archive = new ZipArchive(stream, ZipArchiveMode.Read, leaveOpen: leaveOpen);
             Workbook = XlsxWorkbook.Parse(archive);
             sharedStrings = ParseSharedStrings(archive);
             stylesheet = ParseStylesheet(archive);

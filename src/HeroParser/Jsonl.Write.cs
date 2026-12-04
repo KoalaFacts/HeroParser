@@ -14,6 +14,17 @@ public static partial class Jsonl
     public static JsonlWriterBuilder<T> Write<T>() => new();
 
     /// <summary>
+    /// Creates an AOT-safe fluent writer builder for the specified record type using a <see cref="JsonTypeInfo{T}"/>.
+    /// </summary>
+    public static JsonlAotWriterBuilder<T> Write<T>(JsonTypeInfo<T> typeInfo)
+        => new(typeInfo);
+
+    /// <summary>
+    /// Creates a non-generic fluent writer builder for exporting an <see cref="System.Data.IDataReader"/> without reflection.
+    /// </summary>
+    public static JsonlWriterBuilder Write() => new();
+
+    /// <summary>
     /// Serializes records to a JSONL string using reflection.
     /// </summary>
     [RequiresUnreferencedCode("JSONL serialization without a JsonTypeInfo<T> uses reflection. Use the JsonTypeInfo<T> overload for AOT.")]
@@ -69,20 +80,6 @@ public static partial class Jsonl
         }
         return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
     }
-
-    /// <summary>
-    /// Alias for <see cref="WriteToText{T}(IEnumerable{T}, JsonlWriteOptions?)"/>.
-    /// </summary>
-    [RequiresUnreferencedCode("JSONL serialization without a JsonTypeInfo<T> uses reflection. Use the JsonTypeInfo<T> overload for AOT.")]
-    [RequiresDynamicCode("JSONL serialization without a JsonTypeInfo<T> uses runtime code generation.")]
-    public static string SerializeRecords<T>(IEnumerable<T> records, JsonlWriteOptions? options = null)
-        => WriteToText(records, options);
-
-    /// <summary>
-    /// Alias for <see cref="WriteToText{T}(IEnumerable{T}, JsonTypeInfo{T}, JsonlWriteOptions?)"/>.
-    /// </summary>
-    public static string SerializeRecords<T>(IEnumerable<T> records, JsonlWriteOptions? options, JsonTypeInfo<T> typeInfo)
-        => WriteToText(records, typeInfo, options);
 
     /// <summary>
     /// Serializes records to a file using reflection.
@@ -149,7 +146,7 @@ public static partial class Jsonl
     /// </summary>
     [RequiresUnreferencedCode("JSONL serialization without a JsonTypeInfo<T> uses reflection. Use the JsonTypeInfo<T> overload for AOT.")]
     [RequiresDynamicCode("JSONL serialization without a JsonTypeInfo<T> uses runtime code generation.")]
-    public static async ValueTask WriteEnumerableToFileAsync<T>(
+    public static async ValueTask WriteToFileAsync<T>(
         string path,
         IEnumerable<T> records,
         JsonlWriteOptions? options = null,
@@ -173,7 +170,7 @@ public static partial class Jsonl
     /// <summary>
     /// Asynchronously serializes an <see cref="IEnumerable{T}"/> sequence of records to a file using a <see cref="JsonTypeInfo{T}"/>.
     /// </summary>
-    public static async ValueTask WriteEnumerableToFileAsync<T>(
+    public static async ValueTask WriteToFileAsync<T>(
         string path,
         IEnumerable<T> records,
         JsonlWriteOptions? options,
@@ -247,7 +244,7 @@ public static partial class Jsonl
     /// </summary>
     [RequiresUnreferencedCode("JSONL serialization without a JsonTypeInfo<T> uses reflection. Use the JsonTypeInfo<T> overload for AOT.")]
     [RequiresDynamicCode("JSONL serialization without a JsonTypeInfo<T> uses runtime code generation.")]
-    public static async ValueTask WriteEnumerableToStreamAsync<T>(
+    public static async ValueTask WriteToStreamAsync<T>(
         Stream stream,
         IEnumerable<T> records,
         JsonlWriteOptions? options = null,
@@ -269,7 +266,7 @@ public static partial class Jsonl
     /// <summary>
     /// Asynchronously serializes an <see cref="IEnumerable{T}"/> sequence of records to a stream using a <see cref="JsonTypeInfo{T}"/>.
     /// </summary>
-    public static async ValueTask WriteEnumerableToStreamAsync<T>(
+    public static async ValueTask WriteToStreamAsync<T>(
         Stream stream,
         IEnumerable<T> records,
         JsonlWriteOptions? options,

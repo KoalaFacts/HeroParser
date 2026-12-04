@@ -66,7 +66,7 @@ public class AsyncFileWriterCancellationTests
             ".csv");
 
         await AssertPreCanceledPreservesFileAsync(
-            (path, token) => Csv.Write<AsyncCancelTestRecord>().ToFileFromEnumerableAsync(path, Records, token).AsTask(),
+            (path, token) => Csv.Write<AsyncCancelTestRecord>().ToFileAsync(path, Records, token).AsTask(),
             ".csv");
 
         await AssertPreCanceledPreservesFileAsync(
@@ -102,11 +102,11 @@ public class AsyncFileWriterCancellationTests
         var typeInfo = AsyncCancelTestJsonContext.Default.AsyncCancelTestRecord;
 
         await AssertPreCanceledPreservesFileAsync(
-            (path, token) => Jsonl.WriteEnumerableToFileAsync(path, Records, cancellationToken: token).AsTask(),
+            (path, token) => Jsonl.WriteToFileAsync(path, Records, cancellationToken: token).AsTask(),
             ".jsonl");
 
         await AssertPreCanceledPreservesFileAsync(
-            (path, token) => Jsonl.WriteEnumerableToFileAsync(path, Records, options: null, typeInfo, token).AsTask(),
+            (path, token) => Jsonl.WriteToFileAsync(path, Records, options: null, typeInfo, token).AsTask(),
             ".jsonl");
 
         await AssertPreCanceledPreservesFileAsync(
@@ -118,11 +118,11 @@ public class AsyncFileWriterCancellationTests
             ".jsonl");
 
         await AssertPreCanceledPreservesFileAsync(
-            (path, token) => Jsonl.Write<AsyncCancelTestRecord>().ToFileFromEnumerableAsync(path, Records, token).AsTask(),
+            (path, token) => Jsonl.Write<AsyncCancelTestRecord>().ToFileAsync(path, Records, token).AsTask(),
             ".jsonl");
 
         await AssertPreCanceledPreservesFileAsync(
-            (path, token) => Jsonl.Write<AsyncCancelTestRecord>().ToFileFromEnumerableAsync(path, Records, typeInfo, token).AsTask(),
+            (path, token) => Jsonl.Write<AsyncCancelTestRecord>().ToFileAsync(path, Records, typeInfo, token).AsTask(),
             ".jsonl");
 
         await AssertPreCanceledPreservesFileAsync(

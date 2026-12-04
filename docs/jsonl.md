@@ -103,7 +103,7 @@ var records = Jsonl.Read<ChatExample>()
     .WithJsonOptions(new JsonSerializerOptions(JsonSerializerDefaults.Web))
     .SkipEmptyLines(true)            // default true
     .WithMaxLineSize(4 * 1024 * 1024) // 4 MiB cap (default 1 MiB)
-    .WithMaxRowCount(5_000_000)
+    .WithMaxRows(5_000_000)
     .SkipRows(1)                      // skip a custom header line
     .WithValidationMode(ValidationMode.Lenient)
     .WithProgress(new Progress<JsonlProgress>(p =>
@@ -207,6 +207,10 @@ table.Rows.Add(7, new DateOnly(2026, 4, 1));
 using var reader = table.CreateDataReader();
 string jsonlOutput = Jsonl.WriteFromDataReaderToText(reader);
 
+// Or configure options via the non-generic fluent builder:
+using var builderReader = table.CreateDataReader();
+string formattedJsonl = Jsonl.Write().WithFinalNewline().ToText(builderReader);
+
 // Also supports compressed files (.gz, .br, .zst/.zstd), streams, and async DbDataReader
 using var fileReader = table.CreateDataReader();
 Jsonl.WriteFromDataReaderToFile("export.jsonl.gz", fileReader);
@@ -267,13 +271,20 @@ using System.Text.Json.Serialization;
 [JsonSerializable(typeof(ChatMessage))]
 public partial class TrainingContext : JsonSerializerContext;
 
-var records = Jsonl.Read<ChatExample>()
+// Fluent entry points starting with JsonTypeInfo<T> (zero AOT/trimming warnings):
+var records = Jsonl.Read(TrainingContext.Default.ChatExample)
+    .FromFile("training.jsonl")
+    .ToList();
+
+// Or switch to the AOT-safe builder mid-chain via .WithTypeInfo(...):
+var recordsFromChain = Jsonl.Read<ChatExample>()
+    .WithMaxRows(10_000)
     .WithTypeInfo(TrainingContext.Default.ChatExample)
     .FromFile("training.jsonl")
     .ToList();
 ```
 
-Reflection-based overloads carry `[RequiresUnreferencedCode]` and `[RequiresDynamicCode]` so AOT/trim users get a clear build warning telling them to add `[GenerateBinder]` or pass `WithTypeInfo`. Both `[GenerateBinder]` and `JsonTypeInfo<T>` are fully trim/AOT-safe.
+`Jsonl.Read(typeInfo)` / `Jsonl.Write(typeInfo)` and `.WithTypeInfo(...)` return dedicated `JsonlAotRecordReaderBuilder<T>` / `JsonlAotWriterBuilder<T>` builders with zero `[RequiresUnreferencedCode]` or `[RequiresDynamicCode]` attributes, giving zero `IL2026`/`IL3050` warnings under `PublishAot=true`. Reflection-based overloads carry `[RequiresUnreferencedCode]` and `[RequiresDynamicCode]` so AOT/trim users get a clear build warning telling them to add `[GenerateBinder]` or pass `WithTypeInfo`. Both `[GenerateBinder]` and `JsonTypeInfo<T>` are fully trim/AOT-safe.
 
 ---
 
@@ -295,7 +306,7 @@ Jsonl.Write<ChatExample>().ToFile("out.jsonl", records);
 string text = Jsonl.Write<ChatExample>().ToText(records);
 
 // Async, from an IEnumerable<T> or IAsyncEnumerable<T> source
-await Jsonl.Write<ChatExample>().ToFileFromEnumerableAsync("out.jsonl", records);
+await Jsonl.Write<ChatExample>().ToFileAsync("out.jsonl", records);
 await Jsonl.Write<ChatExample>().ToFileAsync("out.jsonl.gz", asyncRecords);
 ```
 
@@ -310,7 +321,7 @@ Jsonl.Write<ChatExample>()
     .WithNewLine("\n")               // "\n" (default) or "\r\n"
     .WithEncoding(Encoding.UTF8)
     .WithFinalNewline()              // emit trailing "\n" (default false)
-    .WithMaxRowCount(100_000)
+    .WithMaxRows(100_000)
     .WithMaxOutputSize(50L * 1024 * 1024) // 50 MiB cap
     .OnError((ctx, ex) =>
     {
@@ -335,7 +346,7 @@ await Jsonl.Write<ChatExample>()
     .ToStreamAsync(output, asyncRecords);
 ```
 
-For AOT and trimming compatibility when writing, pass a source-generated `JsonTypeInfo<T>` via `.WithTypeInfo(...)` (or use the typed `Jsonl.SerializeRecords`, `Jsonl.WriteToFile*`, and `Jsonl.WriteToStream*` overloads). Adding `[GenerateBinder]` on the record type is optional for writing on .NET 9+ when `JsonTypeInfo<T>` includes property metadata, and generates a trim/AOT-safe `[Validate]` validator (in addition to fast-path reading). In `Strict` validation mode, writing with `JsonTypeInfo<T>` without `[GenerateBinder]` validates `[Validate]` rules via property metadata (so `JsonSourceGenerationMode.Serialization` is rejected unless `[GenerateBinder]` or `ValidationMode.Lenient` is used; on .NET 8 NativeAOT, also add `[GenerateBinder]` or use `ValidationMode.Lenient` because `.NET 8`'s `System.Text.Json` source generator does not emit `JsonPropertyInfo.AttributeProvider`). Both `IEnumerable<T>` and `IAsyncEnumerable<T>` are supported for async writes.
+For AOT and trimming compatibility when writing, pass a source-generated `JsonTypeInfo<T>` via `.WithTypeInfo(...)` (or use the typed `Jsonl.WriteToText`, `Jsonl.WriteToFile*`, and `Jsonl.WriteToStream*` overloads). Adding `[GenerateBinder]` on the record type is optional for writing on .NET 9+ when `JsonTypeInfo<T>` includes property metadata, and generates a trim/AOT-safe `[Validate]` validator (in addition to fast-path reading). In `Strict` validation mode, writing with `JsonTypeInfo<T>` without `[GenerateBinder]` validates `[Validate]` rules via property metadata (so `JsonSourceGenerationMode.Serialization` is rejected unless `[GenerateBinder]` or `ValidationMode.Lenient` is used; on .NET 8 NativeAOT, also add `[GenerateBinder]` or use `ValidationMode.Lenient` because `.NET 8`'s `System.Text.Json` source generator does not emit `JsonPropertyInfo.AttributeProvider`). Both `IEnumerable<T>` and `IAsyncEnumerable<T>` are supported for async writes.
 
 ### 2.4 OnError callback
 

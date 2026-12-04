@@ -26,6 +26,17 @@ public static partial class Htb
     public static HtbRecordWriterBuilder<T> Write<T>() where T : new() => new();
 
     /// <summary>
+    /// Creates a non-generic fluent writer builder for exporting an <see cref="System.Data.IDataReader"/> into the HTB binary format without reflection.
+    /// </summary>
+    public static HtbWriterBuilder Write() => new();
+
+    /// <summary>
+    /// Converts a CSV file directly to the HTB binary format, inferring the schema automatically.
+    /// </summary>
+    public static void ConvertFromCsv(string csvPath, string htbPath, CsvToHtbOptions? options = null)
+        => CsvToHtbConverter.ConvertFile(csvPath, htbPath, options);
+
+    /// <summary>
     /// Converts a CSV file directly to the HTB binary format.
     /// </summary>
     public static void ConvertFromCsv(string csvPath, string htbPath, HtbSchema schema, CsvToHtbOptions? options = null)
@@ -38,9 +49,19 @@ public static partial class Htb
         => HtbToCsvConverter.ConvertFile(htbPath, csvPath, options);
 
     /// <summary>
+    /// Asynchronously converts a CSV stream directly to the HTB binary format, inferring the schema automatically.
+    /// </summary>
+    public static ValueTask ConvertFromCsvAsync(
+        Stream csvStream,
+        Stream htbStream,
+        CsvToHtbOptions? options = null,
+        CancellationToken cancellationToken = default)
+        => CsvToHtbConverter.ConvertAsync(csvStream, htbStream, options, cancellationToken);
+
+    /// <summary>
     /// Asynchronously converts a CSV stream directly to the HTB binary format.
     /// </summary>
-    public static Task ConvertFromCsvAsync(
+    public static ValueTask ConvertFromCsvAsync(
         Stream csvStream,
         Stream htbStream,
         HtbSchema schema,
@@ -51,7 +72,7 @@ public static partial class Htb
     /// <summary>
     /// Asynchronously converts an HTB binary stream directly to the CSV text format written into an output TextWriter.
     /// </summary>
-    public static Task ConvertToCsvAsync(
+    public static ValueTask ConvertToCsvAsync(
         Stream htbStream,
         TextWriter csvWriter,
         HtbToCsvOptions? options = null,

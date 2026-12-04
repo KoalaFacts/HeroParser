@@ -58,10 +58,10 @@ public class JsonlCoverageTests
 
     [Fact]
     [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
-    public void SerializeRecords_AliasOfWriteToText()
+    public void WriteToText_WithMultipleRecords_WritesLines()
     {
         List<Person> people = [new() { Name = "Bob", Age = 25 }];
-        string jsonl = Jsonl.SerializeRecords(people);
+        string jsonl = Jsonl.WriteToText(people);
         Assert.Contains("Bob", jsonl);
     }
 
@@ -178,7 +178,7 @@ public class JsonlCoverageTests
             {"Name":"C","Age":3}
             """;
 
-        using var reader = Jsonl.Read<Person>().WithMaxRowCount(2).FromText(jsonl);
+        using var reader = Jsonl.Read<Person>().WithMaxRows(2).FromText(jsonl);
         var ex = Assert.Throws<JsonlException>(() => reader.ToList());
         Assert.Equal(JsonlErrorCode.TooManyRows, ex.ErrorCode);
     }
@@ -261,7 +261,7 @@ public class JsonlCoverageTests
     {
         List<Person> people = [.. Enumerable.Range(0, 10).Select(i => new Person { Name = $"P{i}", Age = i })];
 
-        var ex = Assert.Throws<JsonlException>(() => Jsonl.Write<Person>().WithMaxRowCount(3).ToText(people));
+        var ex = Assert.Throws<JsonlException>(() => Jsonl.Write<Person>().WithMaxRows(3).ToText(people));
         Assert.Equal(JsonlErrorCode.OutputSizeExceeded, ex.ErrorCode);
     }
 

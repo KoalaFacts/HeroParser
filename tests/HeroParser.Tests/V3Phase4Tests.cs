@@ -394,6 +394,107 @@ public sealed class V3Phase4Tests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CsvToHtbConverter_InferSchema_CustomQuoteAndEscape_MatchesSyncAndAsyncAsync()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Custom single-quote without escape (example from Codex review: 'First,Last',Age\nAlice,42\n)
+        const string quotedHeaderCsv = "'First,Last',Age\nAlice,42\n'Bob, Jr.',7\n";
+        var quoteOptions = new CsvToHtbOptions { Quote = '\'' };
+
+        using var syncQuoteHtb = new MemoryStream();
+        CsvToHtbConverter.Convert(quotedHeaderCsv, syncQuoteHtb, quoteOptions);
+
+        using var asyncQuoteCsv = new MemoryStream(Encoding.UTF8.GetBytes(quotedHeaderCsv));
+        using var asyncQuoteHtb = new MemoryStream();
+        await CsvToHtbConverter.ConvertAsync(asyncQuoteCsv, asyncQuoteHtb, quoteOptions, ct);
+
+        foreach (MemoryStream htb in new[] { syncQuoteHtb, asyncQuoteHtb })
+        {
+            htb.Position = 0;
+            using var reader = HtbApi.CreateDataReader(htb);
+            Assert.Equal(2, reader.FieldCount);
+            Assert.Equal("First,Last", reader.GetName(0));
+            Assert.Equal("Age", reader.GetName(1));
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal("Alice", reader.GetString(0));
+            Assert.Equal(42, reader.GetInt32(1));
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal("Bob, Jr.", reader.GetString(0));
+            Assert.Equal(7, reader.GetInt32(1));
+            Assert.False(await reader.ReadAsync(ct));
+        }
+
+        // 2. Custom single-quote AND backslash escape
+        const string escapedCsv = "'First,Last',Age\n'O\\'Brien, Alice',42\n";
+        var escapeOptions = new CsvToHtbOptions { Quote = '\'', EscapeCharacter = '\\' };
+
+        using var syncEscapeHtb = new MemoryStream();
+        CsvToHtbConverter.Convert(escapedCsv, syncEscapeHtb, escapeOptions);
+
+        using var asyncEscapeCsv = new MemoryStream(Encoding.UTF8.GetBytes(escapedCsv));
+        using var asyncEscapeHtb = new MemoryStream();
+        await CsvToHtbConverter.ConvertAsync(asyncEscapeCsv, asyncEscapeHtb, escapeOptions, ct);
+
+        foreach (MemoryStream htb in new[] { syncEscapeHtb, asyncEscapeHtb })
+        {
+            htb.Position = 0;
+            using var reader = HtbApi.CreateDataReader(htb);
+            Assert.Equal(2, reader.FieldCount);
+            Assert.Equal("First,Last", reader.GetName(0));
+            Assert.Equal("Age", reader.GetName(1));
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal("O'Brien, Alice", reader.GetString(0));
+            Assert.Equal(42, reader.GetInt32(1));
+            Assert.False(await reader.ReadAsync(ct));
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task CsvSchemaInference_AutoDelimiterDetection_HonorsCustomQuoteAndEscapeAsync()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Custom single-quote with semicolons inside quotes must detect comma, not semicolon
+        const string quotedCsv = "'a;b;c',Age\n'x;y;z',42\n";
+        var quoteOpts = new HeroParser.SeparatedValues.Detection.CsvSchemaInferenceOptions { Quote = '\'' };
+
+        var syncResult = HeroParser.SeparatedValues.Detection.CsvSchemaInference.Infer(quotedCsv, quoteOpts);
+        using var quoteStream = new MemoryStream(Encoding.UTF8.GetBytes(quotedCsv));
+        var asyncResult = await HeroParser.SeparatedValues.Detection.CsvSchemaInference.InferAsync(quoteStream, quoteOpts, ct);
+
+        foreach (var result in new[] { syncResult, asyncResult })
+        {
+            Assert.Equal(2, result.Columns.Count);
+            Assert.Equal("a;b;c", result.Columns[0].Name);
+            Assert.Equal(HeroParser.SeparatedValues.Detection.CsvInferredType.String, result.Columns[0].InferredType);
+            Assert.Equal("Age", result.Columns[1].Name);
+            Assert.Equal(HeroParser.SeparatedValues.Detection.CsvInferredType.Integer, result.Columns[1].InferredType);
+        }
+
+        // 2. Custom single-quote + backslash escape must skip escaped quotes before counting delimiters
+        const string escapedCsv = "'a\\';b;c',Age\n'x\\';y;z',42\n";
+        var escapeOpts = new HeroParser.SeparatedValues.Detection.CsvSchemaInferenceOptions
+        {
+            Quote = '\'',
+            EscapeCharacter = '\\'
+        };
+
+        var syncEscaped = HeroParser.SeparatedValues.Detection.CsvSchemaInference.Infer(escapedCsv, escapeOpts);
+        using var escapeStream = new MemoryStream(Encoding.UTF8.GetBytes(escapedCsv));
+        var asyncEscaped = await HeroParser.SeparatedValues.Detection.CsvSchemaInference.InferAsync(escapeStream, escapeOpts, ct);
+
+        foreach (var result in new[] { syncEscaped, asyncEscaped })
+        {
+            Assert.Equal(2, result.Columns.Count);
+            Assert.Equal("a';b;c", result.Columns[0].Name);
+            Assert.Equal(HeroParser.SeparatedValues.Detection.CsvInferredType.String, result.Columns[0].InferredType);
+            Assert.Equal("Age", result.Columns[1].Name);
+            Assert.Equal(HeroParser.SeparatedValues.Detection.CsvInferredType.Integer, result.Columns[1].InferredType);
+        }
+    }
+
     private static void WritePossiblyCompressedText(string path, string content, string ext)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(content);

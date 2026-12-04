@@ -387,7 +387,7 @@ public sealed class FixedWidthRecordWriter<T>
         if (value.Length >= width)
         {
             // Truncate based on overflow behavior
-            if (options.OverflowBehavior == OverflowBehavior.Throw)
+            if (value.Length > width && options.OverflowBehavior == OverflowBehavior.Throw)
             {
                 throw new FixedWidthException(
                     FixedWidthErrorCode.FieldOverflow,

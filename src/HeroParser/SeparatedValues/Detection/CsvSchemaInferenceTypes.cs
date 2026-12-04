@@ -69,6 +69,21 @@ public sealed record CsvSchemaInferenceOptions
     public char? Delimiter { get; init; }
 
     /// <summary>
+    /// Gets or sets the quote character used for escaping fields (default: double quote <c>"</c>).
+    /// </summary>
+    public char Quote { get; init; } = '"';
+
+    /// <summary>
+    /// Gets or sets the escape character used inside quoted or unquoted fields (default: <see langword="null"/>).
+    /// </summary>
+    public char? EscapeCharacter { get; init; }
+
+    /// <summary>
+    /// Gets or sets whether newline characters inside quoted fields are allowed during inference (default: <see langword="true"/>).
+    /// </summary>
+    public bool AllowNewlinesInsideQuotes { get; init; } = true;
+
+    /// <summary>
     /// Gets or sets the maximum number of data rows to sample (default: 100).
     /// </summary>
     public int SampleRows { get; init; } = 100;

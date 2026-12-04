@@ -348,6 +348,9 @@ public static class CsvToHtbConverter
     private static CsvSchemaInferenceOptions CreateInferenceOptions(CsvToHtbOptions options) => new()
     {
         Delimiter = options.Delimiter,
+        Quote = options.Quote,
+        EscapeCharacter = options.EscapeCharacter,
+        AllowNewlinesInsideQuotes = options.AllowNewlinesInsideQuotes,
         MaxColumnCount = 2_048,
         MaxRowSize = options.MaxInputRowSize is { } maxRowSize
             ? Math.Min(maxRowSize, CsvAsyncStreamReader.ABSOLUTE_MAX_BUFFER_SIZE)

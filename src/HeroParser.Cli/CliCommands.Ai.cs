@@ -64,20 +64,19 @@ internal sealed partial class CliCommands
             }
 
             var (sample, sampleLength) = ReadCsvSample(path);
-            bool utf32 = IsUtf32LittleEndian(sample, sampleLength) || IsUtf32BigEndian(sample, sampleLength);
-            bool utf16 = IsUtf16LittleEndian(sample, sampleLength) || IsUtf16BigEndian(sample, sampleLength);
-            if (plan is not null && utf32)
+            DetectedBom bom = EncodingBomSniffer.Detect(sample.AsSpan(0, sampleLength));
+            if (plan is not null && bom.IsUtf32)
             {
                 console.Error("CSV import plans support UTF-8 only; this file has a UTF-32 BOM.");
                 return false;
             }
-            if (plan is not null && utf16)
+            if (plan is not null && bom.IsUtf16)
             {
                 console.Error("CSV import plans support UTF-8 only; this file has a UTF-16 BOM.");
                 return false;
             }
 
-            char effectiveDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength, utf16);
+            char effectiveDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength);
             var schemaResult = await Csv.InferSchemaFileAsync(path, new CsvSchemaInferenceOptions
             {
                 Delimiter = effectiveDelimiter,
@@ -241,8 +240,7 @@ Output ONLY the complete C# code, wrapped inside a single C# markdown code block
             if (!IsExcelInput(path))
             {
                 var (sample, sampleLength) = ReadCsvSample(path);
-                bool utf16 = IsUtf16LittleEndian(sample, sampleLength) || IsUtf16BigEndian(sample, sampleLength);
-                char effectiveDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength, utf16);
+                char effectiveDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength);
                 var (streamHeaders, stats, totalRows) = await ProfileCsvAsync(path, effectiveDelimiter).ConfigureAwait(false);
                 headers = streamHeaders;
                 (_, sampleRows) = await ReadSchemaContextAsync(path, effectiveDelimiter, 100).ConfigureAwait(false);
@@ -332,8 +330,7 @@ Answer the query clearly and concisely based on the schema, stats, and sample ro
             if (streamCsv)
             {
                 var (sample, sampleLength) = ReadCsvSample(path);
-                bool utf16 = IsUtf16LittleEndian(sample, sampleLength) || IsUtf16BigEndian(sample, sampleLength);
-                inputDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength, utf16);
+                inputDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength);
             }
             string[] headers;
             long totalRows;
@@ -555,28 +552,13 @@ Instructions:
         }
     }
 
-    private static char DetectSchemaDelimiter(string path, byte[] sample, int length, bool utf16)
+    private static char DetectSchemaDelimiter(string path, byte[] sample, int length)
     {
         try
         {
-            if (IsUtf32LittleEndian(sample, length) || IsUtf32BigEndian(sample, length))
-            {
-                int payloadBytes = length - 4;
-                int alignedBytes = payloadBytes - (payloadBytes % 4);
-                Encoding utf32 = IsUtf32LittleEndian(sample, length)
-                    ? Encoding.UTF32
-                    : new UTF32Encoding(bigEndian: true, byteOrderMark: true);
-                return CsvDelimiterDetector.DetectDelimiter(utf32.GetString(sample, 4, alignedBytes));
-            }
-            if (utf16)
-            {
-                int payloadBytes = length - 2;
-                int alignedBytes = payloadBytes - (payloadBytes % 2);
-                string text = IsUtf16LittleEndian(sample, length)
-                    ? Encoding.Unicode.GetString(sample, 2, alignedBytes)
-                    : Encoding.BigEndianUnicode.GetString(sample, 2, alignedBytes);
-                return CsvDelimiterDetector.DetectDelimiter(text);
-            }
+            if (EncodingBomSniffer.Detect(sample.AsSpan(0, length)).IsMultiByte)
+                return CsvDelimiterDetector.DetectDelimiter(EncodingBomSniffer.DecodeSample(sample.AsSpan(0, length)));
+
             return CsvDelimiterDetector.DetectDelimiter(sample.AsSpan(0, length));
         }
         catch (InvalidOperationException)

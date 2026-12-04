@@ -1,24 +1,10 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
-using System.Globalization;
-using System.IO;
 using System.Runtime.InteropServices.JavaScript;
-using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
-using System.Text.Json.Serialization;
-using HeroParser;
-using HeroParser.AI;
-using HeroParser.Conversion;
-using HeroParser.Excels.Xlsx;
 using HeroParser.FixedWidths;
-using HeroParser.Htbs;
-using HeroParser.Htbs.Reading;
-using HeroParser.Htbs.Records;
 using HeroParser.SeparatedValues.Core;
-using HeroParser.SeparatedValues.Detection;
-using HeroParser.SeparatedValues.Validation;
 using HeroParser.SeparatedValues.Writing;
 
 namespace HeroParser.Wasm;
@@ -38,8 +24,8 @@ public partial class HeroParserWasm
         var specs = JsonSerializer.Deserialize(specsJson, WasmJsonContext.Default.ListWasmColumnSpec);
         if (specs == null || specs.Count == 0) return "[]";
 
-        ResolvedFixedWidthSpec[] resolved = ResolveFixedWidthSpecs(specs, rejectOverlaps: false, out _, out _);
-        bool skipWhitespaceOnly = !HasAnyExplicitReadTrim(resolved);
+        ResolvedFixedWidthSpec[] resolved = WasmFixedWidthSpecResolver.Resolve(specs, rejectOverlaps: false, out _, out _);
+        bool skipWhitespaceOnly = !WasmFixedWidthSpecResolver.HasAnyExplicitReadTrim(resolved);
         var reader = FixedWidth.ReadFromText(text ?? string.Empty, new FixedWidthReadOptions { AllowShortRows = true });
         var list = new List<Dictionary<string, string>>();
         foreach (var row in reader)
@@ -49,7 +35,7 @@ public partial class HeroParserWasm
             var dict = new Dictionary<string, string>(resolved.Length, StringComparer.Ordinal);
             foreach (var spec in resolved)
             {
-                dict[spec.Name] = ReadFixedWidthField(row, spec);
+                dict[spec.Name] = WasmFixedWidthSpecResolver.ReadField(row, spec);
             }
             list.Add(dict);
         }
@@ -76,7 +62,7 @@ public partial class HeroParserWasm
         if (specs == null || specs.Count == 0) return string.Empty;
 
         ValidateUniformRowShape(doc.RootElement, requireObjects: true);
-        _ = ResolveFixedWidthSpecs(specs, rejectOverlaps: true, out ResolvedFixedWidthSpec[] sortedSpecs, out int rowWidth);
+        _ = WasmFixedWidthSpecResolver.Resolve(specs, rejectOverlaps: true, out ResolvedFixedWidthSpec[] sortedSpecs, out int rowWidth);
 
         var sb = new StringBuilder();
         char[] rowBuffer = new char[rowWidth];
@@ -90,7 +76,7 @@ public partial class HeroParserWasm
                     ? JsonElementToString(propVal)
                     : string.Empty;
             }
-            WritePositionedFixedWidthRow(sb, sortedSpecs, values, rowBuffer);
+            WasmFixedWidthSpecResolver.WritePositionedRow(sb, sortedSpecs, values, rowBuffer);
         }
 
         return sb.ToString();
@@ -111,7 +97,7 @@ public partial class HeroParserWasm
         var specs = JsonSerializer.Deserialize(specsJson, WasmJsonContext.Default.ListWasmColumnSpec);
         if (specs == null || specs.Count == 0) return string.Empty;
 
-        _ = ResolveFixedWidthSpecs(specs, rejectOverlaps: true, out ResolvedFixedWidthSpec[] sortedSpecs, out int rowWidth);
+        _ = WasmFixedWidthSpecResolver.Resolve(specs, rejectOverlaps: true, out ResolvedFixedWidthSpec[] sortedSpecs, out int rowWidth);
         char delim = string.IsNullOrEmpty(delimiter) ? ',' : delimiter[0];
         using var reader = Csv.ReadFromText(csvText, new CsvReadOptions { Delimiter = delim });
         var sb = new StringBuilder();
@@ -124,7 +110,7 @@ public partial class HeroParserWasm
             {
                 for (int i = 0; i < sortedSpecs.Length; i++)
                     values[i] = sortedSpecs[i].Name;
-                WritePositionedFixedWidthRow(sb, sortedSpecs, values, rowBuffer);
+                WasmFixedWidthSpecResolver.WritePositionedRow(sb, sortedSpecs, values, rowBuffer);
                 return sb.ToString();
             }
             return string.Empty;
@@ -146,7 +132,7 @@ public partial class HeroParserWasm
         {
             for (int i = 0; i < sortedSpecs.Length; i++)
                 values[i] = sortedSpecs[i].Name;
-            WritePositionedFixedWidthRow(sb, sortedSpecs, values, rowBuffer);
+            WasmFixedWidthSpecResolver.WritePositionedRow(sb, sortedSpecs, values, rowBuffer);
         }
 
         bool hasData = false;
@@ -161,7 +147,7 @@ public partial class HeroParserWasm
                     ? row[csvIndex].UnquoteToString()
                     : string.Empty;
             }
-            WritePositionedFixedWidthRow(sb, sortedSpecs, values, rowBuffer);
+            WasmFixedWidthSpecResolver.WritePositionedRow(sb, sortedSpecs, values, rowBuffer);
         }
 
         return (hasData || includeHeader) ? sb.ToString() : string.Empty;
@@ -182,8 +168,8 @@ public partial class HeroParserWasm
         var specs = JsonSerializer.Deserialize(specsJson, WasmJsonContext.Default.ListWasmColumnSpec);
         if (specs == null || specs.Count == 0) return string.Empty;
 
-        ResolvedFixedWidthSpec[] resolved = ResolveFixedWidthSpecs(specs, rejectOverlaps: false, out _, out _);
-        bool skipWhitespaceOnly = !HasAnyExplicitReadTrim(resolved);
+        ResolvedFixedWidthSpec[] resolved = WasmFixedWidthSpecResolver.Resolve(specs, rejectOverlaps: false, out _, out _);
+        bool skipWhitespaceOnly = !WasmFixedWidthSpecResolver.HasAnyExplicitReadTrim(resolved);
         if (skipWhitespaceOnly && string.IsNullOrWhiteSpace(fixedWidthText)) return string.Empty;
 
         char delim = string.IsNullOrEmpty(delimiter) ? ',' : delimiter[0];
@@ -211,152 +197,12 @@ public partial class HeroParserWasm
 
             foreach (var spec in resolved)
             {
-                csvWriter.WriteField(ReadFixedWidthField(row, spec));
+                csvWriter.WriteField(WasmFixedWidthSpecResolver.ReadField(row, spec));
             }
             csvWriter.EndRow();
         }
 
         csvWriter.Flush();
         return sw.ToString();
-    }
-
-    private static FieldAlignment ParseAlignment(string? alignment) => alignment?.Trim().ToLowerInvariant() switch
-    {
-        "right" => FieldAlignment.Right,
-        "center" => FieldAlignment.Center,
-        "none" => FieldAlignment.None,
-        _ => FieldAlignment.Left,
-    };
-
-    private static char ParsePadChar(string? padChar)
-    {
-        if (string.IsNullOrEmpty(padChar))
-            return ' ';
-
-        char ch = padChar[0];
-        if (ch is '\r' or '\n')
-            throw new ArgumentException("Pad character cannot be a line terminator ('\\r' or '\\n').", nameof(padChar));
-
-        return ch;
-    }
-
-    private static bool HasAnyExplicitReadTrim(ResolvedFixedWidthSpec[] specs)
-    {
-        for (int i = 0; i < specs.Length; i++)
-        {
-            if (specs[i].HasExplicitReadTrim)
-                return true;
-        }
-        return false;
-    }
-
-    private static string ReadFixedWidthField(FixedWidthCharSpanRow row, ResolvedFixedWidthSpec spec)
-    {
-        if (!spec.HasExplicitReadTrim)
-            return row.GetRawField(spec.Start, spec.Length).CharSpan.Trim().ToString();
-
-        return row.GetField(spec.Start, spec.Length, spec.PadChar, spec.ReadAlignment).ToString();
-    }
-
-    private readonly record struct ResolvedFixedWidthSpec(
-        string Name,
-        int Start,
-        int Length,
-        FieldAlignment WriteAlignment,
-        FieldAlignment ReadAlignment,
-        char PadChar,
-        bool HasExplicitReadTrim);
-
-    private static ResolvedFixedWidthSpec[] ResolveFixedWidthSpecs(
-        List<WasmColumnSpec> specs,
-        bool rejectOverlaps,
-        out ResolvedFixedWidthSpec[] sortedSpecs,
-        out int rowWidth)
-    {
-        var resolved = new ResolvedFixedWidthSpec[specs.Count];
-        int cursor = 0;
-
-        for (int i = 0; i < specs.Count; i++)
-        {
-            WasmColumnSpec spec = specs[i];
-            if (spec.Length <= 0)
-                throw new ArgumentOutOfRangeException(nameof(specs), spec.Length, "Column length must be positive.");
-            if (spec.Start is < 0)
-                throw new ArgumentOutOfRangeException(nameof(specs), spec.Start, "Column start offset cannot be negative.");
-
-            int start = spec.Start ?? cursor;
-            if ((long)start + spec.Length > int.MaxValue)
-                throw new ArgumentOutOfRangeException(nameof(specs), start, "Column end offset exceeds maximum row length.");
-
-            cursor = start + spec.Length;
-            bool hasExplicitReadTrim = !string.IsNullOrWhiteSpace(spec.Alignment) || !string.IsNullOrEmpty(spec.PadChar);
-            FieldAlignment alignment = ParseAlignment(spec.Alignment);
-            resolved[i] = new ResolvedFixedWidthSpec(
-                spec.Name ?? string.Empty,
-                start,
-                spec.Length,
-                alignment,
-                alignment,
-                ParsePadChar(spec.PadChar),
-                hasExplicitReadTrim);
-        }
-
-        sortedSpecs = [.. resolved];
-        Array.Sort(sortedSpecs, static (a, b) => a.Start.CompareTo(b.Start));
-
-        if (rejectOverlaps)
-        {
-            for (int i = 1; i < sortedSpecs.Length; i++)
-            {
-                ResolvedFixedWidthSpec prev = sortedSpecs[i - 1];
-                ResolvedFixedWidthSpec curr = sortedSpecs[i];
-                if (curr.Start < prev.Start + prev.Length)
-                {
-                    throw new ArgumentException(
-                        $"Column '{curr.Name}' (start {curr.Start}, length {curr.Length}) overlaps with column '{prev.Name}' (start {prev.Start}, length {prev.Length}).",
-                        nameof(specs));
-                }
-            }
-        }
-
-        rowWidth = 0;
-        foreach (var col in sortedSpecs)
-        {
-            int end = col.Start + col.Length;
-            if (end > rowWidth)
-                rowWidth = end;
-        }
-
-        return resolved;
-    }
-
-    private static void WritePositionedFixedWidthRow(
-        StringBuilder sb,
-        ResolvedFixedWidthSpec[] sortedSpecs,
-        ReadOnlySpan<string> values,
-        char[] rowBuffer)
-    {
-        Array.Fill(rowBuffer, ' ');
-        for (int i = 0; i < sortedSpecs.Length; i++)
-        {
-            ResolvedFixedWidthSpec col = sortedSpecs[i];
-            string value = values[i];
-            ReadOnlySpan<char> valueSpan = value.Length > col.Length
-                ? value.AsSpan(0, col.Length)
-                : value.AsSpan();
-            Span<char> target = rowBuffer.AsSpan(col.Start, col.Length);
-            target.Fill(col.PadChar);
-
-            int offset = col.WriteAlignment switch
-            {
-                FieldAlignment.Right => col.Length - valueSpan.Length,
-                FieldAlignment.Center => (col.Length - valueSpan.Length) / 2,
-                _ => 0
-            };
-            valueSpan.CopyTo(target[offset..]);
-        }
-
-        sb.Append(rowBuffer);
-        sb.Append("\r\n");
     }
 }

@@ -283,31 +283,7 @@ public static partial class CsvValidator
                 read += n;
             }
 
-            if (read == 4 && bom[0] == 0xFF && bom[1] == 0xFE && bom[2] == 0x00 && bom[3] == 0x00)
-                return new Utf16ToUtf8ReadStream(countingStream, Encoding.UTF32);
-
-            if (read == 4 && bom[0] == 0x00 && bom[1] == 0x00 && bom[2] == 0xFE && bom[3] == 0xFF)
-                return new Utf16ToUtf8ReadStream(countingStream, new UTF32Encoding(bigEndian: true, byteOrderMark: true));
-
-            if (read >= 2 && ((bom[0] == 0xFF && bom[1] == 0xFE) || (bom[0] == 0xFE && bom[1] == 0xFF)))
-            {
-                Encoding utf16 = bom[0] == 0xFF ? Encoding.Unicode : Encoding.BigEndianUnicode;
-                Stream remainder = read > 2
-                    ? new PrefixReadStream(countingStream, bom[2..read], leaveOpen: false)
-                    : countingStream;
-                return new Utf16ToUtf8ReadStream(remainder, utf16);
-            }
-
-            if (countingStream.CanSeek)
-            {
-                countingStream.Position = 0;
-                return countingStream;
-            }
-
-            if (read > 0)
-                return new PrefixReadStream(countingStream, bom[..read], leaveOpen: false);
-
-            return countingStream;
+            return EncodingBomSniffer.WrapStreamAsUtf8(countingStream, bom.AsSpan(0, read), leaveOpen: false, out _);
         }
         catch
         {

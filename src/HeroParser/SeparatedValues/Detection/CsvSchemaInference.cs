@@ -83,12 +83,13 @@ public static class CsvSchemaInference
             bool hasMore = stream.CanSeek ? stream.Position < stream.Length : length == prefix.Length;
             char delimiter = options.Delimiter ?? DetectSampleDelimiter(prefix.AsSpan(0, length),
                 hasMore && length < options.MaxScannedInputSize);
-            GetBomEncoding(prefix.AsSpan(0, length), out Encoding? encoding, out int bomLength, out _);
+            DetectedBom detected = EncodingBomSniffer.Detect(prefix.AsSpan(0, length));
+            int bomLength = detected.IsMultiByte ? detected.BomLength : 0;
             var boundedInput = new CsvPrefixReadStream(stream, prefix.AsMemory(bomLength, length - bomLength),
                 options.MaxScannedInputSize, length);
             Stream input = boundedInput;
-            if (encoding is not null)
-                input = new Utf16ToUtf8ReadStream(input, encoding);
+            if (detected.IsMultiByte)
+                input = new Utf16ToUtf8ReadStream(input, detected.Encoding!);
 
             await using var ownedInput = input;
             await using var reader = Csv.Read()
@@ -224,12 +225,10 @@ public static class CsvSchemaInference
     {
         try
         {
-            if (GetBomEncoding(sample, out Encoding? encoding, out int preambleLen, out int charUnitSize))
-            {
-                ReadOnlySpan<byte> payload = sample[preambleLen..];
-                int alignedLen = payload.Length - (payload.Length % charUnitSize);
-                return CsvDelimiterDetector.DetectDelimiter(encoding!.GetString(payload[..alignedLen]));
-            }
+            DetectedBom bom = EncodingBomSniffer.Detect(sample);
+            if (bom.IsMultiByte)
+                return CsvDelimiterDetector.DetectDelimiter(EncodingBomSniffer.DecodeSample(sample));
+
             return CsvDelimiterDetector.DetectDelimiter(sample);
         }
         catch (InvalidOperationException)
@@ -238,54 +237,6 @@ public static class CsvSchemaInference
                 throw new InvalidOperationException("Cannot detect delimiter from the bounded sample; specify a delimiter explicitly.");
             return ',';
         }
-    }
-
-    private static bool GetBomEncoding(
-        ReadOnlySpan<byte> sample,
-        out Encoding? encoding,
-        out int preambleLen,
-        out int charUnitSize)
-    {
-        if (sample.Length >= 4)
-        {
-            if (sample[0] == 0xFF && sample[1] == 0xFE && sample[2] == 0x00 && sample[3] == 0x00)
-            {
-                encoding = Encoding.UTF32;
-                preambleLen = 4;
-                charUnitSize = 4;
-                return true;
-            }
-            if (sample[0] == 0x00 && sample[1] == 0x00 && sample[2] == 0xFE && sample[3] == 0xFF)
-            {
-                encoding = new UTF32Encoding(bigEndian: true, byteOrderMark: true);
-                preambleLen = 4;
-                charUnitSize = 4;
-                return true;
-            }
-        }
-
-        if (sample.Length >= 2)
-        {
-            if (sample[0] == 0xFF && sample[1] == 0xFE)
-            {
-                encoding = Encoding.Unicode;
-                preambleLen = 2;
-                charUnitSize = 2;
-                return true;
-            }
-            if (sample[0] == 0xFE && sample[1] == 0xFF)
-            {
-                encoding = Encoding.BigEndianUnicode;
-                preambleLen = 2;
-                charUnitSize = 2;
-                return true;
-            }
-        }
-
-        encoding = null;
-        preambleLen = 0;
-        charUnitSize = 1;
-        return false;
     }
 
     /// <summary>

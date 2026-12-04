@@ -43,18 +43,19 @@ internal sealed partial class CliCommands
         try
         {
             var (sample, sampleLength) = ReadCsvSample(path);
-            if (IsUtf32LittleEndian(sample, sampleLength) || IsUtf32BigEndian(sample, sampleLength))
+            DetectedBom bom = EncodingBomSniffer.Detect(sample.AsSpan(0, sampleLength));
+            if (bom.IsUtf32)
             {
                 console.Error("Quick inspect supports UTF-8 only; this file has a UTF-32 BOM. Use profile or convert it to UTF-8 first.");
                 return false;
             }
-            if (IsUtf16LittleEndian(sample, sampleLength) || IsUtf16BigEndian(sample, sampleLength))
+            if (bom.IsUtf16)
             {
                 console.Error("Quick inspect supports UTF-8 only; this file has a UTF-16 BOM. Use profile or convert it to UTF-8 first.");
                 return false;
             }
 
-            bool utf8Bom = sampleLength >= 3 && sample[0] == 0xEF && sample[1] == 0xBB && sample[2] == 0xBF;
+            bool utf8Bom = bom.Kind == BomKind.Utf8;
             var encodingLabel = utf8Bom ? "UTF-8 BOM observed" : "UTF-8/ASCII assumed (no BOM)";
 
             if (sampleLength == 0 || (utf8Bom && sampleLength == 3))
@@ -74,7 +75,7 @@ internal sealed partial class CliCommands
             {
                 try
                 {
-                    string sampleText = Encoding.UTF8.GetString(sample, utf8Bom ? 3 : 0, sampleLength - (utf8Bom ? 3 : 0));
+                    string sampleText = EncodingBomSniffer.DecodeSample(sample.AsSpan(0, sampleLength));
                     detection = CsvDelimiterDetector.Detect(sampleText);
                     delimiter = detection.DetectedDelimiter;
                 }

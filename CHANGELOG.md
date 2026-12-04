@@ -4,7 +4,9 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [Unreleased]
 
-### Breaking Changes (v3.0.0)
+## [3.0.0] - 2026-12-04
+
+### Breaking Changes
 - **Unified `leaveOpen = true` stream ownership defaults**: Changed `FromStream` / `FromStreamAsync` / `ToStream` / `ToStreamAsync` / `CreateDataReader(Stream)` defaults from `false` to `true` across `HtbRecordReaderBuilder<T>`, `HtbRecordWriterBuilder<T>`, and `CsvMultiSchemaReaderBuilder`, and added `bool leaveOpen = true` to `Excel.CreateDataReader(Stream, ...)`, `ExcelRecordReaderBuilder<T>.FromStream*`, `ExcelRowReaderBuilder.FromStream`, `ExcelAllSheetsBuilder<T>.FromStream`, and `ExcelMultiSheetBuilder.FromStream`.
 - **Unified row-limit fluent method name (`WithMaxRows`)**: Renamed `WithMaxRecords` (`FixedWidthReaderBuilder`) and `WithMaxRowCount` (`CsvMultiSchemaReaderBuilder`, `CsvWriterBuilder`, `FixedWidthWriterBuilder`, `ExcelWriterBuilder`, `JsonlRecordReaderBuilder`, `JsonlWriterBuilder`, `HtbRecordReaderBuilder`, `HtbRecordWriterBuilder`) to `WithMaxRows`.
 - **Unified async writer return types, cancellation naming, and overloads**: Standardized `Excel` and `Htb` async writers onto `ValueTask` / `ValueTask<byte[]>` and renamed `CancellationToken ct` parameters on `Excel.Write*` / `ExcelWriterBuilder<T>` to `cancellationToken`; routed `CsvWriterBuilder<T>.ToFileAsync` / `ToStreamAsync` through `CsvAsyncStreamWriter`; and removed redundant `ToStreamAsyncStreaming`, `ToFileFromEnumerableAsync`, `ToStreamFromEnumerableAsync`, `WriteEnumerableToFileAsync`, and `WriteEnumerableToStreamAsync` methods in favor of overloaded `ToFileAsync` / `ToStreamAsync` / `WriteToFileAsync` / `WriteToStreamAsync`.
@@ -19,6 +21,10 @@ All notable changes to HeroParser are documented in this file. This project foll
 ### Added
 - **Non-generic AOT-safe fluent `Format.Write()` DataReader builders**: Added `ToStream`/`ToFile`/`ToText`/`ToBytes` and async `ValueTask` terminals for `IDataReader` / `DbDataReader` on `Csv.Write()`, `FixedWidth.Write()`, `Excel.Write()`, `Jsonl.Write()`, and `Htb.Write()`, plus `WithHeader()` / `WithoutHeader()` on `FixedWidthWriterBuilder<T>` and `FixedWidthWriterBuilder`.
 - **Automatic schema-inferred CSV-to-HTB conversion overloads**: Added schema-less `CsvToHtbConverter.Convert`, `ConvertFile`, `ConvertAsync`, and `Htb.ConvertFromCsv` / `Htb.ConvertFromCsvAsync` overloads that infer types automatically for headered CSV inputs and use positional `String` columns when `HasHeaderRow = false`.
+- **Migration documentation**: Added the [v3.0 Migration Guide](docs/migrating-to-v3.md) and streamlined `README.md`.
+
+### Changed
+- **Modular architecture decomposition across generators, core readers/writers, CLI, and WASM**: Decomposed oversized source files (no `src/**/*.cs` file exceeds 1,000 lines; LF endings enforced via `.gitattributes`) and extracted independently unit-tested domain components including `PrimitiveParseDescriptor`, `SpanValidationCodeEmitter`, `CsvColumnTypeTracker`, `FixedWidthFieldConverterFactory`, `CsvEmptyColumnScanner`, `XlsxJsonCellWriter`, `XlsxStylesheetWriter`, `EncodingBomSniffer`, `CliFileFormat`, `AtomicFileWriter`, `NonEmptyGZipWriteStream`, and `WasmFixedWidthSpecResolver`.
 
 ### Fixed
 - **`CsvAsyncStreamWriter` encoding preamble**: Emits `encoding.Preamble` (e.g., UTF-16 BOM) once on the first async flush without heap allocations, matching synchronous `StreamWriter` behavior when using `.WithEncoding(...)`.

@@ -72,9 +72,14 @@ static IReadOnlyList<FixedWidthFieldDefinition> fieldDefs = [new("Id", 10), new(
 
 ## 1. Unified `leaveOpen = true` Stream Defaults
 
-In v2.x, some builders defaulted `leaveOpen` to `false` (disposing caller-owned streams automatically) while others defaulted to `true`. In v3.0, **every** stream reader, writer, and `CreateDataReader(Stream)` overload across CSV, Excel, Fixed-Width, JSONL, HTB, and converters defaults `leaveOpen` to `true`.
+In v2.x, some high-level fluent builders and static `CreateDataReader` helpers defaulted `leaveOpen` to `false` (disposing caller-owned streams automatically) while others defaulted to `true`. In v3.0, high-level fluent `FromStream` / `ToStream` / `CreateDataReader` / `WriteFromDataReader` / converter entry points across CSV, Excel, Fixed-Width, JSONL, and HTB default `leaveOpen` to `true`, keeping caller-owned streams open unless you opt in to disposal.
 
 Pass `leaveOpen: false` explicitly if you want HeroParser to dispose the stream on completion:
+
+> [!NOTE]
+> **Remaining `leaveOpen = false` exceptions:**
+> - `CsvMultiSchemaReaderBuilder.FromStreamAsync` still defaults `leaveOpen` to `false` — pass `leaveOpen: true` if you want to reuse the stream after async multi-schema enumeration.
+> - Direct constructors of low-level reader, writer, and DataReader classes (`XlsxReader`, `XlsxWriter`, `CsvStreamWriter(TextWriter)`, `CsvAsyncStreamWriter`, `FixedWidthStreamWriter(TextWriter)`, `FixedWidthAsyncStreamWriter`, `JsonlStreamWriter`, `JsonlDataReader`, `HtbRecordReader<T>`, `HtbStreamReader`, `HtbRecordWriter<T>`, `HtbStreamWriter`, and `HtbDataReader`), plus `Csv.CreateWriter(TextWriter)`, `FixedWidth.CreateWriter(TextWriter)`, and `FixedWidth.CreateAsyncStreamWriter(Stream)`, continue to default `leaveOpen` to `false`.
 
 **Before (v2.x):**
 <!-- snippet: skip v2 API removed in v3.0.0 -->

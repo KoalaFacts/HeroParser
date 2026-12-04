@@ -64,9 +64,12 @@ public static class CsvDelimiterDetector
     /// Thrown when no suitable delimiter could be detected.
     /// </exception>
     public static char DetectDelimiter(ReadOnlySpan<char> data, int sampleRows = DEFAULT_SAMPLE_ROWS)
+        => DetectDelimiter(data, sampleRows, quote: '"', escapeCharacter: null);
+
+    internal static char DetectDelimiter(ReadOnlySpan<char> data, int sampleRows, char quote, char? escapeCharacter)
     {
         Span<int> totalCounts = stackalloc int[4];
-        if (!DetectInternal(data, sampleRows, totalCounts, out char detectedDelimiter, out _, out _, out _))
+        if (!DetectInternal(data, sampleRows, totalCounts, out char detectedDelimiter, out _, out _, out _, quote, escapeCharacter))
         {
             throw new InvalidOperationException(
                 "Cannot detect delimiter: no consistent delimiter pattern found. " +
@@ -85,6 +88,9 @@ public static class CsvDelimiterDetector
     /// Thrown when no suitable delimiter could be detected.
     /// </exception>
     public static char DetectDelimiter(ReadOnlySpan<byte> data, int sampleRows = DEFAULT_SAMPLE_ROWS)
+        => DetectDelimiter(data, sampleRows, quote: '"', escapeCharacter: null);
+
+    internal static char DetectDelimiter(ReadOnlySpan<byte> data, int sampleRows, char quote, char? escapeCharacter)
     {
         // Delimiter detection only needs the first few rows. Slice the input so a giant attacker-
         // controlled byte span doesn't force a multi-MB UTF-16 decode allocation.
@@ -104,7 +110,7 @@ public static class CsvDelimiterDetector
         char detected;
         try
         {
-            detected = DetectDelimiter(chars[..charCount], sampleRows);
+            detected = DetectDelimiter(chars[..charCount], sampleRows, quote, escapeCharacter);
         }
         finally
         {
@@ -173,7 +179,9 @@ public static class CsvDelimiterDetector
         out char detectedDelimiter,
         out int confidence,
         out double averageDelimiterCount,
-        out int sampledRows)
+        out int sampledRows,
+        char quote = '"',
+        char? escapeCharacter = null)
     {
         if (sampleRows < 1)
             throw new ArgumentOutOfRangeException(nameof(sampleRows), "Sample rows must be at least 1");
@@ -197,9 +205,15 @@ public static class CsvDelimiterDetector
 
         for (int i = 0; i < data.Length && rowCount < sampleRows; i++)
         {
-            if (data[i] == '"')
+            if (escapeCharacter.HasValue && data[i] == escapeCharacter.Value && i + 1 < data.Length)
             {
-                if (insideQuotes && i + 1 < data.Length && data[i + 1] == '"')
+                i++;
+                continue;
+            }
+
+            if (data[i] == quote)
+            {
+                if (insideQuotes && i + 1 < data.Length && data[i + 1] == quote)
                     i++;
                 else
                     insideQuotes = !insideQuotes;
@@ -233,7 +247,7 @@ public static class CsvDelimiterDetector
                     ReadOnlySpan<char> row = data.Slice(rowStart, rowLength);
                     for (int d = 0; d < 4; d++)
                     {
-                        int count = CountOccurrences(row, candidateDelimiters[d]);
+                        int count = CountOccurrences(row, candidateDelimiters[d], quote, escapeCharacter);
                         countsPerRow[d * sampleRows + rowCount] = count;
                         totalCounts[d] += count;
                     }
@@ -251,7 +265,7 @@ public static class CsvDelimiterDetector
                 ReadOnlySpan<char> row = data.Slice(rowStart, rowLength);
                 for (int d = 0; d < 4; d++)
                 {
-                    int count = CountOccurrences(row, candidateDelimiters[d]);
+                    int count = CountOccurrences(row, candidateDelimiters[d], quote, escapeCharacter);
                     countsPerRow[d * sampleRows + rowCount] = count;
                     totalCounts[d] += count;
                 }
@@ -329,16 +343,23 @@ public static class CsvDelimiterDetector
         return true;
     }
 
-    private static int CountOccurrences(ReadOnlySpan<char> data, char character)
+    private static int CountOccurrences(ReadOnlySpan<char> data, char character, char quote, char? escapeCharacter)
     {
+        if (character == quote || (escapeCharacter.HasValue && character == escapeCharacter.Value))
+            return 0;
+
         int count = 0;
         bool insideQuotes = false;
         for (int i = 0; i < data.Length; i++)
         {
             char c = data[i];
-            if (c == '"')
+            if (escapeCharacter.HasValue && c == escapeCharacter.Value && i + 1 < data.Length)
             {
-                if (i + 1 < data.Length && data[i + 1] == '"')
+                i++;
+            }
+            else if (c == quote)
+            {
+                if (insideQuotes && i + 1 < data.Length && data[i + 1] == quote)
                 {
                     i++;
                 }

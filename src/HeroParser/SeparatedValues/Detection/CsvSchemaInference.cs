@@ -82,7 +82,7 @@ public static class CsvSchemaInference
             int length = await ReadPrefixAsync(stream, prefix, cancellationToken).ConfigureAwait(false);
             bool hasMore = stream.CanSeek ? stream.Position < stream.Length : length == prefix.Length;
             char delimiter = options.Delimiter ?? DetectSampleDelimiter(prefix.AsSpan(0, length),
-                hasMore && length < options.MaxScannedInputSize);
+                hasMore && length < options.MaxScannedInputSize, options.Quote, options.EscapeCharacter);
             DetectedBom detected = EncodingBomSniffer.Detect(prefix.AsSpan(0, length));
             int bomLength = detected.IsMultiByte ? detected.BomLength : 0;
             var boundedInput = new CsvPrefixReadStream(stream, prefix.AsMemory(bomLength, length - bomLength),
@@ -227,15 +227,23 @@ public static class CsvSchemaInference
         return length;
     }
 
-    private static char DetectSampleDelimiter(ReadOnlySpan<byte> sample, bool hasMore)
+    private static char DetectSampleDelimiter(ReadOnlySpan<byte> sample, bool hasMore, char quote, char? escapeCharacter)
     {
         try
         {
             DetectedBom bom = EncodingBomSniffer.Detect(sample);
             if (bom.IsMultiByte)
-                return CsvDelimiterDetector.DetectDelimiter(EncodingBomSniffer.DecodeSample(sample));
+                return CsvDelimiterDetector.DetectDelimiter(
+                    EncodingBomSniffer.DecodeSample(sample).AsSpan(),
+                    CsvDelimiterDetector.DEFAULT_SAMPLE_ROWS,
+                    quote,
+                    escapeCharacter);
 
-            return CsvDelimiterDetector.DetectDelimiter(sample);
+            return CsvDelimiterDetector.DetectDelimiter(
+                sample,
+                CsvDelimiterDetector.DEFAULT_SAMPLE_ROWS,
+                quote,
+                escapeCharacter);
         }
         catch (InvalidOperationException)
         {
@@ -271,7 +279,11 @@ public static class CsvSchemaInference
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxRowSize);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(options.MaxRowSize, CsvAsyncStreamReader.ABSOLUTE_MAX_BUFFER_SIZE);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxScannedInputSize);
-        var delimiter = options.Delimiter ?? DetectDelimiter(data.AsSpan(), options.MaxScannedInputSize);
+        var delimiter = options.Delimiter ?? DetectDelimiter(
+            data.AsSpan(),
+            options.MaxScannedInputSize,
+            options.Quote,
+            options.EscapeCharacter);
         var maxSampleRows = options.SampleRows;
 
         long availableBudget = options.MaxScannedInputSize - bomLength;
@@ -431,14 +443,18 @@ public static class CsvSchemaInference
         return new CsvSchemaInferenceResult(columns, sampledRows);
     }
 
-    private static char DetectDelimiter(ReadOnlySpan<char> data, long maxScannedInputSize)
+    private static char DetectDelimiter(ReadOnlySpan<char> data, long maxScannedInputSize, char quote, char? escapeCharacter)
     {
         ReadOnlySpan<char> prefix = data[..(int)Math.Min(Math.Min(data.Length, DETECTION_SAMPLE_BYTES + 2), maxScannedInputSize)];
         byte[] encoded = new byte[Encoding.UTF8.GetByteCount(prefix)];
         Encoding.UTF8.GetBytes(prefix, encoded);
         int length = Math.Min(encoded.Length, DETECTION_SAMPLE_BYTES);
         bool hasMore = prefix.Length < data.Length || encoded.Length > length;
-        return DetectSampleDelimiter(encoded.AsSpan(0, length), hasMore && prefix.Length < maxScannedInputSize);
+        return DetectSampleDelimiter(
+            encoded.AsSpan(0, length),
+            hasMore && prefix.Length < maxScannedInputSize,
+            quote,
+            escapeCharacter);
     }
 
     private static void ThrowIfRowTooLarge(ReadOnlySpan<char> row, int maxRowSize)

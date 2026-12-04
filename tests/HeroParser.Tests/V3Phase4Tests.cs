@@ -451,6 +451,50 @@ public sealed class V3Phase4Tests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CsvSchemaInference_AutoDelimiterDetection_HonorsCustomQuoteAndEscapeAsync()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Custom single-quote with semicolons inside quotes must detect comma, not semicolon
+        const string quotedCsv = "'a;b;c',Age\n'x;y;z',42\n";
+        var quoteOpts = new HeroParser.SeparatedValues.Detection.CsvSchemaInferenceOptions { Quote = '\'' };
+
+        var syncResult = HeroParser.SeparatedValues.Detection.CsvSchemaInference.Infer(quotedCsv, quoteOpts);
+        using var quoteStream = new MemoryStream(Encoding.UTF8.GetBytes(quotedCsv));
+        var asyncResult = await HeroParser.SeparatedValues.Detection.CsvSchemaInference.InferAsync(quoteStream, quoteOpts, ct);
+
+        foreach (var result in new[] { syncResult, asyncResult })
+        {
+            Assert.Equal(2, result.Columns.Count);
+            Assert.Equal("a;b;c", result.Columns[0].Name);
+            Assert.Equal(HeroParser.SeparatedValues.Detection.CsvInferredType.String, result.Columns[0].InferredType);
+            Assert.Equal("Age", result.Columns[1].Name);
+            Assert.Equal(HeroParser.SeparatedValues.Detection.CsvInferredType.Integer, result.Columns[1].InferredType);
+        }
+
+        // 2. Custom single-quote + backslash escape must skip escaped quotes before counting delimiters
+        const string escapedCsv = "'a\\';b;c',Age\n'x\\';y;z',42\n";
+        var escapeOpts = new HeroParser.SeparatedValues.Detection.CsvSchemaInferenceOptions
+        {
+            Quote = '\'',
+            EscapeCharacter = '\\'
+        };
+
+        var syncEscaped = HeroParser.SeparatedValues.Detection.CsvSchemaInference.Infer(escapedCsv, escapeOpts);
+        using var escapeStream = new MemoryStream(Encoding.UTF8.GetBytes(escapedCsv));
+        var asyncEscaped = await HeroParser.SeparatedValues.Detection.CsvSchemaInference.InferAsync(escapeStream, escapeOpts, ct);
+
+        foreach (var result in new[] { syncEscaped, asyncEscaped })
+        {
+            Assert.Equal(2, result.Columns.Count);
+            Assert.Equal("a';b;c", result.Columns[0].Name);
+            Assert.Equal(HeroParser.SeparatedValues.Detection.CsvInferredType.String, result.Columns[0].InferredType);
+            Assert.Equal("Age", result.Columns[1].Name);
+            Assert.Equal(HeroParser.SeparatedValues.Detection.CsvInferredType.Integer, result.Columns[1].InferredType);
+        }
+    }
+
     private static void WritePossiblyCompressedText(string path, string content, string ext)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(content);

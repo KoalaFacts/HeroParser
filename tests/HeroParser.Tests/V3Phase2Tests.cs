@@ -383,6 +383,45 @@ public sealed class V3Phase2Tests
         Assert.Equal(42.50m, customExcelBack[0].Amount);
     }
 
+    public sealed class FixedWidthExactHeaderRecord
+    {
+        [PositionalMap(Start = 0, Length = 2, Alignment = FieldAlignment.Right, PadChar = '0')]
+        public int Id { get; set; }
+
+        [PositionalMap(Start = 2, Length = 4)]
+        public string Name { get; set; } = "";
+    }
+
+    public sealed class FixedWidthNarrowHeaderRecord
+    {
+        [PositionalMap(Start = 0, Length = 1)]
+        public int Id { get; set; }
+    }
+
+    [Fact]
+    public void FixedWidth_WriteGeneric_WithHeader_AndThrowOnOverflow_AllowsExactWidthHeaderAndRejectsOverflow()
+    {
+        FixedWidthExactHeaderRecord[] exactRecords =
+        [
+            new() { Id = 1, Name = "John" },
+            new() { Id = 12, Name = "Amy" }
+        ];
+
+        string text = FixedWidth.Write<FixedWidthExactHeaderRecord>()
+            .WithHeader()
+            .ThrowOnOverflow()
+            .ToText(exactRecords);
+
+        Assert.Equal("IdName\r\n01John\r\n12Amy \r\n", text);
+
+        var overflowEx = Assert.Throws<FixedWidthException>(() =>
+            FixedWidth.Write<FixedWidthNarrowHeaderRecord>()
+                .WithHeader()
+                .ThrowOnOverflow()
+                .ToText([new FixedWidthNarrowHeaderRecord { Id = 1 }]));
+        Assert.Equal(FixedWidthErrorCode.FieldOverflow, overflowEx.ErrorCode);
+    }
+
     public sealed class FixedWidthHeaderRecord
     {
         [PositionalMap(Start = 0, Length = 5, Alignment = FieldAlignment.Right, PadChar = '0')]

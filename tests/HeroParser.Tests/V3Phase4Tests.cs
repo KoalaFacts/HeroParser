@@ -394,6 +394,63 @@ public sealed class V3Phase4Tests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task CsvToHtbConverter_InferSchema_CustomQuoteAndEscape_MatchesSyncAndAsyncAsync()
+    {
+        var ct = TestContext.Current.CancellationToken;
+
+        // 1. Custom single-quote without escape (example from Codex review: 'First,Last',Age\nAlice,42\n)
+        const string quotedHeaderCsv = "'First,Last',Age\nAlice,42\n'Bob, Jr.',7\n";
+        var quoteOptions = new CsvToHtbOptions { Quote = '\'' };
+
+        using var syncQuoteHtb = new MemoryStream();
+        CsvToHtbConverter.Convert(quotedHeaderCsv, syncQuoteHtb, quoteOptions);
+
+        using var asyncQuoteCsv = new MemoryStream(Encoding.UTF8.GetBytes(quotedHeaderCsv));
+        using var asyncQuoteHtb = new MemoryStream();
+        await CsvToHtbConverter.ConvertAsync(asyncQuoteCsv, asyncQuoteHtb, quoteOptions, ct);
+
+        foreach (MemoryStream htb in new[] { syncQuoteHtb, asyncQuoteHtb })
+        {
+            htb.Position = 0;
+            using var reader = HtbApi.CreateDataReader(htb);
+            Assert.Equal(2, reader.FieldCount);
+            Assert.Equal("First,Last", reader.GetName(0));
+            Assert.Equal("Age", reader.GetName(1));
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal("Alice", reader.GetString(0));
+            Assert.Equal(42, reader.GetInt32(1));
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal("Bob, Jr.", reader.GetString(0));
+            Assert.Equal(7, reader.GetInt32(1));
+            Assert.False(await reader.ReadAsync(ct));
+        }
+
+        // 2. Custom single-quote AND backslash escape
+        const string escapedCsv = "'First,Last',Age\n'O\\'Brien, Alice',42\n";
+        var escapeOptions = new CsvToHtbOptions { Quote = '\'', EscapeCharacter = '\\' };
+
+        using var syncEscapeHtb = new MemoryStream();
+        CsvToHtbConverter.Convert(escapedCsv, syncEscapeHtb, escapeOptions);
+
+        using var asyncEscapeCsv = new MemoryStream(Encoding.UTF8.GetBytes(escapedCsv));
+        using var asyncEscapeHtb = new MemoryStream();
+        await CsvToHtbConverter.ConvertAsync(asyncEscapeCsv, asyncEscapeHtb, escapeOptions, ct);
+
+        foreach (MemoryStream htb in new[] { syncEscapeHtb, asyncEscapeHtb })
+        {
+            htb.Position = 0;
+            using var reader = HtbApi.CreateDataReader(htb);
+            Assert.Equal(2, reader.FieldCount);
+            Assert.Equal("First,Last", reader.GetName(0));
+            Assert.Equal("Age", reader.GetName(1));
+            Assert.True(await reader.ReadAsync(ct));
+            Assert.Equal("O'Brien, Alice", reader.GetString(0));
+            Assert.Equal(42, reader.GetInt32(1));
+            Assert.False(await reader.ReadAsync(ct));
+        }
+    }
+
     private static void WritePossiblyCompressedText(string path, string content, string ext)
     {
         byte[] bytes = Encoding.UTF8.GetBytes(content);

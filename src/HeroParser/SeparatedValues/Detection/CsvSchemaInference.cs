@@ -92,14 +92,18 @@ public static class CsvSchemaInference
                 input = new Utf16ToUtf8ReadStream(input, detected.Encoding!);
 
             await using var ownedInput = input;
-            await using var reader = Csv.Read()
+            var builder = Csv.Read()
                 .WithDelimiter(delimiter)
+                .WithQuote(options.Quote)
                 .WithMaxColumns(options.MaxColumnCount)
                 .WithMaxRows(int.MaxValue)
                 .WithMaxRowSize(options.MaxRowSize)
-                .AllowNewlinesInQuotes()
-                .TrackSourceLineNumbers()
-                .FromStreamAsync(ownedInput, leaveOpen: true);
+                .TrackSourceLineNumbers();
+            if (options.AllowNewlinesInsideQuotes)
+                builder = builder.AllowNewlinesInQuotes();
+            if (options.EscapeCharacter is { } escapeCharacter)
+                builder = builder.WithEscapeCharacter(escapeCharacter);
+            await using var reader = builder.FromStreamAsync(ownedInput, leaveOpen: true);
 
             return await InferRowsAsync(reader, boundedInput, options, cancellationToken).ConfigureAwait(false);
         }
@@ -136,10 +140,12 @@ public static class CsvSchemaInference
         var header = reader.Current;
         var headers = new string[header.ColumnCount];
         var candidates = new CsvColumnTypeTracker[header.ColumnCount];
+        byte quoteByte = (byte)options.Quote;
+        byte? escapeByte = options.EscapeCharacter is char esc ? (byte)esc : null;
         int embeddedLines = 0;
         for (int i = 0; i < headers.Length; i++)
         {
-            headers[i] = header[i].UnquoteToString();
+            headers[i] = header[i].UnquoteToString(quoteByte, escapeByte);
             embeddedLines += CountNewlines(headers[i].AsSpan());
             candidates[i] = new CsvColumnTypeTracker(options.DistinguishTemporalTypes, options.RequireLosslessNumericFormatting);
         }
@@ -182,12 +188,12 @@ public static class CsvSchemaInference
             embeddedLines = 0;
             for (int i = 0; i < Math.Min(headers.Length, row.ColumnCount); i++)
             {
-                string value = row[i].UnquoteToString();
+                string value = row[i].UnquoteToString(quoteByte, escapeByte);
                 candidates[i].Observe(value);
                 embeddedLines += CountNewlines(value.AsSpan());
             }
             for (int i = headers.Length; i < row.ColumnCount; i++)
-                embeddedLines += CountNewlines(row.GetString(i).AsSpan());
+                embeddedLines += CountNewlines(row[i].UnquoteToString(quoteByte, escapeByte).AsSpan());
             for (int i = row.ColumnCount; i < headers.Length; i++)
                 candidates[i].Observe("");
 
@@ -279,10 +285,12 @@ public static class CsvSchemaInference
         var readOptions = new Core.CsvReadOptions
         {
             Delimiter = delimiter,
+            Quote = options.Quote,
+            EscapeCharacter = options.EscapeCharacter,
             MaxColumnCount = options.MaxColumnCount,
             MaxRowCount = int.MaxValue,
             MaxRowSize = options.MaxRowSize,
-            AllowNewlinesInsideQuotes = true,
+            AllowNewlinesInsideQuotes = options.AllowNewlinesInsideQuotes,
             TrackSourceLineNumbers = true
         };
         readOptions.Validate();
@@ -303,13 +311,13 @@ public static class CsvSchemaInference
             throw CsvException.InputSizeLimitExceeded(options.MaxScannedInputSize, isUtf8: false);
         }
         catch (CsvException ex) when (budgetTruncated && ex.ErrorCode == CsvErrorCode.TooManyColumns &&
-            !HasUnquotedLineEnding(csv, reader.RemainingInputLength) &&
+            !HasUnquotedLineEnding(csv, reader.RemainingInputLength, options.Quote, options.EscapeCharacter) &&
             reader.RemainingInputLength > options.MaxRowSize)
         {
             throw CsvException.RowSizeLimitExceeded(options.MaxRowSize, isUtf8: false);
         }
         catch (CsvException ex) when (budgetTruncated && ex.ErrorCode == CsvErrorCode.TooManyColumns &&
-            !HasUnquotedLineEnding(csv, reader.RemainingInputLength))
+            !HasUnquotedLineEnding(csv, reader.RemainingInputLength, options.Quote, options.EscapeCharacter))
         {
             throw CsvException.InputSizeLimitExceeded(options.MaxScannedInputSize, isUtf8: false);
         }
@@ -326,7 +334,7 @@ public static class CsvSchemaInference
         int columnCount = headerRow.ColumnCount;
         var headers = new string[columnCount];
         for (int i = 0; i < columnCount; i++)
-            headers[i] = headerRow[i].UnquoteToString();
+            headers[i] = headerRow[i].UnquoteToString(options.Quote, options.EscapeCharacter);
 
         // Track type candidates per column
         var candidates = new CsvColumnTypeTracker[columnCount];
@@ -360,7 +368,7 @@ public static class CsvSchemaInference
 
                 for (int i = 0; i < Math.Min(columnCount, row.ColumnCount); i++)
                 {
-                    var value = row[i].UnquoteToString();
+                    var value = row[i].UnquoteToString(options.Quote, options.EscapeCharacter);
                     candidates[i].Observe(value);
                 }
 
@@ -384,13 +392,13 @@ public static class CsvSchemaInference
             }
         }
         catch (CsvException ex) when (budgetTruncated && ex.ErrorCode == CsvErrorCode.TooManyColumns &&
-            !HasUnquotedLineEnding(csv, reader.RemainingInputLength) &&
+            !HasUnquotedLineEnding(csv, reader.RemainingInputLength, options.Quote, options.EscapeCharacter) &&
             reader.RemainingInputLength > options.MaxRowSize)
         {
             throw CsvException.RowSizeLimitExceeded(options.MaxRowSize, isUtf8: false);
         }
         catch (CsvException ex) when (budgetTruncated && ex.ErrorCode == CsvErrorCode.TooManyColumns &&
-            !HasUnquotedLineEnding(csv, reader.RemainingInputLength))
+            !HasUnquotedLineEnding(csv, reader.RemainingInputLength, options.Quote, options.EscapeCharacter))
         {
             throw CsvException.InputSizeLimitExceeded(options.MaxScannedInputSize, isUtf8: false);
         }
@@ -446,15 +454,19 @@ public static class CsvSchemaInference
             throw CsvException.InputSizeLimitExceeded(maxScannedInputSize, isUtf8: false);
     }
 
-    private static bool HasUnquotedLineEnding(ReadOnlySpan<char> csv, int remainingInputLength)
+    private static bool HasUnquotedLineEnding(ReadOnlySpan<char> csv, int remainingInputLength, char quote, char? escape)
     {
         ReadOnlySpan<char> row = csv[^remainingInputLength..];
         bool inQuotes = false;
         for (int i = 0; i < row.Length; i++)
         {
-            if (row[i] == '"')
+            if (escape.HasValue && row[i] == escape.Value && i + 1 < row.Length)
             {
-                if (inQuotes && i + 1 < row.Length && row[i + 1] == '"')
+                i++;
+            }
+            else if (row[i] == quote)
+            {
+                if (inQuotes && i + 1 < row.Length && row[i + 1] == quote)
                     i++;
                 else
                     inQuotes = !inQuotes;

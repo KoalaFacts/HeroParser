@@ -1,8 +1,6 @@
 using System.Buffers;
 using System.Globalization;
-using System.Numerics;
 using System.Runtime.CompilerServices;
-using HeroParser.Internal;
 
 namespace HeroParser.FixedWidths.Writing;
 
@@ -18,6 +16,7 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
     private readonly ArrayPool<char> charPool;
     private readonly TextWriter writer;
     private readonly FixedWidthWriteOptions options;
+    private readonly FixedWidthFieldFormatter formatter;
     private readonly bool leaveOpen;
 
     // Cached options for hot path access
@@ -27,13 +26,7 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
     private readonly CultureInfo culture;
     private readonly string nullValue;
     private readonly string? dateTimeFormat;
-    private readonly string? timeSpanFormat;
     private readonly string? numberFormat;
-    private readonly OverflowBehavior overflowBehavior;
-#if NET6_0_OR_GREATER
-    private readonly string? dateOnlyFormat;
-    private readonly string? timeOnlyFormat;
-#endif
 
     // DoS protection
     private readonly long? maxOutputSize;
@@ -61,6 +54,7 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
         this.options = options ?? FixedWidthWriteOptions.Default;
         this.options.Validate();
         this.leaveOpen = leaveOpen;
+        formatter = new FixedWidthFieldFormatter(this.options);
 
         // Cache frequently accessed options
         defaultPadChar = this.options.DefaultPadChar;
@@ -69,13 +63,7 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
         culture = this.options.Culture;
         nullValue = this.options.NullValue;
         dateTimeFormat = this.options.DateTimeFormat;
-        timeSpanFormat = this.options.TimeSpanFormat;
         numberFormat = this.options.NumberFormat;
-        overflowBehavior = this.options.OverflowBehavior;
-#if NET6_0_OR_GREATER
-        dateOnlyFormat = this.options.DateOnlyFormat;
-        timeOnlyFormat = this.options.TimeOnlyFormat;
-#endif
 
         // DoS protection
         maxOutputSize = this.options.MaxOutputSize;
@@ -299,68 +287,8 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
     private void WriteFieldValue(ReadOnlySpan<char> value, int width, FieldAlignment alignment, char padChar)
     {
         EnsureCapacity(width);
-
-        if (value.Length >= width)
-        {
-            // Value is exactly the right size or needs truncation
-            if (value.Length > width && overflowBehavior == OverflowBehavior.Throw)
-            {
-                throw new FixedWidthException(
-                    FixedWidthErrorCode.FieldOverflow,
-                    $"Field value length {value.Length} exceeds width {width}");
-            }
-
-            // Truncate based on alignment
-            if (alignment == FieldAlignment.Right)
-            {
-                // Right-aligned: take rightmost characters
-                value[(value.Length - width)..].CopyTo(buffer.AsSpan(bufferPosition));
-            }
-            else
-            {
-                // Left-aligned: take leftmost characters
-                value[..width].CopyTo(buffer.AsSpan(bufferPosition));
-            }
-            bufferPosition += width;
-        }
-        else
-        {
-            // Value needs padding
-            int paddingNeeded = width - value.Length;
-
-            switch (alignment)
-            {
-                case FieldAlignment.Right:
-                    // Pad on the left
-                    buffer.AsSpan(bufferPosition, paddingNeeded).Fill(padChar);
-                    bufferPosition += paddingNeeded;
-                    value.CopyTo(buffer.AsSpan(bufferPosition));
-                    bufferPosition += value.Length;
-                    break;
-
-                case FieldAlignment.Center:
-                    // Pad on both sides
-                    int leftPad = paddingNeeded / 2;
-                    int rightPad = paddingNeeded - leftPad;
-                    buffer.AsSpan(bufferPosition, leftPad).Fill(padChar);
-                    bufferPosition += leftPad;
-                    value.CopyTo(buffer.AsSpan(bufferPosition));
-                    bufferPosition += value.Length;
-                    buffer.AsSpan(bufferPosition, rightPad).Fill(padChar);
-                    bufferPosition += rightPad;
-                    break;
-
-                case FieldAlignment.Left:
-                case FieldAlignment.None:
-                default:
-                    // Pad on the right
-                    value.CopyTo(buffer.AsSpan(bufferPosition));
-                    bufferPosition += value.Length;
-                    buffer.AsSpan(bufferPosition, paddingNeeded).Fill(padChar);
-                    bufferPosition += paddingNeeded;
-                    break;
-            }
-        }
+        formatter.WriteAligned(buffer.AsSpan(bufferPosition, width), value, alignment, padChar);
+        bufferPosition += width;
     }
 
     private void WriteFormattedValue(object? value, int width, FieldAlignment alignment, char padChar, string? format)
@@ -371,157 +299,19 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
             return;
         }
 
-        // Direct type handling for common types
-        switch (value)
+        Span<char> stackBuffer = stackalloc char[MAX_STACK_ALLOC_SIZE];
+        if (formatter.TryFormatValue(value, stackBuffer, format, out int charsWritten))
         {
-            case string s:
-                WriteFieldValue(s.AsSpan(), width, alignment, padChar);
-                return;
-
-            case int i:
-                WriteSpanFormattableDirectly(i, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case long l:
-                WriteSpanFormattableDirectly(l, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case double d:
-                WriteSpanFormattableDirectly(d, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case decimal dec:
-                WriteSpanFormattableDirectly(dec, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case bool b:
-                WriteFieldValue(b ? "True".AsSpan() : "False".AsSpan(), width, alignment, padChar);
-                return;
-
-            case DateTime dt:
-                WriteSpanFormattableDirectly(dt, width, alignment, padChar, format ?? dateTimeFormat);
-                return;
-
-            case DateTimeOffset dto:
-                WriteSpanFormattableDirectly(dto, width, alignment, padChar, format ?? dateTimeFormat);
-                return;
-
-#if NET6_0_OR_GREATER
-            case DateOnly dateOnly:
-                WriteSpanFormattableDirectly(dateOnly, width, alignment, padChar, format ?? dateOnlyFormat);
-                return;
-
-            case TimeOnly timeOnly:
-                WriteSpanFormattableDirectly(timeOnly, width, alignment, padChar, format ?? timeOnlyFormat);
-                return;
-#endif
-
-            case float f:
-                WriteSpanFormattableDirectly(f, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case byte by:
-                WriteSpanFormattableDirectly(by, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case short sh:
-                WriteSpanFormattableDirectly(sh, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case uint ui:
-                WriteSpanFormattableDirectly(ui, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case ulong ul:
-                WriteSpanFormattableDirectly(ul, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case ushort ush:
-                WriteSpanFormattableDirectly(ush, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case sbyte sb:
-                WriteSpanFormattableDirectly(sb, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case TimeSpan ts:
-                WriteSpanFormattableDirectly(ts, width, alignment, padChar, format ?? timeSpanFormat);
-                return;
-
-            case char ch:
-                {
-                    Span<char> chBuf = [ch];
-                    WriteFieldValue(chBuf, width, alignment, padChar);
-                }
-                return;
-
-            case Half half:
-                WriteSpanFormattableDirectly(half, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case Int128 i128:
-                WriteSpanFormattableDirectly(i128, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case UInt128 u128:
-                WriteSpanFormattableDirectly(u128, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case BigInteger bi:
-                WriteSpanFormattableDirectly(bi, width, alignment, padChar, format ?? numberFormat);
-                return;
-
-            case Uri uri:
-                WriteFieldValue(uri.OriginalString.AsSpan(), width, alignment, padChar);
-                return;
-
-            case byte[] bytes:
-                WriteFieldValue((bytes.Length == 0 ? Utf8SpanParser.EMPTY_BASE64_TOKEN : Convert.ToBase64String(bytes)).AsSpan(), width, alignment, padChar);
-                return;
-
-            case Guid g:
-                WriteSpanFormattableDirectly(g, width, alignment, padChar, format);
-                return;
-
-            default:
-                break;
-        }
-
-        // Fallback for other ISpanFormattable types
-        if (value is ISpanFormattable spanFormattable)
-        {
-            WriteSpanFormattable(spanFormattable, width, alignment, padChar, format);
+            WriteFieldValue(stackBuffer[..charsWritten], width, alignment, padChar);
             return;
         }
 
-        // Final fallback for IFormattable
-        if (value is IFormattable formattable)
-        {
-            WriteFieldValue(formattable.ToString(format, culture).AsSpan(), width, alignment, padChar);
-            return;
-        }
-
-        // Last resort: ToString()
-        WriteFieldValue((value.ToString() ?? string.Empty).AsSpan(), width, alignment, padChar);
+        WriteFieldValue(formatter.FormatValueToString(value, format).AsSpan(), width, alignment, padChar);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteSpanFormattableDirectly<T>(T value, int width, FieldAlignment alignment, char padChar, string? format)
         where T : ISpanFormattable
-    {
-        Span<char> stackBuffer = stackalloc char[MAX_STACK_ALLOC_SIZE];
-
-        if (value.TryFormat(stackBuffer, out int charsWritten, format, culture))
-        {
-            WriteFieldValue(stackBuffer[..charsWritten], width, alignment, padChar);
-        }
-        else
-        {
-            WriteFieldValue(value.ToString(format, culture).AsSpan(), width, alignment, padChar);
-        }
-    }
-
-    private void WriteSpanFormattable(ISpanFormattable value, int width, FieldAlignment alignment, char padChar, string? format)
     {
         Span<char> stackBuffer = stackalloc char[MAX_STACK_ALLOC_SIZE];
 

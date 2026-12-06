@@ -326,72 +326,70 @@ internal sealed class JsonlDataReaderExporter
         JsonEncodedText[] columnNames = EncodeColumnNames(reader, fieldCount, options);
         byte[] newlineBytes = Encoding.UTF8.GetBytes(options.NewLine);
         var bufferWriter = new ArrayBufferWriter<byte>();
-        var writer = new Utf8JsonWriter(bufferWriter, new JsonWriterOptions
+        using var writer = new Utf8JsonWriter(bufferWriter, new JsonWriterOptions
         {
             Indented = false,
             SkipValidation = false,
             Encoder = options.SerializerOptions?.Encoder
         });
-        await using (writer.ConfigureAwait(false))
+
+        bool useAsyncFieldValues = DataReaderColumnPlan.HasAsyncFieldValueOverride(reader);
+        DataReaderColumnPlan plan = default;
+        long recordsWritten = 0;
+        long recordIndex = 0;
+        long bytesWritten = 0;
+        bool needsTrailingNewline = false;
+
+        if (hasRow)
         {
-            bool useAsyncFieldValues = DataReaderColumnPlan.HasAsyncFieldValueOverride(reader);
-            DataReaderColumnPlan plan = default;
-            long recordsWritten = 0;
-            long recordIndex = 0;
-            long bytesWritten = 0;
-            bool needsTrailingNewline = false;
-
-            if (hasRow)
+            do
             {
-                do
+                if (!plan.IsInitialized)
+                    plan = new DataReaderColumnPlan(reader);
+
+                EnforceMaxRows(options, recordsWritten);
+
+                bool serialized = false;
+                try
                 {
-                    if (!plan.IsInitialized)
-                        plan = new DataReaderColumnPlan(reader);
-
-                    EnforceMaxRows(options, recordsWritten);
-
-                    bool serialized = false;
-                    try
-                    {
-                        if (useAsyncFieldValues)
-                            await WriteRecordAsync(reader, fieldCount, columnNames, plan, writer, bufferWriter, cancellationToken).ConfigureAwait(false);
-                        else
-                            WriteRecord(reader, fieldCount, columnNames, plan, writer, bufferWriter);
-                        serialized = true;
-                    }
-                    catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
-                    {
-                        HandleSerializeFailure(options, recordIndex, reader.GetType(), ex, writer, bufferWriter);
-                    }
-
-                    recordIndex++;
-                    if (serialized)
-                    {
-                        int sepLen = needsTrailingNewline ? newlineBytes.Length : 0;
-                        ReadOnlyMemory<byte> payload = bufferWriter.WrittenMemory;
-                        long projectedBytes = bytesWritten + sepLen + payload.Length;
-                        EnforceMaxOutputSize(options, projectedBytes);
-
-                        if (needsTrailingNewline)
-                            await stream.WriteAsync(newlineBytes.AsMemory(), cancellationToken).ConfigureAwait(false);
-                        await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
-
-                        bytesWritten = projectedBytes;
-                        recordsWritten++;
-                        needsTrailingNewline = true;
-                    }
+                    if (useAsyncFieldValues)
+                        await WriteRecordAsync(reader, fieldCount, columnNames, plan, writer, bufferWriter, cancellationToken).ConfigureAwait(false);
+                    else
+                        WriteRecord(reader, fieldCount, columnNames, plan, writer, bufferWriter);
+                    serialized = true;
                 }
-                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
-            }
+                catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
+                {
+                    HandleSerializeFailure(options, recordIndex, reader.GetType(), ex, writer, bufferWriter);
+                }
 
-            if (options.WriteFinalNewline && needsTrailingNewline)
-            {
-                EnforceMaxOutputSize(options, bytesWritten + newlineBytes.Length);
-                await stream.WriteAsync(newlineBytes.AsMemory(), cancellationToken).ConfigureAwait(false);
-            }
+                recordIndex++;
+                if (serialized)
+                {
+                    int sepLen = needsTrailingNewline ? newlineBytes.Length : 0;
+                    ReadOnlyMemory<byte> payload = bufferWriter.WrittenMemory;
+                    long projectedBytes = bytesWritten + sepLen + payload.Length;
+                    EnforceMaxOutputSize(options, projectedBytes);
 
-            await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                    if (needsTrailingNewline)
+                        await stream.WriteAsync(newlineBytes.AsMemory(), cancellationToken).ConfigureAwait(false);
+                    await stream.WriteAsync(payload, cancellationToken).ConfigureAwait(false);
+
+                    bytesWritten = projectedBytes;
+                    recordsWritten++;
+                    needsTrailingNewline = true;
+                }
+            }
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false));
         }
+
+        if (options.WriteFinalNewline && needsTrailingNewline)
+        {
+            EnforceMaxOutputSize(options, bytesWritten + newlineBytes.Length);
+            await stream.WriteAsync(newlineBytes.AsMemory(), cancellationToken).ConfigureAwait(false);
+        }
+
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     internal async ValueTask WriteToFileAsync(

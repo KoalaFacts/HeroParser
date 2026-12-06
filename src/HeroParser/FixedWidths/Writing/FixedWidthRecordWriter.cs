@@ -1,8 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
-using System.Numerics;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using HeroParser.FixedWidths.Records.Binding;
 using HeroParser.Internal;
 using HeroParser.Validation;
@@ -17,6 +15,7 @@ public sealed class FixedWidthRecordWriter<T>
 {
     private readonly FieldDefinition[] fields;
     private readonly FixedWidthWriteOptions options;
+    private readonly FixedWidthFieldFormatter formatter;
     private readonly IFixedWidthSourceWriter<T>? directWriter;
 
     /// <summary>
@@ -28,6 +27,7 @@ public sealed class FixedWidthRecordWriter<T>
     public FixedWidthRecordWriter(FixedWidthWriteOptions options)
     {
         this.options = options;
+        formatter = new FixedWidthFieldFormatter(options);
         fields = BuildFieldDefinitions();
 
         if (FixedWidthRecordWriterFactory.TryGetDirectWriter<T>(out var dw))
@@ -47,6 +47,7 @@ public sealed class FixedWidthRecordWriter<T>
     private FixedWidthRecordWriter(FixedWidthWriteOptions options, IReadOnlyList<WriterTemplate> templates)
     {
         this.options = options;
+        formatter = new FixedWidthFieldFormatter(options);
         fields = InstantiateFieldDefinitions(templates);
 
         if (FixedWidthRecordWriterFactory.TryGetDirectWriter<T>(out var dw))
@@ -262,7 +263,7 @@ public sealed class FixedWidthRecordWriter<T>
                 var field = fields[i];
                 var fieldSpan = recordSpan.Slice(field.Start, field.Length);
                 fieldSpan.Fill(field.PadChar);
-                WriteAligned(fieldSpan, field.Name.AsSpan(), field.Alignment, field.PadChar);
+                formatter.WriteAligned(fieldSpan, field.Name.AsSpan(), field.Alignment, field.PadChar);
             }
 
             writer.WriteField(recordSpan, RecordLength);
@@ -361,234 +362,22 @@ public sealed class FixedWidthRecordWriter<T>
         if (value is null)
         {
             var nullText = options.NullValue.AsSpan();
-            WriteAligned(fieldSpan, nullText, field.Alignment, field.PadChar);
+            formatter.WriteAligned(fieldSpan, nullText, field.Alignment, field.PadChar);
             return;
         }
 
         // Format the value
         Span<char> formatted = stackalloc char[256];
 
-        if (!TryFormatValue(value, formatted, field.Format, out int charsWritten))
+        if (!formatter.TryFormatValue(value, formatted, field.Format, out int charsWritten))
         {
             // Fallback to string allocation
-            var str = FormatValueToString(value, field.Format);
-            WriteAligned(fieldSpan, str.AsSpan(), field.Alignment, field.PadChar);
+            var str = formatter.FormatValueToString(value, field.Format);
+            formatter.WriteAligned(fieldSpan, str.AsSpan(), field.Alignment, field.PadChar);
             return;
         }
 
-        WriteAligned(fieldSpan, formatted[..charsWritten], field.Alignment, field.PadChar);
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void WriteAligned(Span<char> fieldSpan, ReadOnlySpan<char> value, FieldAlignment alignment, char padChar)
-    {
-        int width = fieldSpan.Length;
-
-        if (value.Length >= width)
-        {
-            // Truncate based on overflow behavior
-            if (value.Length > width && options.OverflowBehavior == OverflowBehavior.Throw)
-            {
-                throw new FixedWidthException(
-                    FixedWidthErrorCode.FieldOverflow,
-                    $"Field value length {value.Length} exceeds width {width}");
-            }
-
-            // Truncate from appropriate end based on alignment
-            if (alignment == FieldAlignment.Right)
-            {
-                value[(value.Length - width)..].CopyTo(fieldSpan);
-            }
-            else
-            {
-                value[..width].CopyTo(fieldSpan);
-            }
-            return;
-        }
-
-        // Pad based on alignment
-        int paddingNeeded = width - value.Length;
-
-        switch (alignment)
-        {
-            case FieldAlignment.Right:
-                fieldSpan[..paddingNeeded].Fill(padChar);
-                value.CopyTo(fieldSpan[paddingNeeded..]);
-                break;
-
-            case FieldAlignment.Center:
-                int leftPad = paddingNeeded / 2;
-                fieldSpan[..leftPad].Fill(padChar);
-                value.CopyTo(fieldSpan[leftPad..]);
-                fieldSpan[(leftPad + value.Length)..].Fill(padChar);
-                break;
-
-            case FieldAlignment.Left:
-            case FieldAlignment.None:
-            default:
-                value.CopyTo(fieldSpan);
-                fieldSpan[value.Length..].Fill(padChar);
-                break;
-        }
-    }
-
-    private bool TryFormatValue(object value, Span<char> destination, string? format, out int charsWritten)
-    {
-        var culture = options.Culture;
-
-        switch (value)
-        {
-            case string s:
-                if (s.Length <= destination.Length)
-                {
-                    s.AsSpan().CopyTo(destination);
-                    charsWritten = s.Length;
-                    return true;
-                }
-                charsWritten = 0;
-                return false;
-
-            case int i:
-                return i.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case long l:
-                return l.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case double d:
-                return d.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case decimal dec:
-                return dec.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case bool b:
-                var boolStr = b ? "True" : "False";
-                if (boolStr.Length <= destination.Length)
-                {
-                    boolStr.AsSpan().CopyTo(destination);
-                    charsWritten = boolStr.Length;
-                    return true;
-                }
-                charsWritten = 0;
-                return false;
-
-            case DateTime dt:
-                return dt.TryFormat(destination, out charsWritten, format ?? options.DateTimeFormat, culture);
-
-            case DateTimeOffset dto:
-                return dto.TryFormat(destination, out charsWritten, format ?? options.DateTimeFormat, culture);
-
-#if NET6_0_OR_GREATER
-            case DateOnly dateOnly:
-                return dateOnly.TryFormat(destination, out charsWritten, format ?? options.DateOnlyFormat, culture);
-
-            case TimeOnly timeOnly:
-                return timeOnly.TryFormat(destination, out charsWritten, format ?? options.TimeOnlyFormat, culture);
-#endif
-
-            case float f:
-                return f.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case byte by:
-                return by.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case short sh:
-                return sh.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case uint ui:
-                return ui.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case ulong ul:
-                return ul.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case ushort ush:
-                return ush.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case sbyte sb:
-                return sb.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case TimeSpan ts:
-                return ts.TryFormat(destination, out charsWritten, format ?? options.TimeSpanFormat, culture);
-
-            case char ch:
-                if (destination.Length >= 1)
-                {
-                    destination[0] = ch;
-                    charsWritten = 1;
-                    return true;
-                }
-                charsWritten = 0;
-                return false;
-
-            case Half half:
-                return half.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case Int128 i128:
-                return i128.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case UInt128 u128:
-                return u128.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case BigInteger bi:
-                return bi.TryFormat(destination, out charsWritten, format ?? options.NumberFormat, culture);
-
-            case Uri uri:
-                {
-                    ReadOnlySpan<char> uriSpan = uri.OriginalString.AsSpan();
-                    if (uriSpan.TryCopyTo(destination))
-                    {
-                        charsWritten = uriSpan.Length;
-                        return true;
-                    }
-                    charsWritten = 0;
-                    return false;
-                }
-
-            case byte[] bytes:
-                if (bytes.Length == 0)
-                {
-                    ReadOnlySpan<char> emptyToken = Utf8SpanParser.EMPTY_BASE64_TOKEN.AsSpan();
-                    if (emptyToken.TryCopyTo(destination))
-                    {
-                        charsWritten = emptyToken.Length;
-                        return true;
-                    }
-                    charsWritten = 0;
-                    return false;
-                }
-                return Convert.TryToBase64Chars(bytes, destination, out charsWritten);
-
-            case Guid g:
-                return g.TryFormat(destination, out charsWritten, format);
-
-            case ISpanFormattable spanFormattable:
-                return spanFormattable.TryFormat(destination, out charsWritten, format, culture);
-
-            default:
-                charsWritten = 0;
-                return false;
-        }
-    }
-
-    private string FormatValueToString(object value, string? format)
-    {
-        var culture = options.Culture;
-
-        if (value is Uri uri)
-        {
-            return uri.OriginalString;
-        }
-
-        if (value is byte[] bytes)
-        {
-            return bytes.Length == 0 ? Utf8SpanParser.EMPTY_BASE64_TOKEN : Convert.ToBase64String(bytes);
-        }
-
-        if (value is IFormattable formattable)
-        {
-            return formattable.ToString(format, culture);
-        }
-
-        return value.ToString() ?? string.Empty;
+        formatter.WriteAligned(fieldSpan, formatted[..charsWritten], field.Alignment, field.PadChar);
     }
 
     [RequiresUnreferencedCode("Uses typeof(T).GetProperties; only reached via the [RequiresUnreferencedCode] constructor.")]
@@ -649,97 +438,5 @@ public sealed class FixedWidthRecordWriter<T>
 
         public object? GetValue(T record) => Getter(record);
     }
-}
-
-/// <summary>
-/// Factory for creating cached FixedWidthRecordWriter instances.
-/// </summary>
-public static partial class FixedWidthRecordWriterFactory
-{
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, Func<FixedWidthWriteOptions, object>> generatedFactories = new();
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(Type, FixedWidthWriteOptions), object> reflectionCache = new();
-
-    static FixedWidthRecordWriterFactory()
-    {
-        RegisterGeneratedWriters(generatedFactories);
-    }
-
-    /// <summary>
-    /// Creates a new record writer for the specified type and options.
-    /// Prefers generated writers when available, falling back to reflection-based writers.
-    /// </summary>
-    /// <remarks>
-    /// Under Native AOT or aggressive trimming, callers are expected to decorate <typeparamref name="T"/>
-    /// with <c>[GenerateBinder]</c> so the registry fast-path is hit. The reflection fallback below exists
-    /// for the non-AOT runtime case and will throw at construction time if trimming has removed the
-    /// required members. The IL2026/IL3050 warnings are suppressed here to avoid noise at every call site
-    /// of <see cref="FixedWidth"/>.WriteToText / ToFile / ToStream — those facades work correctly for any
-    /// type decorated with <c>[GenerateBinder]</c>.
-    /// </remarks>
-    [UnconditionalSuppressMessage(
-        "Trimming",
-        "IL2026:Members attributed with RequiresUnreferencedCode may break when trimming",
-        Justification = "Reflection fallback only runs when no [GenerateBinder] is registered for T. Users under AOT are expected to decorate T.")]
-    [UnconditionalSuppressMessage(
-        "AOT",
-        "IL3050:Calling members annotated with 'RequiresDynamicCodeAttribute' may break functionality when AOT compiling.",
-        Justification = "Reflection fallback only runs when no [GenerateBinder] is registered for T. Users under AOT are expected to decorate T.")]
-    public static FixedWidthRecordWriter<T> GetWriter<T>(FixedWidthWriteOptions options)
-    {
-        // Try generated writer first (not cached - each call creates new instance with options)
-        if (generatedFactories.TryGetValue(typeof(T), out var factory))
-        {
-            return (FixedWidthRecordWriter<T>)factory(options);
-        }
-
-        // Fall back to reflection-based writer (cached)
-        var key = (typeof(T), options);
-        return (FixedWidthRecordWriter<T>)reflectionCache.GetOrAdd(key, _ => new FixedWidthRecordWriter<T>(options));
-    }
-
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, object> directWriters = new();
-
-    /// <summary>
-    /// Registers a strongly-typed direct source writer.
-    /// </summary>
-    public static void RegisterDirectWriter<T>(IFixedWidthSourceWriter<T> directWriter) where T : new()
-    {
-        ArgumentNullException.ThrowIfNull(directWriter);
-        directWriters[typeof(T)] = directWriter;
-    }
-
-    /// <summary>
-    /// Tries to get a registered direct source writer.
-    /// </summary>
-    public static bool TryGetDirectWriter<T>([NotNullWhen(true)] out IFixedWidthSourceWriter<T>? directWriter)
-    {
-        if (directWriters.TryGetValue(typeof(T), out var obj))
-        {
-            directWriter = (IFixedWidthSourceWriter<T>)obj;
-            return true;
-        }
-
-        directWriter = null;
-        return false;
-    }
-
-    /// <summary>
-    /// Allows generated writers in referencing assemblies to register themselves at module load.
-    /// </summary>
-    /// <param name="type">The record type the writer handles.</param>
-    /// <param name="factory">Factory for creating the writer with options.</param>
-    public static void RegisterGeneratedWriter(Type type, Func<FixedWidthWriteOptions, object> factory)
-    {
-        ArgumentNullException.ThrowIfNull(type);
-        ArgumentNullException.ThrowIfNull(factory);
-
-        generatedFactories[type] = factory;
-    }
-
-    /// <summary>
-    /// Populated by the source generator; becomes a no-op when no generators run.
-    /// </summary>
-    /// <param name="factories">Cache to register writer factories into.</param>
-    static partial void RegisterGeneratedWriters(System.Collections.Concurrent.ConcurrentDictionary<Type, Func<FixedWidthWriteOptions, object>> factories);
 }
 

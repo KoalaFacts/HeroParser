@@ -1,10 +1,8 @@
 using System.Buffers;
 using System.Globalization;
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Text;
 using HeroParser.FixedWidths.Writing;
-using HeroParser.Internal;
 
 namespace HeroParser.FixedWidths.Streaming;
 
@@ -25,6 +23,7 @@ public sealed class FixedWidthAsyncStreamWriter : IAsyncDisposable
 {
     private readonly Stream stream;
     private readonly FixedWidthWriteOptions options;
+    private readonly FixedWidthFieldFormatter formatter;
     private readonly bool leaveOpen;
     private readonly Encoding encoding;
 
@@ -34,14 +33,6 @@ public sealed class FixedWidthAsyncStreamWriter : IAsyncDisposable
     private readonly ReadOnlyMemory<char> newLineMemory;
     private readonly CultureInfo culture;
     private readonly string nullValue;
-    private readonly string? dateTimeFormat;
-    private readonly string? timeSpanFormat;
-    private readonly string? numberFormat;
-    private readonly OverflowBehavior overflowBehavior;
-#if NET6_0_OR_GREATER
-    private readonly string? dateOnlyFormat;
-    private readonly string? timeOnlyFormat;
-#endif
 
     // DoS protection
     private readonly long? maxOutputSize;
@@ -77,6 +68,7 @@ public sealed class FixedWidthAsyncStreamWriter : IAsyncDisposable
         this.options.Validate();
         this.encoding = encoding ?? Encoding.UTF8;
         this.leaveOpen = leaveOpen;
+        formatter = new FixedWidthFieldFormatter(this.options);
 
         // Cache frequently accessed options to avoid property access overhead in hot paths
         defaultPadChar = this.options.DefaultPadChar;
@@ -84,14 +76,6 @@ public sealed class FixedWidthAsyncStreamWriter : IAsyncDisposable
         newLineMemory = this.options.NewLine.AsMemory();
         culture = this.options.Culture;
         nullValue = this.options.NullValue;
-        dateTimeFormat = this.options.DateTimeFormat;
-        timeSpanFormat = this.options.TimeSpanFormat;
-        numberFormat = this.options.NumberFormat;
-        overflowBehavior = this.options.OverflowBehavior;
-#if NET6_0_OR_GREATER
-        dateOnlyFormat = this.options.DateOnlyFormat;
-        timeOnlyFormat = this.options.TimeOnlyFormat;
-#endif
 
         // DoS protection
         maxOutputSize = this.options.MaxOutputSize;
@@ -251,124 +235,14 @@ public sealed class FixedWidthAsyncStreamWriter : IAsyncDisposable
     private async ValueTask WriteFieldValueAsync(ReadOnlyMemory<char> value, int width, FieldAlignment alignment, char padChar, CancellationToken cancellationToken)
     {
         await EnsureCapacityAsync(width, cancellationToken).ConfigureAwait(false);
-
-        var valueSpan = value.Span;
-        var bufferSpan = charBuffer.AsSpan(charBufferPosition);
-
-        if (valueSpan.Length >= width)
-        {
-            // Value is exactly the right size or needs truncation
-            if (valueSpan.Length > width && overflowBehavior == OverflowBehavior.Throw)
-            {
-                throw new FixedWidthException(
-                    FixedWidthErrorCode.FieldOverflow,
-                    $"Field value length {valueSpan.Length} exceeds width {width}");
-            }
-
-            // Truncate based on alignment
-            if (alignment == FieldAlignment.Right)
-            {
-                // Right-aligned: take rightmost characters
-                valueSpan[(valueSpan.Length - width)..].CopyTo(bufferSpan);
-            }
-            else
-            {
-                // Left-aligned: take leftmost characters
-                valueSpan[..width].CopyTo(bufferSpan);
-            }
-            charBufferPosition += width;
-        }
-        else
-        {
-            // Value needs padding
-            int paddingNeeded = width - valueSpan.Length;
-
-            switch (alignment)
-            {
-                case FieldAlignment.Right:
-                    // Pad on the left
-                    bufferSpan[..paddingNeeded].Fill(padChar);
-                    charBufferPosition += paddingNeeded;
-                    valueSpan.CopyTo(charBuffer.AsSpan(charBufferPosition));
-                    charBufferPosition += valueSpan.Length;
-                    break;
-
-                case FieldAlignment.Center:
-                    // Pad on both sides
-                    int leftPad = paddingNeeded / 2;
-                    int rightPad = paddingNeeded - leftPad;
-                    bufferSpan[..leftPad].Fill(padChar);
-                    charBufferPosition += leftPad;
-                    valueSpan.CopyTo(charBuffer.AsSpan(charBufferPosition));
-                    charBufferPosition += valueSpan.Length;
-                    charBuffer.AsSpan(charBufferPosition, rightPad).Fill(padChar);
-                    charBufferPosition += rightPad;
-                    break;
-
-                case FieldAlignment.Left:
-                case FieldAlignment.None:
-                default:
-                    // Pad on the right
-                    valueSpan.CopyTo(bufferSpan);
-                    charBufferPosition += valueSpan.Length;
-                    charBuffer.AsSpan(charBufferPosition, paddingNeeded).Fill(padChar);
-                    charBufferPosition += paddingNeeded;
-                    break;
-            }
-        }
+        WriteFieldValue(value.Span, width, alignment, padChar);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteFieldValue(ReadOnlySpan<char> valueSpan, int width, FieldAlignment alignment, char padChar)
     {
-        var bufferSpan = charBuffer.AsSpan(charBufferPosition);
-        if (valueSpan.Length >= width)
-        {
-            if (valueSpan.Length > width && overflowBehavior == OverflowBehavior.Throw)
-            {
-                throw new FixedWidthException(FixedWidthErrorCode.FieldOverflow, $"Field value length {valueSpan.Length} exceeds width {width}");
-            }
-            if (alignment == FieldAlignment.Right)
-            {
-                valueSpan[(valueSpan.Length - width)..].CopyTo(bufferSpan);
-            }
-            else
-            {
-                valueSpan[..width].CopyTo(bufferSpan);
-            }
-            charBufferPosition += width;
-        }
-        else
-        {
-            int paddingNeeded = width - valueSpan.Length;
-            switch (alignment)
-            {
-                case FieldAlignment.Right:
-                    bufferSpan[..paddingNeeded].Fill(padChar);
-                    charBufferPosition += paddingNeeded;
-                    valueSpan.CopyTo(charBuffer.AsSpan(charBufferPosition));
-                    charBufferPosition += valueSpan.Length;
-                    break;
-                case FieldAlignment.Center:
-                    int leftPad = paddingNeeded / 2;
-                    int rightPad = paddingNeeded - leftPad;
-                    bufferSpan[..leftPad].Fill(padChar);
-                    charBufferPosition += leftPad;
-                    valueSpan.CopyTo(charBuffer.AsSpan(charBufferPosition));
-                    charBufferPosition += valueSpan.Length;
-                    charBuffer.AsSpan(charBufferPosition, rightPad).Fill(padChar);
-                    charBufferPosition += rightPad;
-                    break;
-                case FieldAlignment.Left:
-                case FieldAlignment.None:
-                default:
-                    valueSpan.CopyTo(bufferSpan);
-                    charBufferPosition += valueSpan.Length;
-                    charBuffer.AsSpan(charBufferPosition, paddingNeeded).Fill(padChar);
-                    charBufferPosition += paddingNeeded;
-                    break;
-            }
-        }
+        formatter.WriteAligned(charBuffer.AsSpan(charBufferPosition, width), valueSpan, alignment, padChar);
+        charBufferPosition += width;
     }
 
 #if NET6_0_OR_GREATER
@@ -376,146 +250,26 @@ public sealed class FixedWidthAsyncStreamWriter : IAsyncDisposable
 #endif
     private async ValueTask WriteFormattedValueAsync(object? value, int width, FieldAlignment alignment, char padChar, string? format, CancellationToken cancellationToken)
     {
+        await EnsureCapacityAsync(width, cancellationToken).ConfigureAwait(false);
+        WriteFormattedValueBuffered(value, width, alignment, padChar, format);
+    }
+
+    private void WriteFormattedValueBuffered(object? value, int width, FieldAlignment alignment, char padChar, string? format)
+    {
         if (value is null)
         {
-            await WriteFieldValueAsync(nullValue.AsMemory(), width, alignment, padChar, cancellationToken).ConfigureAwait(false);
+            WriteFieldValue(nullValue.AsSpan(), width, alignment, padChar);
             return;
         }
 
-        // Direct type handling for common types
-        switch (value)
+        Span<char> stackBuffer = stackalloc char[MAX_STACK_ALLOC_SIZE];
+        if (formatter.TryFormatValue(value, stackBuffer, format, out int charsWritten))
         {
-            case string s:
-                await WriteFieldValueAsync(s.AsMemory(), width, alignment, padChar, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case int i:
-                await WriteSpanFormattableAsync(i, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case long l:
-                await WriteSpanFormattableAsync(l, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case double d:
-                await WriteSpanFormattableAsync(d, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case decimal dec:
-                await WriteSpanFormattableAsync(dec, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case bool b:
-                await WriteFieldValueAsync((b ? "True" : "False").AsMemory(), width, alignment, padChar, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case DateTime dt:
-                await WriteSpanFormattableAsync(dt, width, alignment, padChar, format ?? dateTimeFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case DateTimeOffset dto:
-                await WriteSpanFormattableAsync(dto, width, alignment, padChar, format ?? dateTimeFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-#if NET6_0_OR_GREATER
-            case DateOnly dateOnly:
-                await WriteSpanFormattableAsync(dateOnly, width, alignment, padChar, format ?? dateOnlyFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case TimeOnly timeOnly:
-                await WriteSpanFormattableAsync(timeOnly, width, alignment, padChar, format ?? timeOnlyFormat, cancellationToken).ConfigureAwait(false);
-                return;
-#endif
-
-            case float f:
-                await WriteSpanFormattableAsync(f, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case byte by:
-                await WriteSpanFormattableAsync(by, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case short sh:
-                await WriteSpanFormattableAsync(sh, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case uint ui:
-                await WriteSpanFormattableAsync(ui, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case ulong ul:
-                await WriteSpanFormattableAsync(ul, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case ushort ush:
-                await WriteSpanFormattableAsync(ush, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case sbyte sb:
-                await WriteSpanFormattableAsync(sb, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case TimeSpan ts:
-                await WriteSpanFormattableAsync(ts, width, alignment, padChar, format ?? timeSpanFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case char ch:
-                await WriteCharAsync(ch, width, alignment, padChar, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case Half half:
-                await WriteSpanFormattableAsync(half, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case Int128 i128:
-                await WriteSpanFormattableAsync(i128, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case UInt128 u128:
-                await WriteSpanFormattableAsync(u128, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case BigInteger bi:
-                await WriteSpanFormattableAsync(bi, width, alignment, padChar, format ?? numberFormat, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case Uri uri:
-                await WriteFieldValueAsync(uri.OriginalString.AsMemory(), width, alignment, padChar, cancellationToken).ConfigureAwait(false);
-                return;
-
-            case byte[] bytes:
-                await WriteFieldValueAsync(
-                    (bytes.Length == 0 ? Utf8SpanParser.EMPTY_BASE64_TOKEN : Convert.ToBase64String(bytes)).AsMemory(),
-                    width,
-                    alignment,
-                    padChar,
-                    cancellationToken).ConfigureAwait(false);
-                return;
-
-            case Guid g:
-                await WriteSpanFormattableAsync(g, width, alignment, padChar, format, cancellationToken).ConfigureAwait(false);
-                return;
-
-            default:
-                break;
-        }
-
-        // Fallback for other ISpanFormattable types
-        if (value is ISpanFormattable spanFormattable)
-        {
-            await WriteSpanFormattableInterfaceAsync(spanFormattable, width, alignment, padChar, format, cancellationToken).ConfigureAwait(false);
+            WriteFieldValue(stackBuffer[..charsWritten], width, alignment, padChar);
             return;
         }
 
-        // Final fallback for IFormattable
-        if (value is IFormattable formattable)
-        {
-            await WriteFieldValueAsync(formattable.ToString(format, culture).AsMemory(), width, alignment, padChar, cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        // Last resort: ToString()
-        await WriteFieldValueAsync((value.ToString() ?? string.Empty).AsMemory(), width, alignment, padChar, cancellationToken).ConfigureAwait(false);
+        WriteFieldValue(formatter.FormatValueToString(value, format).AsSpan(), width, alignment, padChar);
     }
 
     internal string NullValue => options.NullValue;
@@ -586,24 +340,6 @@ public sealed class FixedWidthAsyncStreamWriter : IAsyncDisposable
 #endif
     private async ValueTask WriteSpanFormattableAsync<T>(T value, int width, FieldAlignment alignment, char padChar, string? format, CancellationToken cancellationToken)
         where T : ISpanFormattable
-    {
-        await EnsureCapacityAsync(width, cancellationToken).ConfigureAwait(false);
-        Span<char> stackBuffer = stackalloc char[MAX_STACK_ALLOC_SIZE];
-
-        if (value.TryFormat(stackBuffer, out int charsWritten, format, culture))
-        {
-            WriteFieldValue(stackBuffer[..charsWritten], width, alignment, padChar);
-        }
-        else
-        {
-            WriteFieldValue(value.ToString(format, culture), width, alignment, padChar);
-        }
-    }
-
-#if NET6_0_OR_GREATER
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-#endif
-    private async ValueTask WriteSpanFormattableInterfaceAsync(ISpanFormattable value, int width, FieldAlignment alignment, char padChar, string? format, CancellationToken cancellationToken)
     {
         await EnsureCapacityAsync(width, cancellationToken).ConfigureAwait(false);
         Span<char> stackBuffer = stackalloc char[MAX_STACK_ALLOC_SIZE];

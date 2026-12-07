@@ -1,16 +1,11 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading;
-
 namespace HeroParser.Generators;
 
-public sealed partial class JsonlRecordBinderGenerator
+/// <summary>
+/// Emits JSONL property parsing statements for arrays, temporal/char types, extended numerics, enums, and span-parsable types.
+/// </summary>
+internal readonly struct JsonlSpecializedTypeParsingEmitter
 {
-    private static void EmitFloatArrayPropertyParsing(SourceBuilder builder, string targetExpr, bool handlesNullUpfront)
+    internal static void EmitFloatArrayPropertyParsing(SourceBuilder builder, string targetExpr, bool handlesNullUpfront)
     {
         if (!handlesNullUpfront)
         {
@@ -70,7 +65,7 @@ public sealed partial class JsonlRecordBinderGenerator
         builder.AppendLine("}");
     }
 
-    private static void EmitTemporalOrCharPropertyParsing(SourceBuilder builder, MemberDescriptor member, string targetExpr, string baseType)
+    internal static void EmitTemporalOrCharPropertyParsing(SourceBuilder builder, JsonlMemberDescriptor member, string targetExpr, string baseType)
     {
         var propertyName = member.MemberName;
         switch (baseType)
@@ -291,7 +286,7 @@ public sealed partial class JsonlRecordBinderGenerator
         }
     }
 
-    private static void EmitExtendedNumericPropertyParsing(SourceBuilder builder, string targetExpr, string baseType)
+    internal static void EmitExtendedNumericPropertyParsing(SourceBuilder builder, string targetExpr, string baseType)
     {
         switch (baseType)
         {
@@ -389,7 +384,7 @@ public sealed partial class JsonlRecordBinderGenerator
         }
     }
 
-    private static void EmitDefaultPropertyParsing(SourceBuilder builder, MemberDescriptor member, string targetExpr)
+    internal static void EmitDefaultPropertyParsing(SourceBuilder builder, JsonlMemberDescriptor member, string targetExpr)
     {
         var propertyName = member.MemberName;
         if (member.IsEnum)

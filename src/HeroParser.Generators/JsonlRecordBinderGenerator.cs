@@ -1,9 +1,6 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
-using System.Collections.Generic;
 using System.Linq;
-using System.Text;
 using System.Threading;
 
 namespace HeroParser.Generators;
@@ -13,63 +10,14 @@ namespace HeroParser.Generators;
 /// Generates inline binder classes for maximum performance, Native AOT-safe parsing.
 /// </summary>
 [Generator(LanguageNames.CSharp)]
-public sealed partial class JsonlRecordBinderGenerator : IIncrementalGenerator
+public sealed class JsonlRecordBinderGenerator : IIncrementalGenerator
 {
-    private const string GENERATED_NAMESPACE = "HeroParser.JsonLines.Reading.Binding";
-    private const string BINDER_FACTORY_TYPE = "global::HeroParser.JsonLines.Reading.Binders.JsonlRecordBinderFactory";
-    private const string BINDER_INTERFACE_TYPE = "global::HeroParser.JsonLines.Reading.Binders.IJsonlSourceBinder<";
-
     private static readonly string[] generateAttributeNames =
     [
         "HeroParser.GenerateBinderAttribute"
     ];
 
-    private static readonly string[] columnAttributeNames =
-    [
-        "HeroParser.TabularMapAttribute"
-    ];
-
-    private static readonly string[] jsonPropertyAttributeNames =
-    [
-        "System.Text.Json.Serialization.JsonPropertyNameAttribute"
-    ];
-
-    private static readonly string[] jsonTypeContractAttributeNames =
-    [
-        "System.Text.Json.Serialization.JsonConverterAttribute",
-        "System.Text.Json.Serialization.JsonPolymorphicAttribute",
-        "System.Text.Json.Serialization.JsonDerivedTypeAttribute",
-        "System.Text.Json.Serialization.JsonUnmappedMemberHandlingAttribute",
-        "System.Text.Json.Serialization.JsonNumberHandlingAttribute",
-        "System.Text.Json.Serialization.JsonObjectCreationHandlingAttribute"
-    ];
-
-    private static readonly string[] jsonMemberContractAttributeNames =
-    [
-        "System.Text.Json.Serialization.JsonIncludeAttribute",
-        "System.Text.Json.Serialization.JsonExtensionDataAttribute"
-    ];
-
-    private static readonly string[] jsonPropertyContractAttributeNames =
-    [
-        "System.Text.Json.Serialization.JsonConverterAttribute",
-        "System.Text.Json.Serialization.JsonNumberHandlingAttribute",
-        "System.Text.Json.Serialization.JsonRequiredAttribute",
-        "System.Text.Json.Serialization.JsonObjectCreationHandlingAttribute"
-    ];
-
-#pragma warning disable RS2008 // Enable analyzer release tracking - not needed for internal generator
-    private static readonly DiagnosticDescriptor unsupportedPropertyTypeDiagnostic = new(
-        "HERO101",
-        "Unsupported property type for JSONL",
-        "Property '{0}' of type '{1}' is supported only when its type is supported by the JSONL record binder generator. Supported types include primitives, float[], byte[], DateTime, DateTimeOffset, DateOnly, TimeOnly, TimeSpan, Guid, Half, Int128, UInt128, BigInteger, Uri, enums, string, ISpanParsable<T>, and IUtf8SpanParsable<T>.",
-        "HeroParser.Generators",
-        DiagnosticSeverity.Warning,
-        isEnabledByDefault: true);
-#pragma warning restore RS2008
-
     /// <inheritdoc/>
-
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         // Use ForAttributeWithMetadataName for better caching
@@ -81,18 +29,18 @@ public sealed partial class JsonlRecordBinderGenerator : IIncrementalGenerator
             .Where(static x => x is not null);
 
         // Generate per-type typed binder files for better incrementality
-        context.RegisterSourceOutput(provider, static (spc, descriptor) => EmitTypedBinder(spc, descriptor!));
+        context.RegisterSourceOutput(provider, static (spc, descriptor) => JsonlBinderCodeEmitter.EmitTypedBinder(spc, descriptor!));
 
         // Generate registration file
         context.RegisterSourceOutput(provider.Collect(), static (spc, descriptors) =>
         {
             var all = descriptors.Where(x => x is not null).ToList();
             if (all.Count > 0)
-                EmitRegistration(spc, all!);
+                JsonlBinderCodeEmitter.EmitRegistration(spc, all!);
         });
     }
 
-    private static TypeDescriptor? TransformToDescriptor(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
+    private static JsonlTypeDescriptor? TransformToDescriptor(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
     {
         if (ctx.TargetSymbol is not INamedTypeSymbol symbol)
             return null;
@@ -101,118 +49,6 @@ public sealed partial class JsonlRecordBinderGenerator : IIncrementalGenerator
         if (symbol.IsAbstract || !target.IsAccessible)
             return null;
 
-        return BuildDescriptor(target, ct);
+        return JsonlRecordDescriptorBuilder.BuildDescriptor(target, ct);
     }
-
-    private static void EmitRegistration(SourceProductionContext context, IReadOnlyList<TypeDescriptor> descriptors)
-    {
-        var builder = new SourceBuilder(8192);
-        builder.AppendLine("// <auto-generated/>");
-        builder.AppendLine("#nullable enable");
-        builder.AppendLine("using System;");
-        builder.AppendLine("using System.Runtime.CompilerServices;");
-        builder.AppendLine();
-        builder.AppendLine($"namespace {GENERATED_NAMESPACE};");
-        builder.AppendLine();
-        builder.AppendLine("file static class JsonlRecordBinderGeneratedRegistration");
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine("[ModuleInitializer]");
-        builder.AppendLine("internal static void Register()");
-        builder.AppendLine("{");
-        builder.Indent();
-
-        foreach (var descriptor in descriptors)
-        {
-            var binderMembers = GetMembersWithSetters(descriptor.Members);
-            if (descriptor.CanGenerateBinder && binderMembers.Count > 0)
-            {
-                var byteBinderClassName = $"global::{GENERATED_NAMESPACE}.JsonlInlineByteSourceBinder_{descriptor.SafeClassName}";
-                builder.AppendLine($"{BINDER_FACTORY_TYPE}.RegisterByteBinder<{descriptor.FullyQualifiedName}>({byteBinderClassName}.Instance);");
-
-                var charBinderClassName = $"global::{GENERATED_NAMESPACE}.JsonlInlineCharSourceBinder_{descriptor.SafeClassName}";
-                builder.AppendLine($"{BINDER_FACTORY_TYPE}.RegisterCharBinder<{descriptor.FullyQualifiedName}>({charBinderClassName}.Instance);");
-            }
-
-            var validatorMembers = GetValidatorMembers(descriptor.Members);
-            if (descriptor.CanRegisterValidator)
-            {
-                var requiredValueMembers = validatorMembers
-                    .Where(m => m.Validation.NotNull && !m.IsNullable && !m.IsReferenceType && m.HasSetter)
-                    .ToList();
-                if (requiredValueMembers.Count > 0)
-                {
-                    var entries = string.Join(", ", requiredValueMembers.Select(m =>
-                    {
-                        var json = m.CustomJsonName is null ? "null" : $"\"{new CSharpStringLiteral(m.CustomJsonName).Escaped}\"";
-                        return $"(\"{m.MemberName}\", {json})";
-                    }));
-                    builder.AppendLine($"{BINDER_FACTORY_TYPE}.RegisterRequiredValueFields<{descriptor.FullyQualifiedName}>(new (string, string?)[] {{ {entries} }});");
-                }
-
-                if (validatorMembers.Count > 0)
-                {
-                    var validatorClassName = $"global::{GENERATED_NAMESPACE}.JsonlRecordValidator_{descriptor.SafeClassName}";
-                    builder.AppendLine($"{BINDER_FACTORY_TYPE}.RegisterValidator<{descriptor.FullyQualifiedName}>({validatorClassName}.Instance);");
-                }
-                else
-                {
-                    builder.AppendLine($"{BINDER_FACTORY_TYPE}.RegisterNoOpValidator<{descriptor.FullyQualifiedName}>();");
-                }
-            }
-        }
-
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.Unindent();
-        builder.AppendLine("}");
-
-        context.AddSource("JsonlRecordBinderFactory.Registration.g.cs", builder.ToString());
-    }
-
-    private static List<MemberDescriptor> GetMembersWithSetters(IReadOnlyList<MemberDescriptor> members)
-    {
-        var list = new List<MemberDescriptor>();
-        foreach (var m in members) if (m.HasSetter) list.Add(m);
-        return list;
-    }
-
-    private static List<MemberDescriptor> GetValidatorMembers(IReadOnlyList<MemberDescriptor> members)
-    {
-        var list = new List<MemberDescriptor>();
-        foreach (var m in members)
-        {
-            if (m.HasGetter && HasAnyValidation(m))
-                list.Add(m);
-        }
-        return list;
-    }
-
-    private sealed record TypeDescriptor(
-        string FullyQualifiedName,
-        string SafeClassName,
-        bool IsValueType,
-        bool CanGenerateBinder,
-        bool CanRegisterValidator,
-        IReadOnlyList<MemberDescriptor> Members,
-        IReadOnlyList<Diagnostic> Diagnostics);
-
-    private sealed record MemberDescriptor(
-        string MemberName,
-        string? HeaderName,
-        string TypeName,
-        string TypeOfTypeName,
-        string BaseTypeName,
-        bool IsNullable,
-        bool IsEnum,
-        string? EnumUnderlyingReaderMethod,
-        bool IsReferenceType,
-        string UnderlyingTypeName,
-        bool IsSpanParsable,
-        bool IsUtf8SpanParsable,
-        string? CustomJsonName,
-        bool HasSetter,
-        bool HasGetter,
-        string? ParseFormat,
-        ParsedValidationRules Validation);
 }

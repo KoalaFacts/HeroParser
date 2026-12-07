@@ -1,21 +1,16 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading;
-
 namespace HeroParser.Generators;
 
-public sealed partial class JsonlRecordBinderGenerator
+/// <summary>
+/// Emits primary JSONL property parsing statements for primitives and delegates extended types.
+/// </summary>
+internal readonly struct JsonlPropertyParsingEmitter
 {
-    private static void EmitPropertyParsing(SourceBuilder builder, MemberDescriptor member, bool useLocalForValidation)
+    internal static void EmitPropertyParsing(SourceBuilder builder, JsonlMemberDescriptor member, bool useLocalForValidation)
     {
         var propertyName = member.MemberName;
         var baseType = member.BaseTypeName;
         string targetExpr = useLocalForValidation ? $"_val_{propertyName}" : $"record.{propertyName}";
-        bool tracksPresence = RequiresValueTypePresenceFlag(member);
+        bool tracksPresence = JsonlValidationEmitter.RequiresValueTypePresenceFlag(member);
         bool handlesNullUpfront = member.IsNullable || member.IsReferenceType || member.Validation.NotNull;
 
         if (handlesNullUpfront)
@@ -115,7 +110,7 @@ public sealed partial class JsonlRecordBinderGenerator
 
             case "float[]":
             case "System.Single[]":
-                EmitFloatArrayPropertyParsing(builder, targetExpr, handlesNullUpfront);
+                JsonlSpecializedTypeParsingEmitter.EmitFloatArrayPropertyParsing(builder, targetExpr, handlesNullUpfront);
                 break;
 
             case "System.DateTime":
@@ -126,14 +121,14 @@ public sealed partial class JsonlRecordBinderGenerator
             case "char":
             case "System.Char":
             case "System.TimeSpan":
-                EmitTemporalOrCharPropertyParsing(builder, member, targetExpr, baseType);
+                JsonlSpecializedTypeParsingEmitter.EmitTemporalOrCharPropertyParsing(builder, member, targetExpr, baseType);
                 break;
 
             case "System.Half":
             case "System.Int128":
             case "System.UInt128":
             case "System.Numerics.BigInteger":
-                EmitExtendedNumericPropertyParsing(builder, targetExpr, baseType);
+                JsonlSpecializedTypeParsingEmitter.EmitExtendedNumericPropertyParsing(builder, targetExpr, baseType);
                 break;
 
             case "System.Uri":
@@ -146,7 +141,7 @@ public sealed partial class JsonlRecordBinderGenerator
                 break;
 
             default:
-                EmitDefaultPropertyParsing(builder, member, targetExpr);
+                JsonlSpecializedTypeParsingEmitter.EmitDefaultPropertyParsing(builder, member, targetExpr);
                 break;
         }
 

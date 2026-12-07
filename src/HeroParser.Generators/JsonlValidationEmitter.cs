@@ -1,23 +1,20 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class JsonlRecordBinderGenerator
+/// <summary>
+/// Emits generated record validation methods and standalone validator classes for JSONL types.
+/// </summary>
+internal readonly struct JsonlValidationEmitter
 {
-    private static bool HasAnyValidation(MemberDescriptor member)
+    internal static bool HasAnyValidation(JsonlMemberDescriptor member)
         => member.Validation.NotNull
             || (member.Validation.NotEmpty && IsStringMember(member))
             || ((member.Validation.MaxLength >= 0 || member.Validation.MinLength >= 0) && IsLengthMember(member))
             || (member.Validation.HasRange && ParsedValidationRules.IsNumericType(member.BaseTypeName))
             || (member.Validation.Pattern != null && IsStringMember(member));
 
-    private static bool HasAnyValidation(IReadOnlyList<MemberDescriptor> members)
+    internal static bool HasAnyValidation(IReadOnlyList<JsonlMemberDescriptor> members)
     {
         foreach (var m in members)
         {
@@ -27,12 +24,12 @@ public sealed partial class JsonlRecordBinderGenerator
         return false;
     }
 
-    private static bool RequiresValueTypePresenceFlag(MemberDescriptor member)
+    internal static bool RequiresValueTypePresenceFlag(JsonlMemberDescriptor member)
         => member.Validation.NotNull && !member.IsNullable && !member.IsReferenceType;
 
-    private static List<MemberDescriptor> GetInaccessibleGetterValidatedMembers(IReadOnlyList<MemberDescriptor> members)
+    internal static List<JsonlMemberDescriptor> GetInaccessibleGetterValidatedMembers(IReadOnlyList<JsonlMemberDescriptor> members)
     {
-        var list = new List<MemberDescriptor>();
+        var list = new List<JsonlMemberDescriptor>();
         foreach (var m in members)
         {
             if (!m.HasGetter && HasAnyValidation(m))
@@ -41,9 +38,9 @@ public sealed partial class JsonlRecordBinderGenerator
         return list;
     }
 
-    private static List<MemberDescriptor> GetValueTypePresenceMembers(IReadOnlyList<MemberDescriptor> members)
+    internal static List<JsonlMemberDescriptor> GetValueTypePresenceMembers(IReadOnlyList<JsonlMemberDescriptor> members)
     {
-        var list = new List<MemberDescriptor>();
+        var list = new List<JsonlMemberDescriptor>();
         foreach (var m in members)
         {
             if (RequiresValueTypePresenceFlag(m))
@@ -52,18 +49,18 @@ public sealed partial class JsonlRecordBinderGenerator
         return list;
     }
 
-    private static bool IsStringMember(MemberDescriptor member)
+    internal static bool IsStringMember(JsonlMemberDescriptor member)
         => member.BaseTypeName is "string" or "System.String";
 
-    private static bool IsLengthMember(MemberDescriptor member)
+    internal static bool IsLengthMember(JsonlMemberDescriptor member)
         => IsStringMember(member) || member.BaseTypeName is "float[]" or "System.Single[]";
 
-    private static void EmitValidateMethod(
+    internal static void EmitValidateMethod(
         SourceBuilder builder,
-        TypeDescriptor descriptor,
-        IReadOnlyList<MemberDescriptor> members,
-        IReadOnlyList<MemberDescriptor> valueTypePresenceFlags,
-        IReadOnlyList<MemberDescriptor> inaccessibleGetterValidatedMembers)
+        JsonlTypeDescriptor descriptor,
+        IReadOnlyList<JsonlMemberDescriptor> members,
+        IReadOnlyList<JsonlMemberDescriptor> valueTypePresenceFlags,
+        IReadOnlyList<JsonlMemberDescriptor> inaccessibleGetterValidatedMembers)
     {
         builder.AppendLine();
         var paramList = new List<string> { $"{descriptor.FullyQualifiedName} record" };
@@ -79,10 +76,10 @@ public sealed partial class JsonlRecordBinderGenerator
         builder.AppendLine("}");
     }
 
-    private static void EmitRecordValidatorClass(
+    internal static void EmitRecordValidatorClass(
         SourceBuilder builder,
-        TypeDescriptor descriptor,
-        IReadOnlyList<MemberDescriptor> validatorMembers)
+        JsonlTypeDescriptor descriptor,
+        IReadOnlyList<JsonlMemberDescriptor> validatorMembers)
     {
         builder.AppendLine();
         builder.AppendLine($"internal sealed class JsonlRecordValidator_{descriptor.SafeClassName} : global::HeroParser.JsonLines.Reading.Binders.IJsonlRecordValidator<{descriptor.FullyQualifiedName}>");
@@ -118,7 +115,7 @@ public sealed partial class JsonlRecordBinderGenerator
 
     private static void EmitValidationBody(
         SourceBuilder builder,
-        IReadOnlyList<MemberDescriptor> members,
+        IReadOnlyList<JsonlMemberDescriptor> members,
         bool hasPresenceFlags,
         bool useLocalForInaccessibleGetters,
         string rowNumberExpr)

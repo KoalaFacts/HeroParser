@@ -45,7 +45,7 @@ This directory contains automated CI/CD workflows for HeroParser.
 ### 📦 [publish-nuget.yml](./publish-nuget.yml) - Publish to NuGet
 
 **Triggers:**
-- When the **Create Release** workflow completes successfully on `main`
+- When the **Create Release** workflow completes successfully (from either publishing a GitHub Release on `main` or manual dispatch)
 - Manual workflow dispatch with an explicit version (for retries)
 
 **What it does:**
@@ -75,10 +75,28 @@ This directory contains automated CI/CD workflows for HeroParser.
 
 ---
 
+### 🌐 [publish-npm.yml](./publish-npm.yml) - Publish to npm
+
+**Triggers:**
+- When the **Create Release** workflow completes successfully (from either publishing a GitHub Release on `main` or manual dispatch)
+- Manual workflow dispatch with an explicit version (for retries)
+
+**What it does:**
+1. Determines the target release version from the completed **Create Release** run (or manual input) and verifies the tag commit is on `main`
+2. Checks `npm/packages/heroparser/package.json` matches the release version and skips cleanly if that version is already published on npm
+3. Builds `src/HeroParser.Wasm` for `net10.0`, copies the `_framework` assets into `npm/packages/heroparser/_framework/`, and verifies the tarball contents with `npm pack --dry-run`
+4. Publishes `heroparser` to npm with `--provenance --access public`
+
+**Requirements:**
+- GitHub environment: `production`
+- Either `NPM_TOKEN` secret (required for the initial package publish or token auth) or npm OIDC Trusted Publishing configured for `KoalaFacts/HeroParser` / `publish-npm.yml` / environment `production`
+
+---
+
 ### 🚀 [publish-winget.yml](./publish-winget.yml) - Publish to WinGet
 
 **Triggers:**
-- When the "Create Release" workflow completes successfully on `main`
+- When the "Create Release" workflow completes successfully (from either publishing a GitHub Release on `main` or manual dispatch)
 - Manual workflow dispatch (for retrying or submitting custom versions)
 
 **What it does:**
@@ -100,7 +118,7 @@ This directory contains automated CI/CD workflows for HeroParser.
 ### 🚀 [publish-homebrew.yml](./publish-homebrew.yml) - Publish to Homebrew
 
 **Triggers:**
-- When the "Create Release" workflow completes successfully on `main`
+- When the "Create Release" workflow completes successfully (from either publishing a GitHub Release on `main` or manual dispatch)
 - Manual workflow dispatch (for retrying or submitting custom versions)
 
 **What it does:**
@@ -118,7 +136,7 @@ This directory contains automated CI/CD workflows for HeroParser.
 ### 🚀 [publish-scoop.yml](./publish-scoop.yml) - Publish to Scoop
 
 **Triggers:**
-- When the "Create Release" workflow completes successfully on `main`
+- When the "Create Release" workflow completes successfully (from either publishing a GitHub Release on `main` or manual dispatch)
 - Manual workflow dispatch (for retrying or submitting custom versions)
 
 **What it does:**
@@ -136,7 +154,7 @@ This directory contains automated CI/CD workflows for HeroParser.
 ### 🚀 [publish-snap.yml](./publish-snap.yml) - Publish to Snap
 
 **Triggers:**
-- When the "Create Release" workflow completes successfully on `main`
+- When the "Create Release" workflow completes successfully (from either publishing a GitHub Release on `main` or manual dispatch)
 - Manual workflow dispatch (for retrying or submitting custom versions)
 
 **What it does:**
@@ -247,12 +265,12 @@ Recommended settings for `main` branch:
 
 ### Step-by-step Release Process
 
-1. Merge release-preparation changes to `main`. Check that the version in `Directory.Build.props`, package metadata, and changelog agree. Replace the `Unreleased` changelog date with the actual release date and wait for required CI checks.
-2. Read `<Version>` from `Directory.Build.props` on the approved `main` commit. Dispatch **Create Release** from `main` using that exact version (for example, `2.8.2` when `<Version>2.8.2</Version>`). The workflow validates the branch and configured version, builds and tests, packs NuGet packages and CLI binaries, and creates the immutable `v<version>` tag and GitHub Release at the tested commit.
-3. Inspect the release assets and generated notes. Check the downstream NuGet, WinGet, Homebrew, Scoop, and Snap workflows separately; a successful GitHub Release does not guarantee each distribution is live.
-4. Announce the release only after the intended distribution channels have succeeded. The JavaScript/npm package is a separate, unpublished preview and is not published by this workflow.
+1. Merge release-preparation changes to `main`. Check that the version in `Directory.Build.props`, `npm/packages/heroparser/package.json`, package metadata, and changelog agree. Replace the `Unreleased` changelog date with the actual release date and wait for required CI checks.
+2. Either **publish a GitHub Release** (`v<version>`, targeting a commit on `main`) or dispatch **Create Release** from `main` using `<Version>` from `Directory.Build.props` (for example, `3.0.0` when `<Version>3.0.0</Version>`). Both paths validate that the target commit is on `main` and matches the configured `<Version>`, build CLI binaries across 4 RIDs, run Release tests, pack NuGet packages and SBOMs, upload/attach all assets to the `v<version>` GitHub Release, and automatically trigger downstream publishing.
+3. Check the downstream NuGet, npm, WinGet, Homebrew, Scoop, and Snap workflows; a successful GitHub Release does not guarantee each external distribution is live (for example, npm's first publish requires `NPM_TOKEN`, WinGet requires `WINGET_GITHUB_TOKEN`, and Snap requires `SNAPCRAFT_TOKEN`).
+4. Announce the release only after the intended distribution channels have succeeded.
 
-Do not create a tag or GitHub Release manually for this process. A rerun refuses to replace an existing release or tag. Release notes are generated from commits and a checked-in footer; review claims against the changelog before dispatch.
+A `workflow_dispatch` rerun refuses to replace an existing release or tag. For manual dispatches, release notes are generated from commits and a checked-in footer; review claims against the changelog before release.
 
 ---
 

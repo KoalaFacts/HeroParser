@@ -1,11 +1,10 @@
 name: Publish to Scoop
 
 on:
-  # Trigger when create-release workflow completes successfully
+  # Trigger when create-release workflow completes successfully (covers both release:published and workflow_dispatch)
   workflow_run:
     workflows: ["Create Release"]
     types: [completed]
-    branches: [main]
   # Keep manual trigger for retrying or custom version submissions
   workflow_dispatch:
     inputs:
@@ -44,9 +43,14 @@ jobs:
             fi
             VERSION="${BASH_REMATCH[1]}"
             TAG="v${VERSION}"
-            RELEASE_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.target_commitish')
-            if [ "$RELEASE_SHA" != "$RELEASE_HEAD_SHA" ]; then
-              echo "Error: Release $TAG does not target the completed workflow commit"
+            TAG_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha')
+            if [ "$TAG_SHA" != "$RELEASE_HEAD_SHA" ]; then
+              echo "Error: Tag $TAG commit ($TAG_SHA) does not match the completed workflow commit ($RELEASE_HEAD_SHA)"
+              exit 1
+            fi
+            MAIN_RELATION=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${TAG_SHA}" --jq '.status')
+            if [ "$MAIN_RELATION" != "identical" ] && [ "$MAIN_RELATION" != "behind" ]; then
+              echo "Error: Tag $TAG commit ($TAG_SHA) is not on main (compare status: $MAIN_RELATION)"
               exit 1
             fi
           elif [ -n "$REQUESTED_VERSION" ]; then

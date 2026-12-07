@@ -1,24 +1,22 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class CsvRecordBinderGenerator
+/// <summary>
+/// Emits direct Excel record writer delegates and template registrations.
+/// </summary>
+internal readonly struct CsvExcelWriterEmitter
 {
-    private static void EmitExcelWriterRegistration(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members, ref bool needsExcelSpanHelper)
+    internal static void EmitExcelWriterRegistration(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<CsvMemberDescriptor> members, ref bool needsExcelSpanHelper)
     {
         // Emit the templates array
-        builder.AppendLine($"var excelTemplates_{fullyQualifiedName.Replace(".", "_").Replace("::", "_")} = new {EXCEL_WRITER_TYPE}<{fullyQualifiedName}>.WriterTemplate[]");
+        builder.AppendLine($"var excelTemplates_{fullyQualifiedName.Replace(".", "_").Replace("::", "_")} = new {CsvGeneratorTypes.EXCEL_WRITER_TYPE}<{fullyQualifiedName}>.WriterTemplate[]");
         builder.AppendLine("{");
         builder.Indent();
 
         foreach (var member in members)
         {
-            builder.AppendLine($"new {EXCEL_WRITER_TYPE}<{fullyQualifiedName}>.WriterTemplate(");
+            builder.AppendLine($"new {CsvGeneratorTypes.EXCEL_WRITER_TYPE}<{fullyQualifiedName}>.WriterTemplate(");
             builder.Indent();
             builder.AppendLine($"\"{member.MemberName}\",");
             builder.AppendLine($"typeof({member.TypeofTypeName}),");
@@ -34,7 +32,7 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine("};");
 
         // Register with both templates and direct writer
-        builder.AppendLine($"{EXCEL_WRITER_FACTORY_TYPE}.RegisterGeneratedWriter(typeof({fullyQualifiedName}), options => {EXCEL_WRITER_TYPE}<{fullyQualifiedName}>.CreateFromTemplates(options, excelTemplates_{fullyQualifiedName.Replace(".", "_").Replace("::", "_")},");
+        builder.AppendLine($"{CsvGeneratorTypes.EXCEL_WRITER_FACTORY_TYPE}.RegisterGeneratedWriter(typeof({fullyQualifiedName}), options => {CsvGeneratorTypes.EXCEL_WRITER_TYPE}<{fullyQualifiedName}>.CreateFromTemplates(options, excelTemplates_{fullyQualifiedName.Replace(".", "_").Replace("::", "_")},");
         builder.Indent();
         EmitExcelDirectWriter(builder, fullyQualifiedName, members, ref needsExcelSpanHelper);
         builder.Unindent();
@@ -42,7 +40,7 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitExcelDirectWriter(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members, ref bool needsExcelSpanHelper)
+    private static void EmitExcelDirectWriter(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<CsvMemberDescriptor> members, ref bool needsExcelSpanHelper)
     {
         // Emit a lambda that writes each property directly without boxing
         builder.AppendLine($"(global::HeroParser.Excels.Xlsx.XlsxWriter.SheetWriter sw, {fullyQualifiedName} record, int rowNumber, global::HeroParser.Excels.Core.ExcelWriteOptions opts) =>");
@@ -69,7 +67,7 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine("}");
     }
 
-    private static void EmitExcelDirectCellWrite(SourceBuilder builder, MemberDescriptor member, int colIndex, string? format, ref bool needsExcelSpanHelper)
+    private static void EmitExcelDirectCellWrite(SourceBuilder builder, CsvMemberDescriptor member, int colIndex, string? format, ref bool needsExcelSpanHelper)
     {
         var propExpr = $"record.{member.MemberName}";
         var baseType = member.BaseTypeName;

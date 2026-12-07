@@ -1,20 +1,19 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class CsvRecordBinderGenerator
+/// <summary>
+/// Emits UTF-8 byte-based CSV inline source binder classes.
+/// </summary>
+internal readonly struct CsvByteBinderEmitter
 {
-    private static void EmitInlineByteBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<MemberDescriptor> members)
+    internal static void EmitInlineByteBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<CsvMemberDescriptor> members)
     {
         var binderClassName = $"CsvInlineByteSourceBinder_{safeClassName}";
         var allHaveExplicitIndex = members.All(m => m.AttributeIndex.HasValue);
 
-        builder.AppendLine($"internal sealed class {binderClassName} : {BYTE_BINDER_INTERFACE_TYPE}{fullyQualifiedName}>");
+        builder.AppendLine($"internal sealed class {binderClassName} : {CsvGeneratorTypes.BYTE_BINDER_INTERFACE_TYPE}{fullyQualifiedName}>");
         builder.AppendLine("{");
         builder.Indent();
 
@@ -48,7 +47,7 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
 
         // Emit constructor
-        builder.AppendLine($"public {binderClassName}({OPTIONS_TYPE}? options)");
+        builder.AppendLine($"public {binderClassName}({CsvGeneratorTypes.OPTIONS_TYPE}? options)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("_culture = options?.Culture ?? CultureInfo.InvariantCulture;");
@@ -87,12 +86,12 @@ public sealed partial class CsvRecordBinderGenerator
         EmitByteIsAllAsciiWhiteSpaceMethod(builder);
         if (hasStrings)
         {
-            EmitCharIsNullValueMethod(builder, "CreateNullValuesChar");
-            EmitCharIsAllAsciiWhiteSpaceMethod(builder);
+            CsvCharBinderEmitter.EmitCharIsNullValueMethod(builder, "CreateNullValuesChar");
+            CsvCharBinderEmitter.EmitCharIsAllAsciiWhiteSpaceMethod(builder);
         }
 
         // Emit factory method for registration
-        builder.AppendLine($"public static {BYTE_BINDER_INTERFACE_TYPE}{fullyQualifiedName}> Create({OPTIONS_TYPE}? options)");
+        builder.AppendLine($"public static {CsvGeneratorTypes.BYTE_BINDER_INTERFACE_TYPE}{fullyQualifiedName}> Create({CsvGeneratorTypes.OPTIONS_TYPE}? options)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine($"return new {binderClassName}(options);");
@@ -104,9 +103,9 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitByteBindHeaderMethod(SourceBuilder builder, IReadOnlyList<MemberDescriptor> members)
+    private static void EmitByteBindHeaderMethod(SourceBuilder builder, IReadOnlyList<CsvMemberDescriptor> members)
     {
-        builder.AppendLine($"public void BindHeader({BYTE_ROW_TYPE} headerRow, int rowNumber)");
+        builder.AppendLine($"public void BindHeader({CsvGeneratorTypes.BYTE_ROW_TYPE} headerRow, int rowNumber)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("if (_resolved) return;");
@@ -129,7 +128,7 @@ public sealed partial class CsvRecordBinderGenerator
                 builder.AppendLine($"if (_{member.MemberName}Index < 0 && !_allowMissingColumns)");
                 builder.AppendLine("{");
                 builder.Indent();
-                builder.AppendLine($"throw new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, \"Required column '{member.HeaderName}' not found in header row.\", rowNumber, 0);");
+                builder.AppendLine($"throw new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, \"Required column '{member.HeaderName}' not found in header row.\", rowNumber, 0);");
                 builder.Unindent();
                 builder.AppendLine("}");
             }
@@ -145,7 +144,7 @@ public sealed partial class CsvRecordBinderGenerator
     private static void EmitByteBindMethod(SourceBuilder builder, string fullyQualifiedName)
     {
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
-        builder.AppendLine($"public bool TryBind({BYTE_ROW_TYPE} row, int rowNumber, out {fullyQualifiedName} result, List<ValidationError>? errors = null)");
+        builder.AppendLine($"public bool TryBind({CsvGeneratorTypes.BYTE_ROW_TYPE} row, int rowNumber, out {fullyQualifiedName} result, List<ValidationError>? errors = null)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine($"result = new {fullyQualifiedName}();");
@@ -155,31 +154,12 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static SpanValidationCodeEmitter CreateCsvValidationEmitter(MemberDescriptor member, bool isByte)
-    {
-        var indexField = $"_{member.MemberName}Index";
-        var spanVar = isByte ? "utf8" : "span";
-        var columnNameExpr = member.AttributeIndex.HasValue ? "null" : $"\"{member.HeaderName}\"";
-        var memberExpr = member.GetterFactory is null ? $"_val_{member.MemberName}" : $"instance.{member.MemberName}";
-        return new SpanValidationCodeEmitter(new SpanValidationEmitSpec(
-            member.Validation,
-            member.MemberName,
-            member.BaseTypeName,
-            memberExpr,
-            spanVar,
-            $"IsAllAsciiWhiteSpace({spanVar})",
-            $"_pattern_{member.MemberName}",
-            indexField,
-            columnNameExpr,
-            $"row[{indexField}].ToString()"));
-    }
-
-    private static void EmitByteBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
+    private static void EmitByteBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<CsvMemberDescriptor> members)
     {
         bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
 
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
-        builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, {BYTE_ROW_TYPE} row, int rowNumber, List<ValidationError>? errors = null)");
+        builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, {CsvGeneratorTypes.BYTE_ROW_TYPE} row, int rowNumber, List<ValidationError>? errors = null)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("var columnCount = row.ColumnCount;");
@@ -194,7 +174,7 @@ public sealed partial class CsvRecordBinderGenerator
         foreach (var member in members)
         {
             if (member.BaseTypeName == "string")
-                EmitCharInlinePropertyBinding(builder, member);
+                CsvCharBinderEmitter.EmitCharInlinePropertyBinding(builder, member);
             else
                 EmitByteInlinePropertyBinding(builder, member);
         }
@@ -205,11 +185,11 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitByteInlinePropertyBinding(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitByteInlinePropertyBinding(SourceBuilder builder, CsvMemberDescriptor member)
     {
         var indexField = $"_{member.MemberName}Index";
         var isRequired = !member.IsNullable && member.BaseTypeName != "string";
-        var validationEmitter = CreateCsvValidationEmitter(member, isByte: true);
+        var validationEmitter = CsvGeneratorTypes.CreateValidationEmitter(member, isByte: true);
 
         builder.AppendLine($"if ((uint){indexField} < (uint)columnCount)");
         builder.AppendLine("{");
@@ -245,7 +225,7 @@ public sealed partial class CsvRecordBinderGenerator
         if (useLocalForValidation)
             builder.AppendLine($"{member.TypeName} _val_{member.MemberName} = default!;");
 
-        EmitByteInlineParsingLogic(builder, member, useLocalForValidation);
+        CsvByteParsingEmitter.EmitByteInlineParsingLogic(builder, member, useLocalForValidation);
 
         // Emit validation checks after parsing
         if (member.Validation.HasAny(excludeNotNull: true))
@@ -264,7 +244,7 @@ public sealed partial class CsvRecordBinderGenerator
             builder.AppendLine($"else if ({indexField} >= 0 && !_allowMissingColumns)");
             builder.AppendLine("{");
             builder.Indent();
-            builder.AppendLine($"throw new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, $\"Row has only {{columnCount}} columns but '{member.HeaderName}' expects index {{{indexField}}}.\", rowNumber, {indexField} + 1);");
+            builder.AppendLine($"throw new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, $\"Row has only {{columnCount}} columns but '{member.HeaderName}' expects index {{{indexField}}}.\", rowNumber, {indexField} + 1);");
             builder.Unindent();
             builder.AppendLine("}");
         }
@@ -274,7 +254,7 @@ public sealed partial class CsvRecordBinderGenerator
     private static void EmitByteFindHeaderIndexMethod(SourceBuilder builder)
     {
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
-        builder.AppendLine($"private static int FindHeaderIndex({BYTE_ROW_TYPE} headerRow, string name, StringComparer comparer)");
+        builder.AppendLine($"private static int FindHeaderIndex({CsvGeneratorTypes.BYTE_ROW_TYPE} headerRow, string name, StringComparer comparer)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("var count = headerRow.ColumnCount;");
@@ -332,7 +312,7 @@ public sealed partial class CsvRecordBinderGenerator
         builder.Indent();
         builder.AppendLine("var str = Encoding.UTF8.GetString(value);");
         builder.AppendLine("var fieldValue = str.Length > 100 ? str[..100] + \"...\" : str;");
-        builder.AppendLine($"return new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, $\"Failed to parse column '{{columnName}}'.\", rowNumber, columnIndex + 1, fieldValue);");
+        builder.AppendLine($"return new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, $\"Failed to parse column '{{columnName}}'.\", rowNumber, columnIndex + 1, fieldValue);");
         builder.Unindent();
         builder.AppendLine("}");
         builder.AppendLine();

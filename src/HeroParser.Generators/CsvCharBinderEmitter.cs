@@ -1,15 +1,14 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class CsvRecordBinderGenerator
+/// <summary>
+/// Emits char-based CSV inline source binder classes.
+/// </summary>
+internal readonly struct CsvCharBinderEmitter
 {
-    private static void EmitInlineCharBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<MemberDescriptor> members)
+    internal static void EmitInlineCharBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<CsvMemberDescriptor> members)
     {
         var binderClassName = $"CsvInlineCharSourceBinder_{safeClassName}";
         var allHaveExplicitIndex = members.All(m => m.AttributeIndex.HasValue);
@@ -46,7 +45,7 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
 
         // Emit constructor
-        builder.AppendLine($"public {binderClassName}({OPTIONS_TYPE}? options)");
+        builder.AppendLine($"public {binderClassName}({CsvGeneratorTypes.OPTIONS_TYPE}? options)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("_culture = options?.Culture ?? CultureInfo.InvariantCulture;");
@@ -79,7 +78,7 @@ public sealed partial class CsvRecordBinderGenerator
         EmitCharIsAllAsciiWhiteSpaceMethod(builder);
 
         // Emit factory method for registration
-        builder.AppendLine($"public static {charBinderInterface}{fullyQualifiedName}> Create({OPTIONS_TYPE}? options)");
+        builder.AppendLine($"public static {charBinderInterface}{fullyQualifiedName}> Create({CsvGeneratorTypes.OPTIONS_TYPE}? options)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine($"return new {binderClassName}(options);");
@@ -91,90 +90,11 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitCharBindHeaderMethod(SourceBuilder builder, IReadOnlyList<MemberDescriptor> members)
-    {
-        builder.AppendLine($"public void BindHeader(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> headerRow, int rowNumber)");
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine("if (_resolved) return;");
-        builder.AppendLine();
-        builder.AppendLine("var comparer = _caseSensitiveHeaders ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;");
-        builder.AppendLine();
-
-        foreach (var member in members)
-        {
-            builder.AppendLine($"_{member.MemberName}Index = FindHeaderIndex(headerRow, \"{member.HeaderName}\", comparer);");
-        }
-        builder.AppendLine();
-
-        // Validate required columns
-        foreach (var member in members)
-        {
-            var isRequired = !member.IsNullable && member.BaseTypeName != "string";
-            if (isRequired)
-            {
-                builder.AppendLine($"if (_{member.MemberName}Index < 0 && !_allowMissingColumns)");
-                builder.AppendLine("{");
-                builder.Indent();
-                builder.AppendLine($"throw new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, \"Required column '{member.HeaderName}' not found in header row.\", rowNumber, 0);");
-                builder.Unindent();
-                builder.AppendLine("}");
-            }
-        }
-
-        builder.AppendLine();
-        builder.AppendLine("_resolved = true;");
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.AppendLine();
-    }
-
-    private static void EmitCharBindMethod(SourceBuilder builder, string fullyQualifiedName)
-    {
-        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
-        builder.AppendLine($"public bool TryBind(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, out {fullyQualifiedName} result, List<ValidationError>? errors = null)");
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine($"result = new {fullyQualifiedName}();");
-        builder.AppendLine("return BindInto(ref result, row, rowNumber, errors);");
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.AppendLine();
-    }
-
-    private static void EmitCharBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
-    {
-        bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
-
-        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
-        builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, List<ValidationError>? errors = null)");
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine("var columnCount = row.ColumnCount;");
-        builder.AppendLine();
-
-        if (anyValidation)
-        {
-            builder.AppendLine("bool valid = true;");
-            builder.AppendLine();
-        }
-
-        foreach (var member in members)
-        {
-            EmitCharInlinePropertyBinding(builder, member);
-        }
-
-        builder.AppendLine(anyValidation ? "return valid;" : "return true;");
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.AppendLine();
-    }
-
-    private static void EmitCharInlinePropertyBinding(SourceBuilder builder, MemberDescriptor member)
+    internal static void EmitCharInlinePropertyBinding(SourceBuilder builder, CsvMemberDescriptor member)
     {
         var indexField = $"_{member.MemberName}Index";
         var isRequired = !member.IsNullable && member.BaseTypeName != "string";
-        var validationEmitter = CreateCsvValidationEmitter(member, isByte: false);
+        var validationEmitter = CsvGeneratorTypes.CreateValidationEmitter(member, isByte: false);
 
         builder.AppendLine($"if ((uint){indexField} < (uint)columnCount)");
         builder.AppendLine("{");
@@ -218,7 +138,7 @@ public sealed partial class CsvRecordBinderGenerator
         if (useLocalForValidation)
             builder.AppendLine($"{member.TypeName} _val_{member.MemberName} = default!;");
 
-        EmitCharInlineParsingLogic(builder, member, useLocalForValidation);
+        CsvCharParsingEmitter.EmitCharInlineParsingLogic(builder, member, useLocalForValidation);
 
         // Emit validation checks after parsing
         if (member.Validation.HasAny(excludeNotNull: true))
@@ -237,34 +157,14 @@ public sealed partial class CsvRecordBinderGenerator
             builder.AppendLine($"else if ({indexField} >= 0 && !_allowMissingColumns)");
             builder.AppendLine("{");
             builder.Indent();
-            builder.AppendLine($"throw new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, $\"Row has only {{columnCount}} columns but '{member.HeaderName}' expects index {{{indexField}}}.\", rowNumber, {indexField} + 1);");
+            builder.AppendLine($"throw new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, $\"Row has only {{columnCount}} columns but '{member.HeaderName}' expects index {{{indexField}}}.\", rowNumber, {indexField} + 1);");
             builder.Unindent();
             builder.AppendLine("}");
         }
         builder.AppendLine();
     }
 
-    private static void EmitCharFindHeaderIndexMethod(SourceBuilder builder)
-    {
-        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
-        builder.AppendLine($"private static int FindHeaderIndex(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> headerRow, string name, StringComparer comparer)");
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine("var count = headerRow.ColumnCount;");
-        builder.AppendLine("for (int i = 0; i < count; i++)");
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine("if (comparer.Equals(headerRow.GetValueString(i), name))");
-        builder.AppendLine("    return i;");
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.AppendLine("return -1;");
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.AppendLine();
-    }
-
-    private static void EmitCharIsNullValueMethod(SourceBuilder builder, string factoryName = "CreateNullValues")
+    internal static void EmitCharIsNullValueMethod(SourceBuilder builder, string factoryName = "CreateNullValues")
     {
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
         builder.AppendLine($"private static char[][] {factoryName}(IReadOnlyList<string> nullValues)");
@@ -298,20 +198,7 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitCharCreateParseExceptionMethod(SourceBuilder builder)
-    {
-        builder.AppendLine("private static Exception CreateParseException(ReadOnlySpan<char> value, string columnName, int rowNumber, int columnIndex)");
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine("var str = new string(value);");
-        builder.AppendLine("var fieldValue = str.Length > 100 ? str[..100] + \"...\" : str;");
-        builder.AppendLine($"return new {EXCEPTION_TYPE}({ERROR_CODE_TYPE}.ParseError, $\"Failed to parse column '{{columnName}}'.\", rowNumber, columnIndex + 1, fieldValue);");
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.AppendLine();
-    }
-
-    private static void EmitCharIsAllAsciiWhiteSpaceMethod(SourceBuilder builder)
+    internal static void EmitCharIsAllAsciiWhiteSpaceMethod(SourceBuilder builder)
     {
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
         builder.AppendLine("private static bool IsAllAsciiWhiteSpace(ReadOnlySpan<char> value)");
@@ -327,6 +214,118 @@ public sealed partial class CsvRecordBinderGenerator
         builder.Unindent();
         builder.AppendLine("}");
         builder.AppendLine("return true;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitCharBindHeaderMethod(SourceBuilder builder, IReadOnlyList<CsvMemberDescriptor> members)
+    {
+        builder.AppendLine($"public void BindHeader(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> headerRow, int rowNumber)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("if (_resolved) return;");
+        builder.AppendLine();
+        builder.AppendLine("var comparer = _caseSensitiveHeaders ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;");
+        builder.AppendLine();
+
+        foreach (var member in members)
+        {
+            builder.AppendLine($"_{member.MemberName}Index = FindHeaderIndex(headerRow, \"{member.HeaderName}\", comparer);");
+        }
+        builder.AppendLine();
+
+        // Validate required columns
+        foreach (var member in members)
+        {
+            var isRequired = !member.IsNullable && member.BaseTypeName != "string";
+            if (isRequired)
+            {
+                builder.AppendLine($"if (_{member.MemberName}Index < 0 && !_allowMissingColumns)");
+                builder.AppendLine("{");
+                builder.Indent();
+                builder.AppendLine($"throw new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, \"Required column '{member.HeaderName}' not found in header row.\", rowNumber, 0);");
+                builder.Unindent();
+                builder.AppendLine("}");
+            }
+        }
+
+        builder.AppendLine();
+        builder.AppendLine("_resolved = true;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitCharBindMethod(SourceBuilder builder, string fullyQualifiedName)
+    {
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine($"public bool TryBind(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, out {fullyQualifiedName} result, List<ValidationError>? errors = null)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine($"result = new {fullyQualifiedName}();");
+        builder.AppendLine("return BindInto(ref result, row, rowNumber, errors);");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitCharBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<CsvMemberDescriptor> members)
+    {
+        bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
+
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, List<ValidationError>? errors = null)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("var columnCount = row.ColumnCount;");
+        builder.AppendLine();
+
+        if (anyValidation)
+        {
+            builder.AppendLine("bool valid = true;");
+            builder.AppendLine();
+        }
+
+        foreach (var member in members)
+        {
+            EmitCharInlinePropertyBinding(builder, member);
+        }
+
+        builder.AppendLine(anyValidation ? "return valid;" : "return true;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitCharFindHeaderIndexMethod(SourceBuilder builder)
+    {
+        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine($"private static int FindHeaderIndex(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> headerRow, string name, StringComparer comparer)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("var count = headerRow.ColumnCount;");
+        builder.AppendLine("for (int i = 0; i < count; i++)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("if (comparer.Equals(headerRow.GetValueString(i), name))");
+        builder.AppendLine("    return i;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine("return -1;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitCharCreateParseExceptionMethod(SourceBuilder builder)
+    {
+        builder.AppendLine("private static Exception CreateParseException(ReadOnlySpan<char> value, string columnName, int rowNumber, int columnIndex)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("var str = new string(value);");
+        builder.AppendLine("var fieldValue = str.Length > 100 ? str[..100] + \"...\" : str;");
+        builder.AppendLine($"return new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, $\"Failed to parse column '{{columnName}}'.\", rowNumber, columnIndex + 1, fieldValue);");
         builder.Unindent();
         builder.AppendLine("}");
         builder.AppendLine();

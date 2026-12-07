@@ -12,20 +12,8 @@ namespace HeroParser.Generators;
 /// Generates inline binder classes for maximum performance binding.
 /// </summary>
 [Generator(LanguageNames.CSharp)]
-public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
+public sealed class CsvRecordBinderGenerator : IIncrementalGenerator
 {
-    private const string GENERATED_BYTE_NAMESPACE = "HeroParser.SeparatedValues.Reading.Binding";
-    private const string BINDER_FACTORY_TYPE = "global::HeroParser.SeparatedValues.Reading.Binders.CsvRecordBinderFactory";
-    private const string BYTE_BINDER_INTERFACE_TYPE = "global::HeroParser.SeparatedValues.Reading.Binders.ICsvSourceBinder<byte, ";
-    private const string BYTE_ROW_TYPE = "global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<byte>";
-    private const string OPTIONS_TYPE = "global::HeroParser.SeparatedValues.Reading.Records.CsvRecordOptions";
-    private const string EXCEPTION_TYPE = "global::HeroParser.SeparatedValues.Core.CsvException";
-    private const string ERROR_CODE_TYPE = "global::HeroParser.SeparatedValues.Core.CsvErrorCode";
-    private const string WRITER_TYPE = "global::HeroParser.SeparatedValues.Writing.CsvRecordWriter";
-    private const string WRITER_FACTORY_TYPE = "global::HeroParser.SeparatedValues.Writing.CsvRecordWriterFactory";
-    private const string EXCEL_WRITER_TYPE = "global::HeroParser.Excels.Writing.ExcelRecordWriter";
-    private const string EXCEL_WRITER_FACTORY_TYPE = "global::HeroParser.Excels.Writing.ExcelRecordWriterFactory";
-
     private static readonly string[] generateAttributeNames =
     [
         "HeroParser.GenerateBinderAttribute"
@@ -67,11 +55,11 @@ public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
         {
             var all = descriptors.Where(x => x is not null).ToList();
             if (all.Count > 0)
-                EmitRegistration(spc, all!);
+                CsvRegistrationEmitter.EmitRegistration(spc, all!);
         });
     }
 
-    private static TypeDescriptor? TransformToDescriptor(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
+    private static CsvTypeDescriptor? TransformToDescriptor(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
     {
         if (ctx.TargetSymbol is not INamedTypeSymbol symbol)
             return null;
@@ -83,7 +71,7 @@ public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
         return BuildDescriptor(target, ct);
     }
 
-    private static void EmitTypedBinder(SourceProductionContext context, TypeDescriptor descriptor)
+    private static void EmitTypedBinder(SourceProductionContext context, CsvTypeDescriptor descriptor)
     {
         // Report diagnostics
         foreach (var diag in descriptor.Diagnostics)
@@ -91,8 +79,8 @@ public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
             context.ReportDiagnostic(diag);
         }
 
-        var binderMembers = GetMembersWithSetters(descriptor.Members);
-        var writerMembers = GetMembersWithGetters(descriptor.Members);
+        var binderMembers = CsvGeneratorTypes.GetMembersWithSetters(descriptor.Members);
+        var writerMembers = CsvGeneratorTypes.GetMembersWithGetters(descriptor.Members);
         if (binderMembers.Count == 0 && writerMembers.Count == 0)
             return;
 
@@ -110,10 +98,10 @@ public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
             byteBuilder.AppendLine("using System.Text;");
             byteBuilder.AppendLine("using HeroParser.Validation;");
             byteBuilder.AppendLine();
-            byteBuilder.AppendLine($"namespace {GENERATED_BYTE_NAMESPACE};");
+            byteBuilder.AppendLine($"namespace {CsvGeneratorTypes.GENERATED_BYTE_NAMESPACE};");
             byteBuilder.AppendLine();
 
-            EmitInlineByteBinderClass(byteBuilder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
+            CsvByteBinderEmitter.EmitInlineByteBinderClass(byteBuilder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
 
             context.AddSource($"CsvInlineByteSourceBinder.{descriptor.SafeClassName}.g.cs", byteBuilder.ToString());
 
@@ -128,10 +116,10 @@ public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
             charBuilder.AppendLine("using System.Text;");
             charBuilder.AppendLine("using HeroParser.Validation;");
             charBuilder.AppendLine();
-            charBuilder.AppendLine($"namespace {GENERATED_BYTE_NAMESPACE};");
+            charBuilder.AppendLine($"namespace {CsvGeneratorTypes.GENERATED_BYTE_NAMESPACE};");
             charBuilder.AppendLine();
 
-            EmitInlineCharBinderClass(charBuilder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
+            CsvCharBinderEmitter.EmitInlineCharBinderClass(charBuilder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
 
             context.AddSource($"CsvInlineCharSourceBinder.{descriptor.SafeClassName}.g.cs", charBuilder.ToString());
         }
@@ -150,41 +138,19 @@ public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
             writerBuilder.AppendLine("using System.Text;");
             writerBuilder.AppendLine("using System.Threading.Tasks;");
             writerBuilder.AppendLine();
-            writerBuilder.AppendLine($"namespace {GENERATED_BYTE_NAMESPACE};");
+            writerBuilder.AppendLine($"namespace {CsvGeneratorTypes.GENERATED_BYTE_NAMESPACE};");
             writerBuilder.AppendLine();
 
-            EmitInlineSourceWriterClass(writerBuilder, descriptor.FullyQualifiedName, descriptor.SafeClassName, writerMembers, descriptor.IsValueType);
+            CsvWriterEmitter.EmitInlineSourceWriterClass(writerBuilder, descriptor.FullyQualifiedName, descriptor.SafeClassName, writerMembers, descriptor.IsValueType);
 
             context.AddSource($"CsvInlineSourceWriter.{descriptor.SafeClassName}.g.cs", writerBuilder.ToString());
         }
     }
 
-    private static List<MemberDescriptor> GetMembersWithSetters(IReadOnlyList<MemberDescriptor> members)
-    {
-        var result = new List<MemberDescriptor>(members.Count);
-        foreach (var m in members)
-        {
-            if (m.SetterFactory != null)
-                result.Add(m);
-        }
-        return result;
-    }
-
-    private static List<MemberDescriptor> GetMembersWithGetters(IReadOnlyList<MemberDescriptor> members)
-    {
-        var result = new List<MemberDescriptor>(members.Count);
-        foreach (var m in members)
-        {
-            if (m.GetterFactory != null)
-                result.Add(m);
-        }
-        return result;
-    }
-
-    private static TypeDescriptor? BuildDescriptor(RecordTypeTarget target, CancellationToken ct)
+    private static CsvTypeDescriptor? BuildDescriptor(RecordTypeTarget target, CancellationToken ct)
     {
         var type = target.Symbol;
-        var members = new List<MemberDescriptor>();
+        var members = new List<CsvMemberDescriptor>();
         var diagnostics = new List<Diagnostic>();
 
         foreach (var property in type.GetMembers().OfType<IPropertySymbol>())
@@ -251,7 +217,7 @@ public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
             var setterFactory = hasSetter ? target.CreateSetterExpression(property.Name, typeName) : null;
             var getterFactory = hasGetter ? target.CreateGetterExpression(property.Name) : null;
 
-            members.Add(new MemberDescriptor(
+            members.Add(new CsvMemberDescriptor(
                 property.Name,
                 headerLiteral,
                 attributeIndex,
@@ -278,36 +244,6 @@ public sealed partial class CsvRecordBinderGenerator : IIncrementalGenerator
         if (members.Count == 0 && diagnostics.Count == 0)
             return null;
 
-        return new TypeDescriptor(target.FullyQualifiedName, target.SafeClassName, members, diagnostics, type.IsValueType);
+        return new CsvTypeDescriptor(target.FullyQualifiedName, target.SafeClassName, members, diagnostics, type.IsValueType);
     }
-
-    private sealed record TypeDescriptor(
-        string FullyQualifiedName,
-        string SafeClassName,
-        IReadOnlyList<MemberDescriptor> Members,
-        IReadOnlyList<Diagnostic> Diagnostics,
-        bool IsValueType);
-
-    private sealed record MemberDescriptor(
-        string MemberName,
-        string HeaderName,
-        int? AttributeIndex,
-        string TypeName,
-        string TypeofTypeName,
-        string? Format,
-        string? SetterFactory,
-        string? GetterFactory,
-        string BaseTypeName,
-        bool IsNullable,
-        bool IsEnum,
-        bool IsReferenceType,
-        string UnderlyingTypeName,
-        bool IsSpanParsable,
-        bool IsUtf8SpanParsable,
-        bool IsSpanFormattable,
-        bool IsFormattable,
-        bool IsReadOnlyMemoryChar,
-        ParsedValidationRules Validation,
-        string? WriteFormat,
-        bool ExcludeIfAllEmpty);
 }

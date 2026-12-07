@@ -1,15 +1,11 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-
 namespace HeroParser.Generators;
 
-public sealed partial class CsvRecordBinderGenerator
+/// <summary>
+/// Emits inline UTF-8 byte-span property parsing statements for CSV record binders.
+/// </summary>
+internal readonly struct CsvByteParsingEmitter
 {
-    private static void EmitByteInlineParsingLogic(SourceBuilder builder, MemberDescriptor member, bool useLocalForValidation)
+    internal static void EmitByteInlineParsingLogic(SourceBuilder builder, CsvMemberDescriptor member, bool useLocalForValidation)
     {
         var propertyName = member.MemberName;
 
@@ -44,7 +40,7 @@ public sealed partial class CsvRecordBinderGenerator
                     return;
 
                 case PrimitiveParseCategory.TimeSpan:
-                    EmitDateTimeParsingWithFormat(builder, member, primitive.TryParseMethod, isByte: true);
+                    CsvCharParsingEmitter.EmitDateTimeParsingWithFormat(builder, member, primitive.TryParseMethod, isByte: true);
                     return;
 
                 case PrimitiveParseCategory.Guid:
@@ -52,15 +48,15 @@ public sealed partial class CsvRecordBinderGenerator
                     return;
 
                 case PrimitiveParseCategory.Char:
-                    EmitTryParseScalar(builder, member, primitive.TryParseMethod, isByte: true);
+                    CsvCharParsingEmitter.EmitTryParseScalar(builder, member, primitive.TryParseMethod, isByte: true);
                     return;
 
                 case PrimitiveParseCategory.Uri:
-                    EmitUriParsing(builder, member, isByte: true);
+                    CsvCharParsingEmitter.EmitUriParsing(builder, member, isByte: true);
                     return;
 
                 case PrimitiveParseCategory.ByteArray:
-                    EmitBase64BytesParsing(builder, member, isByte: true);
+                    CsvCharParsingEmitter.EmitBase64BytesParsing(builder, member, isByte: true);
                     return;
 
                 default:
@@ -74,7 +70,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
         else if (member.IsUtf8SpanParsable || member.IsSpanParsable)
         {
-            EmitSpanParsableParsing(builder, member, isByte: true);
+            CsvCharParsingEmitter.EmitSpanParsableParsing(builder, member, isByte: true);
         }
         else if (useLocalForValidation)
         {
@@ -89,7 +85,7 @@ public sealed partial class CsvRecordBinderGenerator
 
     private static void EmitByteNumericParsing(
         SourceBuilder builder,
-        MemberDescriptor member,
+        CsvMemberDescriptor member,
         string parseMethod,
         bool passCulture,
         bool useLocalForValidation)
@@ -128,7 +124,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitByteBooleanParsing(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitByteBooleanParsing(SourceBuilder builder, CsvMemberDescriptor member)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -146,7 +142,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitByteDateTimeParsing(SourceBuilder builder, MemberDescriptor member, string parseMethod)
+    private static void EmitByteDateTimeParsing(SourceBuilder builder, CsvMemberDescriptor member, string parseMethod)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -174,7 +170,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitByteGuidParsing(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitByteGuidParsing(SourceBuilder builder, CsvMemberDescriptor member)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -192,7 +188,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitByteEnumParsing(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitByteEnumParsing(SourceBuilder builder, CsvMemberDescriptor member)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";

@@ -1,15 +1,13 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class CsvRecordBinderGenerator
+/// <summary>
+/// Emits direct CSV record writer classes (<c>ICsvSourceWriter&lt;T&gt;</c>).
+/// </summary>
+internal readonly struct CsvWriterEmitter
 {
-    private static void EmitInlineSourceWriterClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<MemberDescriptor> members, bool isValueType)
+    internal static void EmitInlineSourceWriterClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<CsvMemberDescriptor> members, bool isValueType)
     {
         var writerClassName = $"CsvInlineSourceWriter_{safeClassName}";
         builder.AppendLine($"internal sealed class {writerClassName} : global::HeroParser.SeparatedValues.Writing.ICsvSourceWriter<{fullyQualifiedName}>");
@@ -91,7 +89,7 @@ public sealed partial class CsvRecordBinderGenerator
         builder.AppendLine("}");
     }
 
-    private static bool IsBuiltInCsvWriteType(string baseType) => baseType switch
+    internal static bool IsBuiltInCsvWriteType(string baseType) => baseType switch
     {
         "string" or "System.String"
             or "int" or "System.Int32"
@@ -122,7 +120,7 @@ public sealed partial class CsvRecordBinderGenerator
         _ => false
     };
 
-    private static void EmitCsvWriteField(SourceBuilder builder, MemberDescriptor member, bool isAsync)
+    private static void EmitCsvWriteField(SourceBuilder builder, CsvMemberDescriptor member, bool isAsync)
     {
         var baseType = member.BaseTypeName;
         var propertyName = member.MemberName;

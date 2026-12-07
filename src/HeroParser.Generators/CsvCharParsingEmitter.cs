@@ -1,15 +1,11 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-
 namespace HeroParser.Generators;
 
-public sealed partial class CsvRecordBinderGenerator
+/// <summary>
+/// Emits inline char-span property parsing statements for CSV record binders.
+/// </summary>
+internal readonly struct CsvCharParsingEmitter
 {
-    private static void EmitCharInlineParsingLogic(SourceBuilder builder, MemberDescriptor member, bool useLocalForValidation)
+    internal static void EmitCharInlineParsingLogic(SourceBuilder builder, CsvMemberDescriptor member, bool useLocalForValidation)
     {
         var propertyName = member.MemberName;
 
@@ -87,46 +83,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitCharNumericParsing(
-        SourceBuilder builder,
-        MemberDescriptor member,
-        string parseMethod,
-        bool passCulture,
-        bool useLocalForValidation)
-    {
-        var propertyName = member.MemberName;
-        var indexField = $"_{propertyName}Index";
-        var isNullable = member.IsNullable;
-
-        string tryCondition = passCulture
-            ? $"column.{parseMethod}(out var parsed_{propertyName}, _culture)"
-            : $"column.{parseMethod}(out var parsed_{propertyName})";
-
-        builder.AppendLine($"if ({tryCondition})");
-        if (useLocalForValidation)
-        {
-            builder.AppendLine("{");
-            builder.Indent();
-            builder.AppendLine($"_val_{propertyName} = parsed_{propertyName};");
-            builder.AppendLine($"instance.{propertyName} = parsed_{propertyName};");
-            builder.Unindent();
-            builder.AppendLine("}");
-        }
-        else
-        {
-            builder.AppendLine($"    instance.{propertyName} = parsed_{propertyName};");
-        }
-        if (!isNullable)
-        {
-            if (member.Validation.NotNull)
-                builder.AppendLine("else if (!IsAllAsciiWhiteSpace(span))");
-            else
-                builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
-        }
-    }
-
-    private static void EmitTryParseScalar(SourceBuilder builder, MemberDescriptor member, string parseMethod, bool isByte)
+    internal static void EmitTryParseScalar(SourceBuilder builder, CsvMemberDescriptor member, string parseMethod, bool isByte)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -144,7 +101,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitDateTimeParsingWithFormat(SourceBuilder builder, MemberDescriptor member, string parseMethod, bool isByte)
+    internal static void EmitDateTimeParsingWithFormat(SourceBuilder builder, CsvMemberDescriptor member, string parseMethod, bool isByte)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -166,7 +123,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitUriParsing(SourceBuilder builder, MemberDescriptor member, bool isByte)
+    internal static void EmitUriParsing(SourceBuilder builder, CsvMemberDescriptor member, bool isByte)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -193,7 +150,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitBase64BytesParsing(SourceBuilder builder, MemberDescriptor member, bool isByte)
+    internal static void EmitBase64BytesParsing(SourceBuilder builder, CsvMemberDescriptor member, bool isByte)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -220,7 +177,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitSpanParsableParsing(SourceBuilder builder, MemberDescriptor member, bool isByte)
+    internal static void EmitSpanParsableParsing(SourceBuilder builder, CsvMemberDescriptor member, bool isByte)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -266,7 +223,46 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitCharBooleanParsing(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitCharNumericParsing(
+        SourceBuilder builder,
+        CsvMemberDescriptor member,
+        string parseMethod,
+        bool passCulture,
+        bool useLocalForValidation)
+    {
+        var propertyName = member.MemberName;
+        var indexField = $"_{propertyName}Index";
+        var isNullable = member.IsNullable;
+
+        string tryCondition = passCulture
+            ? $"column.{parseMethod}(out var parsed_{propertyName}, _culture)"
+            : $"column.{parseMethod}(out var parsed_{propertyName})";
+
+        builder.AppendLine($"if ({tryCondition})");
+        if (useLocalForValidation)
+        {
+            builder.AppendLine("{");
+            builder.Indent();
+            builder.AppendLine($"_val_{propertyName} = parsed_{propertyName};");
+            builder.AppendLine($"instance.{propertyName} = parsed_{propertyName};");
+            builder.Unindent();
+            builder.AppendLine("}");
+        }
+        else
+        {
+            builder.AppendLine($"    instance.{propertyName} = parsed_{propertyName};");
+        }
+        if (!isNullable)
+        {
+            if (member.Validation.NotNull)
+                builder.AppendLine("else if (!IsAllAsciiWhiteSpace(span))");
+            else
+                builder.AppendLine("else");
+            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+        }
+    }
+
+    private static void EmitCharBooleanParsing(SourceBuilder builder, CsvMemberDescriptor member)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -284,7 +280,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitCharDateTimeParsing(SourceBuilder builder, MemberDescriptor member, string parseMethod)
+    private static void EmitCharDateTimeParsing(SourceBuilder builder, CsvMemberDescriptor member, string parseMethod)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -310,7 +306,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitCharGuidParsing(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitCharGuidParsing(SourceBuilder builder, CsvMemberDescriptor member)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";
@@ -328,7 +324,7 @@ public sealed partial class CsvRecordBinderGenerator
         }
     }
 
-    private static void EmitCharEnumParsing(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitCharEnumParsing(SourceBuilder builder, CsvMemberDescriptor member)
     {
         var propertyName = member.MemberName;
         var indexField = $"_{propertyName}Index";

@@ -12,7 +12,13 @@ namespace HeroParser.Excels.Writing;
 internal readonly struct ExcelCellValueWriter
 {
     private static readonly DateTime excelFirstExactSerialDateTime = new(1900, 3, 1);
-    private static readonly DateOnly excelFirstExactSerialDateOnly = new(1900, 3, 1);
+    internal static readonly DateOnly ExcelFirstExactSerialDateOnly = new(1900, 3, 1);
+
+    internal static bool IsExcelNumericDouble(double value)
+        => double.IsNormal(value) || BitConverter.DoubleToInt64Bits(value) is 0L or long.MinValue;
+
+    internal static bool RequiresTextDateTimeFallback(DateTime value)
+        => value < excelFirstExactSerialDateTime || value.Ticks % TimeSpan.TicksPerSecond != 0;
 
     internal void WriteCellValue(
         XlsxWriter.SheetWriter sheetWriter,
@@ -49,7 +55,7 @@ internal readonly struct ExcelCellValueWriter
             case DateTime dt:
                 if (format is not null || options.DateTimeFormat is not null)
                     WriteCellSpanFormattable(sheetWriter, columnIndex, dt, format ?? options.DateTimeFormat, culture, styleIndex);
-                else if (dt < excelFirstExactSerialDateTime || dt.Ticks % TimeSpan.TicksPerSecond != 0)
+                else if (RequiresTextDateTimeFallback(dt))
                     WriteCellSpanFormattable(sheetWriter, columnIndex, dt, "yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture, styleIndex);
                 else
                     sheetWriter.WriteCellDate(columnIndex, dt, styleIndex);
@@ -65,7 +71,7 @@ internal readonly struct ExcelCellValueWriter
                 {
                     if (format is not null || options.DateOnlyFormat is not null)
                         WriteCellSpanFormattable(sheetWriter, columnIndex, d, format ?? options.DateOnlyFormat, culture, styleIndex);
-                    else if (d < excelFirstExactSerialDateOnly)
+                    else if (d < ExcelFirstExactSerialDateOnly)
                         WriteCellSpanFormattable(sheetWriter, columnIndex, d, "yyyy-MM-dd", CultureInfo.InvariantCulture, styleIndex);
                     else
                         sheetWriter.WriteCellDate(columnIndex, d.ToDateTime(TimeOnly.MinValue), styleIndex);
@@ -210,19 +216,19 @@ internal readonly struct ExcelCellValueWriter
         }
 
         double num = double.CreateChecked(value);
-        if (num == 0d || double.IsNormal(num))
+        if (IsExcelNumericDouble(num))
             sheetWriter.WriteCellNumber(columnIndex, num, styleIndex);
         else
             WriteCellSpanFormattable(sheetWriter, columnIndex, value, format: null, culture, styleIndex);
     }
 
-    private static void WriteCellSpanFormattable<TValue>(
+    internal static void WriteCellSpanFormattable<TValue>(
         XlsxWriter.SheetWriter sheetWriter,
         int columnIndex,
         TValue value,
         string? format,
         CultureInfo culture,
-        int? styleIndex)
+        int? styleIndex = null)
         where TValue : ISpanFormattable
     {
         Span<char> tmp = stackalloc char[128];

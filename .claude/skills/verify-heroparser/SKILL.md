@@ -52,7 +52,7 @@ Every row was run once against `main` at the commit in "Last verified" (net10.0 
 
 | Feature | Code entry points | How to exercise it for real | Evidence to capture | Neighbours at risk |
 |---|---|---|---|---|
-| Quick inspect | `src/HeroParser.Cli/CliCommands.Inspect.cs`, `CsvDelimiterDetector` | `$CLI inspect data.csv`; `--save-plan p.json` then `validate --plan p.json` | Delimiter `,` at 100/100, `Columns 4`, `Data rows inspected 3`, exit 0; saved plan refuses to overwrite | detect, validate `--plan`, convert `--plan` |
+| Quick inspect | `src/HeroParser.Cli/CliInspectCommand.cs`, `CsvDelimiterDetector` | `$CLI inspect data.csv`; `--save-plan p.json` then `validate --plan p.json` | Delimiter `,` at 100/100, `Columns 4`, `Data rows inspected 3`, exit 0; saved plan refuses to overwrite | detect, validate `--plan`, convert `--plan` |
 | Delimiter/encoding detect | `CliCommands.cs` (`detect`), `src/HeroParser/SeparatedValues/Detection/` | `$CLI detect data.csv` | Detected delimiter and confidence table, exit 0 | inspect, validate auto-detect |
 | Structural validation | `CliCommands.cs` (`validate`), `CsvValidationReport.cs`, `src/HeroParser/SeparatedValues/Validation/` | `$CLI validate data.csv`; `$CLI validate bad.csv`; `--report r.json` | Valid file: "File structure is completely valid", exit 0. `bad.csv`: error table (unclosed quote "quote started at position 2"), **exit 1** | inspect plans, row parser diagnostics (`CsvRowParser.ParseRow`) |
 | Profile | `DynamicProfiler.cs`, `Utf8ProfileCache.cs`, `CsvRowBatchSource.cs` | `$CLI profile data.csv` | Types Integer/String/Decimal/String, ranges `[1.00 to 3.00]`, category counts, exit 0 | query/ask (uses the same profile), schema |

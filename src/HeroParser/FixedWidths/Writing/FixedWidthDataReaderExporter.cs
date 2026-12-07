@@ -8,116 +8,15 @@ using HeroParser.Internal;
 namespace HeroParser.FixedWidths.Writing;
 
 /// <summary>
-/// Plans sequential forward-only reads across potentially reordered or duplicated fixed-width column mappings.
-/// </summary>
-internal readonly struct FixedWidthDataReaderReadPlan
-{
-    internal bool NeedsBufferedRead { get; }
-    internal int[] UniqueOrdinals { get; }
-    internal int[] LayoutToSlot { get; }
-
-    private FixedWidthDataReaderReadPlan(bool needsBufferedRead, int[] uniqueOrdinals, int[] layoutToSlot)
-    {
-        NeedsBufferedRead = needsBufferedRead;
-        UniqueOrdinals = uniqueOrdinals;
-        LayoutToSlot = layoutToSlot;
-    }
-
-    internal static FixedWidthDataReaderReadPlan Create(int[] ordinals)
-    {
-        bool strictlyIncreasing = true;
-        int lastOrdinal = -1;
-        for (int i = 0; i < ordinals.Length; i++)
-        {
-            int ordinal = ordinals[i];
-            if (ordinal < 0)
-                continue;
-
-            if (ordinal <= lastOrdinal)
-            {
-                strictlyIncreasing = false;
-                break;
-            }
-            lastOrdinal = ordinal;
-        }
-
-        if (strictlyIncreasing)
-            return new FixedWidthDataReaderReadPlan(false, [], []);
-
-        var uniqueList = new List<int>(ordinals.Length);
-        for (int i = 0; i < ordinals.Length; i++)
-        {
-            int ordinal = ordinals[i];
-            if (ordinal >= 0 && !uniqueList.Contains(ordinal))
-                uniqueList.Add(ordinal);
-        }
-        uniqueList.Sort();
-        int[] uniqueOrdinals = [.. uniqueList];
-
-        var layoutToSlot = new int[ordinals.Length];
-        for (int i = 0; i < ordinals.Length; i++)
-            layoutToSlot[i] = ordinals[i] < 0 ? -1 : Array.BinarySearch(uniqueOrdinals, ordinals[i]);
-
-        return new FixedWidthDataReaderReadPlan(true, uniqueOrdinals, layoutToSlot);
-    }
-}
-
-/// <summary>
 /// Streams <see cref="IDataReader"/> and <see cref="DbDataReader"/> rows into fixed-width writers without reflection.
 /// </summary>
 internal sealed class FixedWidthDataReaderExporter
 {
     internal void ValidateColumns(IReadOnlyList<FixedWidthFieldDefinition> columns)
-    {
-        ArgumentNullException.ThrowIfNull(columns);
-        if (columns.Count == 0)
-            throw new ArgumentException("At least one column definition is required.", nameof(columns));
-        for (int i = 0; i < columns.Count; i++)
-        {
-            if (columns[i] is null)
-                throw new ArgumentException($"Column definition at index {i} cannot be null.", nameof(columns));
-        }
-    }
+        => FixedWidthDataReaderReadPlan.ValidateColumns(columns);
 
     internal int[] ResolveColumnOrdinals(IDataReader reader, IReadOnlyList<FixedWidthFieldDefinition> columns)
-    {
-        int fieldCount = reader.FieldCount;
-        var ordinals = new int[columns.Count];
-        for (int i = 0; i < columns.Count; i++)
-        {
-            string targetName = columns[i].Name;
-            int found = -1;
-            for (int j = 0; j < fieldCount; j++)
-            {
-                if (string.Equals(reader.GetName(j), targetName, StringComparison.Ordinal))
-                {
-                    found = j;
-                    break;
-                }
-            }
-
-            if (found < 0)
-            {
-                int caseInsensitiveMatches = 0;
-                for (int j = 0; j < fieldCount; j++)
-                {
-                    if (string.Equals(reader.GetName(j), targetName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        if (caseInsensitiveMatches == 0)
-                            found = j;
-                        caseInsensitiveMatches++;
-                    }
-                }
-
-                if (caseInsensitiveMatches > 1)
-                    throw new InvalidOperationException(
-                        $"Column '{targetName}' matches multiple DataReader columns case-insensitively. Specify the exact column name.");
-            }
-
-            ordinals[i] = found;
-        }
-        return ordinals;
-    }
+        => FixedWidthDataReaderReadPlan.ResolveColumnOrdinals(reader, columns);
 
     internal void Write(
         TextWriter writer,
@@ -268,7 +167,7 @@ internal sealed class FixedWidthDataReaderExporter
                 for (int s = 0; s < readPlan.UniqueOrdinals.Length; s++)
                 {
                     int ordinal = readPlan.UniqueOrdinals[s];
-                    rowBuffer[s] = ReadBufferedCell(reader, ordinal, plan[ordinal]);
+                    rowBuffer[s] = FixedWidthDataReaderCellWriter.ReadBufferedCell(reader, ordinal, plan[ordinal]);
                 }
 
                 for (int i = 0; i < columns.Count; i++)
@@ -281,7 +180,7 @@ internal sealed class FixedWidthDataReaderExporter
                         continue;
                     }
 
-                    WriteBufferedCell(fixedWriter, in rowBuffer[slot], col, nullValue);
+                    FixedWidthDataReaderCellWriter.WriteBufferedCell(fixedWriter, in rowBuffer[slot], col, nullValue);
                 }
             }
             else
@@ -303,7 +202,7 @@ internal sealed class FixedWidthDataReaderExporter
                         continue;
                     }
 
-                    WriteSequentialCell(fixedWriter, reader, ordinal, kind, col, nullValue);
+                    FixedWidthDataReaderCellWriter.WriteSequentialCell(fixedWriter, reader, ordinal, kind, col, nullValue);
                 }
             }
             fixedWriter.EndRow();
@@ -358,7 +257,7 @@ internal sealed class FixedWidthDataReaderExporter
                     for (int s = 0; s < readPlan.UniqueOrdinals.Length; s++)
                     {
                         int ordinal = readPlan.UniqueOrdinals[s];
-                        rowBuffer[s] = await ReadBufferedCellAsync(reader, ordinal, plan[ordinal], useAsyncFieldValues, cancellationToken).ConfigureAwait(false);
+                        rowBuffer[s] = await FixedWidthDataReaderCellWriter.ReadBufferedCellAsync(reader, ordinal, plan[ordinal], useAsyncFieldValues, cancellationToken).ConfigureAwait(false);
                     }
 
                     for (int i = 0; i < columns.Count; i++)
@@ -371,7 +270,7 @@ internal sealed class FixedWidthDataReaderExporter
                             continue;
                         }
 
-                        await WriteBufferedCellAsync(
+                        await FixedWidthDataReaderCellWriter.WriteBufferedCellAsync(
                             fixedWriter,
                             rowBuffer[slot],
                             col,
@@ -402,12 +301,12 @@ internal sealed class FixedWidthDataReaderExporter
 
                         if (useAsyncFieldValues)
                         {
-                            await WriteSequentialCellAsyncFieldValues(
+                            await FixedWidthDataReaderCellWriter.WriteSequentialCellAsyncFieldValues(
                                 fixedWriter, reader, ordinal, kind, col, nullValue, numberFormat, dateTimeFormat, cancellationToken).ConfigureAwait(false);
                         }
                         else
                         {
-                            await WriteSequentialCellSyncFieldValuesAsync(
+                            await FixedWidthDataReaderCellWriter.WriteSequentialCellSyncFieldValuesAsync(
                                 fixedWriter, reader, ordinal, kind, col, nullValue, numberFormat, dateTimeFormat, cancellationToken).ConfigureAwait(false);
                         }
                     }
@@ -418,410 +317,5 @@ internal sealed class FixedWidthDataReaderExporter
         }
 
         await fixedWriter.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private static void WriteSequentialCell(
-        FixedWidthStreamWriter fixedWriter,
-        IDataReader reader,
-        int ordinal,
-        DataReaderColumnKind kind,
-        FixedWidthFieldDefinition col,
-        string nullValue)
-    {
-        switch (kind)
-        {
-            case DataReaderColumnKind.String:
-                {
-                    object? raw = reader.GetValue(ordinal);
-                    if (raw is null or DBNull)
-                        fixedWriter.WriteField(nullValue, col.Width, col.Alignment, col.PadChar);
-                    else if (raw is string str)
-                        fixedWriter.WriteField(str, col.Width, col.Alignment, col.PadChar);
-                    else
-                        fixedWriter.WriteField(raw, col.Width, col.Alignment, col.PadChar);
-                }
-                break;
-            case DataReaderColumnKind.Object:
-                {
-                    object? raw = reader.GetValue(ordinal);
-                    fixedWriter.WriteField(raw is DBNull ? null : raw, col.Width, col.Alignment, col.PadChar);
-                }
-                break;
-            case DataReaderColumnKind.Int32:
-                fixedWriter.WriteField(reader.GetInt32(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Int64:
-                fixedWriter.WriteField(reader.GetInt64(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Int16:
-                fixedWriter.WriteInt16Field(reader.GetInt16(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Byte:
-                fixedWriter.WriteByteField(reader.GetByte(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Single:
-                fixedWriter.WriteFloatField(reader.GetFloat(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Double:
-                fixedWriter.WriteField(reader.GetDouble(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Decimal:
-                fixedWriter.WriteField(reader.GetDecimal(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Boolean:
-                fixedWriter.WriteField(reader.GetBoolean(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.DateTime:
-                fixedWriter.WriteField(reader.GetDateTime(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Guid:
-                fixedWriter.WriteField(reader.GetGuid(ordinal), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Char:
-                {
-                    Span<char> chBuf = [reader.GetChar(ordinal)];
-                    fixedWriter.WriteField(chBuf, col.Width, col.Alignment, col.PadChar);
-                }
-                break;
-            default:
-                break;
-        }
-    }
-
-    private static async ValueTask WriteSequentialCellAsyncFieldValues(
-        FixedWidthAsyncStreamWriter fixedWriter,
-        DbDataReader reader,
-        int ordinal,
-        DataReaderColumnKind kind,
-        FixedWidthFieldDefinition col,
-        string nullValue,
-        string? numberFormat,
-        string? dateTimeFormat,
-        CancellationToken cancellationToken)
-    {
-        switch (kind)
-        {
-            case DataReaderColumnKind.String:
-                {
-                    string? str = await reader.GetFieldValueAsync<string?>(ordinal, cancellationToken).ConfigureAwait(false);
-                    if (str is null)
-                        await fixedWriter.WriteFieldAsync(nullValue.AsMemory(), col.Width, col.Alignment, col.PadChar, cancellationToken).ConfigureAwait(false);
-                    else
-                        await fixedWriter.WriteFieldAsync(str.AsMemory(), col.Width, col.Alignment, col.PadChar, cancellationToken).ConfigureAwait(false);
-                }
-                break;
-            case DataReaderColumnKind.Object:
-                {
-                    object? raw = await reader.GetFieldValueAsync<object?>(ordinal, cancellationToken).ConfigureAwait(false);
-                    await fixedWriter.WriteFieldAsync(raw is DBNull ? null : raw, col.Width, col.Alignment, col.PadChar, null, cancellationToken).ConfigureAwait(false);
-                }
-                break;
-            case DataReaderColumnKind.Int32:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<int>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Int64:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<long>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Int16:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<short>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Byte:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<byte>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Single:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<float>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Double:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<double>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Decimal:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<decimal>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Boolean:
-                await fixedWriter.WriteBoolFieldAsync(await reader.GetFieldValueAsync<bool>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.DateTime:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<DateTime>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, dateTimeFormat, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Guid:
-                await fixedWriter.WriteSpanFormattableFieldAsync(await reader.GetFieldValueAsync<Guid>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, format: null, cancellationToken).ConfigureAwait(false);
-                break;
-            case DataReaderColumnKind.Char:
-                await fixedWriter.WriteCharFieldAsync(await reader.GetFieldValueAsync<char>(ordinal, cancellationToken).ConfigureAwait(false), col.Width, col.Alignment, col.PadChar, cancellationToken).ConfigureAwait(false);
-                break;
-            default:
-                break;
-        }
-    }
-
-    private static ValueTask WriteSequentialCellSyncFieldValuesAsync(
-        FixedWidthAsyncStreamWriter fixedWriter,
-        DbDataReader reader,
-        int ordinal,
-        DataReaderColumnKind kind,
-        FixedWidthFieldDefinition col,
-        string nullValue,
-        string? numberFormat,
-        string? dateTimeFormat,
-        CancellationToken cancellationToken)
-    {
-        switch (kind)
-        {
-            case DataReaderColumnKind.String:
-                {
-                    object? raw = reader.GetValue(ordinal);
-                    if (raw is null or DBNull)
-                        return fixedWriter.WriteFieldAsync(nullValue.AsMemory(), col.Width, col.Alignment, col.PadChar, cancellationToken);
-                    if (raw is string str)
-                        return fixedWriter.WriteFieldAsync(str.AsMemory(), col.Width, col.Alignment, col.PadChar, cancellationToken);
-                    return fixedWriter.WriteFieldAsync(raw, col.Width, col.Alignment, col.PadChar, null, cancellationToken);
-                }
-            case DataReaderColumnKind.Object:
-                {
-                    object? raw = reader.GetValue(ordinal);
-                    return fixedWriter.WriteFieldAsync(raw is DBNull ? null : raw, col.Width, col.Alignment, col.PadChar, null, cancellationToken);
-                }
-            case DataReaderColumnKind.Int32:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetInt32(ordinal), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken);
-            case DataReaderColumnKind.Int64:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetInt64(ordinal), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken);
-            case DataReaderColumnKind.Int16:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetInt16(ordinal), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken);
-            case DataReaderColumnKind.Byte:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetByte(ordinal), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken);
-            case DataReaderColumnKind.Single:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetFloat(ordinal), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken);
-            case DataReaderColumnKind.Double:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetDouble(ordinal), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken);
-            case DataReaderColumnKind.Decimal:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetDecimal(ordinal), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken);
-            case DataReaderColumnKind.Boolean:
-                return fixedWriter.WriteBoolFieldAsync(reader.GetBoolean(ordinal), col.Width, col.Alignment, col.PadChar, cancellationToken);
-            case DataReaderColumnKind.DateTime:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetDateTime(ordinal), col.Width, col.Alignment, col.PadChar, dateTimeFormat, cancellationToken);
-            case DataReaderColumnKind.Guid:
-                return fixedWriter.WriteSpanFormattableFieldAsync(reader.GetGuid(ordinal), col.Width, col.Alignment, col.PadChar, format: null, cancellationToken);
-            case DataReaderColumnKind.Char:
-                return fixedWriter.WriteCharFieldAsync(reader.GetChar(ordinal), col.Width, col.Alignment, col.PadChar, cancellationToken);
-            default:
-                return ValueTask.CompletedTask;
-        }
-    }
-
-    private static BufferedCellValue ReadBufferedCell(IDataReader reader, int ordinal, DataReaderColumnKind kind)
-    {
-        if (kind is not (DataReaderColumnKind.String or DataReaderColumnKind.Object) && reader.IsDBNull(ordinal))
-            return BufferedCellValue.Null(kind);
-
-        return kind switch
-        {
-            DataReaderColumnKind.String => BufferedCellValue.FromObject(kind, reader.GetValue(ordinal)),
-            DataReaderColumnKind.Object => BufferedCellValue.FromObject(kind, reader.GetValue(ordinal)),
-            DataReaderColumnKind.Int32 => BufferedCellValue.FromInt64(kind, reader.GetInt32(ordinal)),
-            DataReaderColumnKind.Int64 => BufferedCellValue.FromInt64(kind, reader.GetInt64(ordinal)),
-            DataReaderColumnKind.Int16 => BufferedCellValue.FromInt64(kind, reader.GetInt16(ordinal)),
-            DataReaderColumnKind.Byte => BufferedCellValue.FromInt64(kind, reader.GetByte(ordinal)),
-            DataReaderColumnKind.Single => BufferedCellValue.FromSingle(reader.GetFloat(ordinal)),
-            DataReaderColumnKind.Double => BufferedCellValue.FromDouble(reader.GetDouble(ordinal)),
-            DataReaderColumnKind.Decimal => BufferedCellValue.FromDecimal(reader.GetDecimal(ordinal)),
-            DataReaderColumnKind.Boolean => BufferedCellValue.FromInt64(kind, reader.GetBoolean(ordinal) ? 1L : 0L),
-            DataReaderColumnKind.DateTime => BufferedCellValue.FromDateTime(reader.GetDateTime(ordinal)),
-            DataReaderColumnKind.Guid => BufferedCellValue.FromGuid(reader.GetGuid(ordinal)),
-            DataReaderColumnKind.Char => BufferedCellValue.FromInt64(kind, reader.GetChar(ordinal)),
-            _ => BufferedCellValue.Null(kind)
-        };
-    }
-
-    private static async ValueTask<BufferedCellValue> ReadBufferedCellAsync(
-        DbDataReader reader,
-        int ordinal,
-        DataReaderColumnKind kind,
-        bool useAsyncFieldValues,
-        CancellationToken cancellationToken)
-    {
-        if (await reader.IsDBNullAsync(ordinal, cancellationToken).ConfigureAwait(false))
-            return BufferedCellValue.Null(kind);
-
-        if (useAsyncFieldValues)
-        {
-            return kind switch
-            {
-                DataReaderColumnKind.String => BufferedCellValue.FromObject(kind, await reader.GetFieldValueAsync<string?>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Object => BufferedCellValue.FromObject(kind, await reader.GetFieldValueAsync<object?>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Int32 => BufferedCellValue.FromInt64(kind, await reader.GetFieldValueAsync<int>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Int64 => BufferedCellValue.FromInt64(kind, await reader.GetFieldValueAsync<long>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Int16 => BufferedCellValue.FromInt64(kind, await reader.GetFieldValueAsync<short>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Byte => BufferedCellValue.FromInt64(kind, await reader.GetFieldValueAsync<byte>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Single => BufferedCellValue.FromSingle(await reader.GetFieldValueAsync<float>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Double => BufferedCellValue.FromDouble(await reader.GetFieldValueAsync<double>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Decimal => BufferedCellValue.FromDecimal(await reader.GetFieldValueAsync<decimal>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Boolean => BufferedCellValue.FromInt64(kind, await reader.GetFieldValueAsync<bool>(ordinal, cancellationToken).ConfigureAwait(false) ? 1L : 0L),
-                DataReaderColumnKind.DateTime => BufferedCellValue.FromDateTime(await reader.GetFieldValueAsync<DateTime>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Guid => BufferedCellValue.FromGuid(await reader.GetFieldValueAsync<Guid>(ordinal, cancellationToken).ConfigureAwait(false)),
-                DataReaderColumnKind.Char => BufferedCellValue.FromInt64(kind, await reader.GetFieldValueAsync<char>(ordinal, cancellationToken).ConfigureAwait(false)),
-                _ => BufferedCellValue.Null(kind)
-            };
-        }
-
-        return kind switch
-        {
-            DataReaderColumnKind.String => BufferedCellValue.FromObject(kind, reader.GetValue(ordinal)),
-            DataReaderColumnKind.Object => BufferedCellValue.FromObject(kind, reader.GetValue(ordinal)),
-            DataReaderColumnKind.Int32 => BufferedCellValue.FromInt64(kind, reader.GetInt32(ordinal)),
-            DataReaderColumnKind.Int64 => BufferedCellValue.FromInt64(kind, reader.GetInt64(ordinal)),
-            DataReaderColumnKind.Int16 => BufferedCellValue.FromInt64(kind, reader.GetInt16(ordinal)),
-            DataReaderColumnKind.Byte => BufferedCellValue.FromInt64(kind, reader.GetByte(ordinal)),
-            DataReaderColumnKind.Single => BufferedCellValue.FromSingle(reader.GetFloat(ordinal)),
-            DataReaderColumnKind.Double => BufferedCellValue.FromDouble(reader.GetDouble(ordinal)),
-            DataReaderColumnKind.Decimal => BufferedCellValue.FromDecimal(reader.GetDecimal(ordinal)),
-            DataReaderColumnKind.Boolean => BufferedCellValue.FromInt64(kind, reader.GetBoolean(ordinal) ? 1L : 0L),
-            DataReaderColumnKind.DateTime => BufferedCellValue.FromDateTime(reader.GetDateTime(ordinal)),
-            DataReaderColumnKind.Guid => BufferedCellValue.FromGuid(reader.GetGuid(ordinal)),
-            DataReaderColumnKind.Char => BufferedCellValue.FromInt64(kind, reader.GetChar(ordinal)),
-            _ => BufferedCellValue.Null(kind)
-        };
-    }
-
-    private static void WriteBufferedCell(
-        FixedWidthStreamWriter fixedWriter,
-        in BufferedCellValue cell,
-        FixedWidthFieldDefinition col,
-        string nullValue)
-    {
-        if (cell.IsNull)
-        {
-            fixedWriter.WriteField(
-                cell.Kind == DataReaderColumnKind.Object ? null : nullValue,
-                col.Width,
-                col.Alignment,
-                col.PadChar);
-            return;
-        }
-
-        switch (cell.Kind)
-        {
-            case DataReaderColumnKind.String:
-                if (cell.ObjectValue is string str)
-                    fixedWriter.WriteField(str, col.Width, col.Alignment, col.PadChar);
-                else
-                    fixedWriter.WriteField(cell.ObjectValue, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Object:
-                fixedWriter.WriteField(cell.ObjectValue, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Int32:
-                fixedWriter.WriteField(unchecked((int)cell.Int64Value), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Int64:
-                fixedWriter.WriteField(cell.Int64Value, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Int16:
-                fixedWriter.WriteInt16Field(unchecked((short)cell.Int64Value), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Byte:
-                fixedWriter.WriteByteField(unchecked((byte)cell.Int64Value), col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Single:
-                fixedWriter.WriteFloatField(cell.SingleValue, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Double:
-                fixedWriter.WriteField(cell.DoubleValue, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Decimal:
-                fixedWriter.WriteField(cell.DecimalValue, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Boolean:
-                fixedWriter.WriteField(cell.Int64Value != 0, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.DateTime:
-                fixedWriter.WriteField(cell.DateTimeValue, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Guid:
-                fixedWriter.WriteField(cell.GuidValue, col.Width, col.Alignment, col.PadChar);
-                break;
-            case DataReaderColumnKind.Char:
-                {
-                    Span<char> chBuf = [unchecked((char)cell.Int64Value)];
-                    fixedWriter.WriteField(chBuf, col.Width, col.Alignment, col.PadChar);
-                }
-                break;
-            default:
-                break;
-        }
-    }
-
-    private static ValueTask WriteBufferedCellAsync(
-        FixedWidthAsyncStreamWriter fixedWriter,
-        BufferedCellValue cell,
-        FixedWidthFieldDefinition col,
-        string nullValue,
-        string? numberFormat,
-        string? dateTimeFormat,
-        CancellationToken cancellationToken)
-    {
-        if (cell.IsNull)
-        {
-            return cell.Kind == DataReaderColumnKind.Object
-                ? fixedWriter.WriteFieldAsync(null, col.Width, col.Alignment, col.PadChar, null, cancellationToken)
-                : fixedWriter.WriteFieldAsync(nullValue.AsMemory(), col.Width, col.Alignment, col.PadChar, cancellationToken);
-        }
-
-        return cell.Kind switch
-        {
-            DataReaderColumnKind.String => cell.ObjectValue is string str
-                ? fixedWriter.WriteFieldAsync(str.AsMemory(), col.Width, col.Alignment, col.PadChar, cancellationToken)
-                : fixedWriter.WriteFieldAsync(cell.ObjectValue, col.Width, col.Alignment, col.PadChar, null, cancellationToken),
-            DataReaderColumnKind.Object => fixedWriter.WriteFieldAsync(cell.ObjectValue, col.Width, col.Alignment, col.PadChar, null, cancellationToken),
-            DataReaderColumnKind.Int32 => fixedWriter.WriteSpanFormattableFieldAsync(unchecked((int)cell.Int64Value), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken),
-            DataReaderColumnKind.Int64 => fixedWriter.WriteSpanFormattableFieldAsync(cell.Int64Value, col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken),
-            DataReaderColumnKind.Int16 => fixedWriter.WriteSpanFormattableFieldAsync(unchecked((short)cell.Int64Value), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken),
-            DataReaderColumnKind.Byte => fixedWriter.WriteSpanFormattableFieldAsync(unchecked((byte)cell.Int64Value), col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken),
-            DataReaderColumnKind.Single => fixedWriter.WriteSpanFormattableFieldAsync(cell.SingleValue, col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken),
-            DataReaderColumnKind.Double => fixedWriter.WriteSpanFormattableFieldAsync(cell.DoubleValue, col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken),
-            DataReaderColumnKind.Decimal => fixedWriter.WriteSpanFormattableFieldAsync(cell.DecimalValue, col.Width, col.Alignment, col.PadChar, numberFormat, cancellationToken),
-            DataReaderColumnKind.Boolean => fixedWriter.WriteBoolFieldAsync(cell.Int64Value != 0, col.Width, col.Alignment, col.PadChar, cancellationToken),
-            DataReaderColumnKind.DateTime => fixedWriter.WriteSpanFormattableFieldAsync(cell.DateTimeValue, col.Width, col.Alignment, col.PadChar, dateTimeFormat, cancellationToken),
-            DataReaderColumnKind.Guid => fixedWriter.WriteSpanFormattableFieldAsync(cell.GuidValue, col.Width, col.Alignment, col.PadChar, format: null, cancellationToken),
-            DataReaderColumnKind.Char => fixedWriter.WriteCharFieldAsync(unchecked((char)cell.Int64Value), col.Width, col.Alignment, col.PadChar, cancellationToken),
-            _ => ValueTask.CompletedTask
-        };
-    }
-
-    internal struct BufferedCellValue
-    {
-        public DataReaderColumnKind Kind;
-        public bool IsNull;
-        public long Int64Value;
-        public float SingleValue;
-        public double DoubleValue;
-        public decimal DecimalValue;
-        public DateTime DateTimeValue;
-        public Guid GuidValue;
-        public object? ObjectValue;
-
-        public static BufferedCellValue Null(DataReaderColumnKind kind) => new() { Kind = kind, IsNull = true };
-
-        public static BufferedCellValue FromObject(DataReaderColumnKind kind, object? value)
-            => value is null or DBNull
-                ? new() { Kind = kind, IsNull = true }
-                : new() { Kind = kind, ObjectValue = value };
-
-        public static BufferedCellValue FromInt64(DataReaderColumnKind kind, long value)
-            => new() { Kind = kind, Int64Value = value };
-
-        public static BufferedCellValue FromSingle(float value)
-            => new() { Kind = DataReaderColumnKind.Single, SingleValue = value };
-
-        public static BufferedCellValue FromDouble(double value)
-            => new() { Kind = DataReaderColumnKind.Double, DoubleValue = value };
-
-        public static BufferedCellValue FromDecimal(decimal value)
-            => new() { Kind = DataReaderColumnKind.Decimal, DecimalValue = value };
-
-        public static BufferedCellValue FromDateTime(DateTime value)
-            => new() { Kind = DataReaderColumnKind.DateTime, DateTimeValue = value };
-
-        public static BufferedCellValue FromGuid(Guid value)
-            => new() { Kind = DataReaderColumnKind.Guid, GuidValue = value };
     }
 }

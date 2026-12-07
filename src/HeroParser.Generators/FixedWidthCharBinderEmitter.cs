@@ -1,19 +1,75 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class FixedWidthRecordBinderGenerator
+/// <summary>
+/// Emits fixed-width property descriptor classes and char-based inline source binder classes.
+/// </summary>
+internal readonly struct FixedWidthCharBinderEmitter
 {
-    private static void EmitGeneratedBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<MemberDescriptor> members)
+    internal static void EmitDescriptorClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<FixedWidthMemberDescriptor> members)
+    {
+        var descriptorClassName = $"FixedWidthDescriptor_{safeClassName}";
+
+        builder.AppendLine($"internal static class {descriptorClassName}");
+        builder.AppendLine("{");
+        builder.Indent();
+
+        // Emit static setter methods for each property
+        foreach (var member in members)
+        {
+            EmitPropertySetterMethod(builder, fullyQualifiedName, member);
+        }
+        builder.AppendLine();
+
+        // Emit static descriptor instance using Lazy<T> for thread-safe initialization
+        builder.AppendLine($"private static readonly global::System.Lazy<{FixedWidthGeneratorTypes.DESCRIPTOR_TYPE}<{fullyQualifiedName}>> _instance = new(CreateDescriptor);");
+        builder.AppendLine();
+
+        // Emit GetDescriptor method that returns the cached descriptor
+        builder.AppendLine($"public static {FixedWidthGeneratorTypes.DESCRIPTOR_TYPE}<{fullyQualifiedName}> GetDescriptor() => _instance.Value;");
+        builder.AppendLine();
+
+        // Emit CreateDescriptor method that builds the descriptor
+        builder.AppendLine($"private static {FixedWidthGeneratorTypes.DESCRIPTOR_TYPE}<{fullyQualifiedName}> CreateDescriptor()");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine($"var properties = new {FixedWidthGeneratorTypes.PROPERTY_DESCRIPTOR_TYPE}<{fullyQualifiedName}>[]");
+        builder.AppendLine("{");
+        builder.Indent();
+
+        foreach (var member in members)
+        {
+            var isRequired = !member.IsNullable && !member.IsReferenceType;
+            builder.AppendLine($"new {FixedWidthGeneratorTypes.PROPERTY_DESCRIPTOR_TYPE}<{fullyQualifiedName}>(" +
+                $"\"{member.MemberName}\", " +
+                $"{member.Start}, " +
+                $"{member.Length}, " +
+                $"{new CSharpCharLiteral(member.PadChar).Quoted}, " +
+                $"{FixedWidthGeneratorTypes.FIELD_ALIGNMENT_TYPE}.{member.Alignment}, " +
+                $"Set_{member.MemberName}, " +
+                $"{(isRequired ? "true" : "false")}),");
+        }
+
+        builder.Unindent();
+        builder.AppendLine("};");
+        builder.AppendLine($"return new {FixedWidthGeneratorTypes.DESCRIPTOR_TYPE}<{fullyQualifiedName}>(properties);");
+        builder.Unindent();
+        builder.AppendLine("}");
+
+        EmitCharParsingHelpers(builder, members);
+
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    internal static void EmitGeneratedBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<FixedWidthMemberDescriptor> members)
     {
         var binderClassName = $"FixedWidthInlineCharSourceBinder_{safeClassName}";
 
-        builder.AppendLine($"internal sealed class {binderClassName} : {BINDER_INTERFACE_TYPE}<{fullyQualifiedName}>");
+        builder.AppendLine($"internal sealed class {binderClassName} : {FixedWidthGeneratorTypes.BINDER_INTERFACE_TYPE}<{fullyQualifiedName}>");
         builder.AppendLine("{");
         builder.Indent();
 
@@ -59,7 +115,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         EmitGeneratedBindIntoMethod(builder, fullyQualifiedName, members);
 
         // Factory method
-        builder.AppendLine($"public static {BINDER_INTERFACE_TYPE}<{fullyQualifiedName}> Create(CultureInfo? culture, IReadOnlyList<string>? nullValues)");
+        builder.AppendLine($"public static {FixedWidthGeneratorTypes.BINDER_INTERFACE_TYPE}<{fullyQualifiedName}> Create(CultureInfo? culture, IReadOnlyList<string>? nullValues)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine($"return new {binderClassName}(culture, nullValues);");
@@ -83,7 +139,21 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitGeneratedBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
+    private static void EmitPropertySetterMethod(SourceBuilder builder, string fullyQualifiedName, FixedWidthMemberDescriptor member)
+    {
+        builder.AppendLine($"private static void Set_{member.MemberName}(ref {fullyQualifiedName} instance, ReadOnlySpan<char> span, CultureInfo culture)");
+        builder.AppendLine("{");
+        builder.Indent();
+
+        // Emit parsing logic based on type
+        FixedWidthCharParsingEmitter.EmitSetterParsingLogic(builder, member);
+
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitGeneratedBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<FixedWidthMemberDescriptor> members)
     {
         bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
 
@@ -113,13 +183,13 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitGeneratedPropertyBinding(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitGeneratedPropertyBinding(SourceBuilder builder, FixedWidthMemberDescriptor member)
     {
-        var validationEmitter = CreateFixedWidthValidationEmitter(member, isByte: false);
+        var validationEmitter = FixedWidthGeneratorTypes.CreateValidationEmitter(member, isByte: false);
 
         builder.AppendLine("{");
         builder.Indent();
-        builder.AppendLine($"var field = row.GetField({member.Start}, {member.Length}, {new CSharpCharLiteral(member.PadChar).Quoted}, {FIELD_ALIGNMENT_TYPE}.{member.Alignment});");
+        builder.AppendLine($"var field = row.GetField({member.Start}, {member.Length}, {new CSharpCharLiteral(member.PadChar).Quoted}, {FixedWidthGeneratorTypes.FIELD_ALIGNMENT_TYPE}.{member.Alignment});");
         builder.AppendLine("var span = field.CharSpan;");
         builder.AppendLine();
         builder.AppendLine("bool isNullVal = nullVals is not null && IsNullValue(span, nullVals);");
@@ -147,7 +217,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.Indent();
 
         // Emit inline parsing (same logic as setter methods but inline)
-        EmitInlineParsingLogic(builder, member);
+        FixedWidthCharParsingEmitter.EmitInlineParsingLogic(builder, member);
 
         // Emit validation checks after parsing
         if (member.Validation.HasAny(excludeNotNull: true))
@@ -162,26 +232,12 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitSetterParsingLogic(SourceBuilder builder, MemberDescriptor member)
-        => EmitCharParsingSwitch(builder, member, "culture", honorValidationNotNull: false);
-
-    private static void EmitThrowParseError(SourceBuilder builder, string propertyName, string typeName)
-    {
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine("throw new global::HeroParser.FixedWidths.FixedWidthException(");
-        builder.AppendLine("    global::HeroParser.FixedWidths.FixedWidthErrorCode.ParseError,");
-        builder.AppendLine($"    $\"Failed to parse '{{new string(span)}}' for property '{propertyName}' as {typeName}.\");");
-        builder.Unindent();
-        builder.AppendLine("}");
-    }
-
-    private static void EmitCharParsingHelpers(SourceBuilder builder, IReadOnlyList<MemberDescriptor> members)
+    private static void EmitCharParsingHelpers(SourceBuilder builder, IReadOnlyList<FixedWidthMemberDescriptor> members)
     {
         bool needsBase64 = members.Any(m => m.BaseTypeName is "byte[]" or "System.Byte[]");
         bool needsUri = members.Any(m => m.BaseTypeName == "System.Uri");
-        bool needsSpanParsable = members.Any(m => !IsBuiltInFixedWidthType(m) && m.IsSpanParsable);
-        bool needsUtf8SpanParsable = members.Any(m => !IsBuiltInFixedWidthType(m) && !m.IsSpanParsable && m.IsUtf8SpanParsable);
+        bool needsSpanParsable = members.Any(m => !FixedWidthGeneratorTypes.IsBuiltInFixedWidthType(m) && m.IsSpanParsable);
+        bool needsUtf8SpanParsable = members.Any(m => !FixedWidthGeneratorTypes.IsBuiltInFixedWidthType(m) && !m.IsSpanParsable && m.IsUtf8SpanParsable);
 
         if (needsBase64)
         {

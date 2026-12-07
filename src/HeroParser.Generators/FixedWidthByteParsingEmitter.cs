@@ -1,15 +1,11 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-
 namespace HeroParser.Generators;
 
-public sealed partial class FixedWidthRecordBinderGenerator
+/// <summary>
+/// Emits UTF-8 byte-span parsing logic for fixed-width inline byte binders.
+/// </summary>
+internal readonly struct FixedWidthByteParsingEmitter
 {
-    private static void EmitByteInlineParsingLogic(SourceBuilder builder, MemberDescriptor member)
+    internal static void EmitByteInlineParsingLogic(SourceBuilder builder, FixedWidthMemberDescriptor member)
     {
         if (PrimitiveParseDescriptor.TryResolve(member.BaseTypeName, out var primitive))
         {
@@ -67,7 +63,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitByteNumericParsing(SourceBuilder builder, MemberDescriptor member, string helperMethod, string typeName)
+    private static void EmitByteNumericParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string helperMethod, string typeName)
     {
         var propertyName = member.MemberName;
 
@@ -91,7 +87,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitByteBooleanParsing(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitByteBooleanParsing(SourceBuilder builder, FixedWidthMemberDescriptor member)
     {
         var propertyName = member.MemberName;
 
@@ -115,7 +111,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitByteDateTimeParsing(SourceBuilder builder, MemberDescriptor member, string typeName)
+    private static void EmitByteDateTimeParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string typeName)
     {
         var propertyName = member.MemberName;
         var formatExpression = member.Format is null ? "null" : new CSharpStringLiteral(member.Format).Quoted;
@@ -140,7 +136,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitByteSimpleParsing(SourceBuilder builder, MemberDescriptor member, string helperMethod, string typeName, bool nullableAssignsDefault)
+    private static void EmitByteSimpleParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string helperMethod, string typeName, bool nullableAssignsDefault)
     {
         var propertyName = member.MemberName;
 
@@ -172,7 +168,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitByteSpanParsableParsing(SourceBuilder builder, MemberDescriptor member, string helperMethod)
+    private static void EmitByteSpanParsableParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string helperMethod)
     {
         var propertyName = member.MemberName;
         var typeName = member.UnderlyingTypeName;
@@ -199,7 +195,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitByteEnumParsing(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitByteEnumParsing(SourceBuilder builder, FixedWidthMemberDescriptor member)
     {
         var propertyName = member.MemberName;
         var enumType = member.UnderlyingTypeName;
@@ -222,5 +218,16 @@ public sealed partial class FixedWidthRecordBinderGenerator
                 builder.AppendLine("else");
             EmitByteThrowParseError(builder, propertyName, enumType);
         }
+    }
+
+    private static void EmitByteThrowParseError(SourceBuilder builder, string propertyName, string typeName)
+    {
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("throw new global::HeroParser.FixedWidths.FixedWidthException(");
+        builder.AppendLine("    global::HeroParser.FixedWidths.FixedWidthErrorCode.ParseError,");
+        builder.AppendLine($"    $\"Failed to parse '{{FixedWidthUtf8BindingHelper.Decode(utf8)}}' for property '{propertyName}' as {typeName}.\");");
+        builder.Unindent();
+        builder.AppendLine("}");
     }
 }

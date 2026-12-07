@@ -1,16 +1,13 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
-using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class HtbRecordBinderGenerator
+/// <summary>
+/// Emits compile-time <c>[Validate]</c> enforcement code for generated HTB binders.
+/// </summary>
+internal readonly struct HtbValidationEmitter
 {
-    private static bool HasAnyHtbValidation(MemberDescriptor member)
+    internal static bool HasAnyValidation(HtbMemberDescriptor member)
         => member.Validation.NotNull
         || member.Validation.NotEmpty
         || member.Validation.MinLength > 0
@@ -18,14 +15,14 @@ public sealed partial class HtbRecordBinderGenerator
         || (member.Validation.HasRange && ParsedValidationRules.IsNumericType(member.BaseTypeName))
         || member.Validation.Pattern != null;
 
-    private static void EmitHtbValidateRecordMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> readMembers)
+    internal void EmitValidateRecordMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<HtbMemberDescriptor> readMembers)
     {
         builder.AppendLine($"public void ValidateRecord({fullyQualifiedName} instance)");
         builder.AppendLine("{");
         builder.Indent();
         foreach (var member in readMembers)
         {
-            if (!member.HasGetter || !HasAnyHtbValidation(member))
+            if (!member.HasGetter || !HasAnyValidation(member))
                 continue;
 
             builder.AppendLine($"if (_{member.MemberName}Index >= 0)");
@@ -51,13 +48,13 @@ public sealed partial class HtbRecordBinderGenerator
                 builder.AppendLine($"if (instance.{member.MemberName}.HasValue)");
                 builder.AppendLine("{");
                 builder.Indent();
-                EmitHtbValidationChecks(builder, member);
+                EmitValidationChecks(builder, member);
                 builder.Unindent();
                 builder.AppendLine("}");
             }
             else
             {
-                EmitHtbValidationChecks(builder, member);
+                EmitValidationChecks(builder, member);
             }
 
             builder.Unindent();
@@ -68,7 +65,7 @@ public sealed partial class HtbRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitHtbValidationChecks(SourceBuilder builder, MemberDescriptor member)
+    internal void EmitValidationChecks(SourceBuilder builder, HtbMemberDescriptor member)
     {
         // 1. NotNull validation (already handled for null reads in BindField/BindFieldAsync before calling this helper)
 

@@ -1,49 +1,24 @@
 using System;
-using System.Buffers;
-using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
-using HeroParser.AI;
 using HeroParser.Conversion;
-using HeroParser.Excels.Reading.Data;
 using HeroParser.Excels.Xlsx;
 using HeroParser.FixedWidths;
 using HeroParser.FixedWidths.Writing;
 using HeroParser.Htbs.Records;
-using HeroParser.JsonLines.Reading;
-using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Detection;
-using HeroParser.SeparatedValues.Validation;
 using HeroParser.SeparatedValues.Writing;
-using HeroParser.Cli.AI;
-using AnsiConsole = HeroParser.Console.AnsiConsole;
-using Color = HeroParser.Console.Color;
-using Markup = HeroParser.Console.Markup;
-using Panel = HeroParser.Console.Panel;
-using Rule = HeroParser.Console.Rule;
-using Style = HeroParser.Console.Style;
-using Table = HeroParser.Console.Table;
-using Text = HeroParser.Console.Text;
-using ProgressBarColumn = HeroParser.Console.ProgressBarColumn;
-using TaskDescriptionColumn = HeroParser.Console.TaskDescriptionColumn;
-using PercentageColumn = HeroParser.Console.PercentageColumn;
-using RemainingTimeColumn = HeroParser.Console.RemainingTimeColumn;
-using SpinnerColumn = HeroParser.Console.SpinnerColumn;
-using TableBorder = HeroParser.Console.TableBorder;
-using BoxBorder = HeroParser.Console.BoxBorder;
-using PanelHeader = HeroParser.Console.PanelHeader;
-using SysConsole = System.Console;
 
 namespace HeroParser.Cli;
 
-internal sealed partial class CliCommands
+/// <summary>Implements format conversion commands across CSV/TSV, JSONL, Excel, HTB, and Fixed-Width files.</summary>
+internal sealed class CliConvertCommand(CliConsole console)
 {
+    private static readonly UTF8Encoding utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private readonly CliJsonlToExcelConverter jsonlToExcelConverter = new();
+
     public bool Convert(string inputPath, string outputPath, char? delimiter, string? shapeName, string? sheet, CsvImportPlan? plan = null)
     {
         if (!File.Exists(inputPath))
@@ -56,23 +31,23 @@ internal sealed partial class CliCommands
 
         try
         {
-            var inExt = GetFormatExtension(inputPath);
-            var outExt = GetFormatExtension(outputPath);
-            if ((inExt == ".xlsx" && DetectCompressionFormat(inputPath) != CliCompressionFormat.None)
-                || (outExt == ".xlsx" && DetectCompressionFormat(outputPath) != CliCompressionFormat.None))
+            var inExt = CliFileFormat.GetFormatExtension(inputPath);
+            var outExt = CliFileFormat.GetFormatExtension(outputPath);
+            if ((inExt == ".xlsx" && CliFileFormat.DetectCompression(inputPath) != CliCompressionFormat.None)
+                || (outExt == ".xlsx" && CliFileFormat.DetectCompression(outputPath) != CliCompressionFormat.None))
             {
                 console.Error("Compressed Excel (.xlsx.gz/.br/.zst) paths are not supported; .xlsx files are already ZIP-compressed.");
                 return false;
             }
             if (plan is not null)
             {
-                if (!IsCsvInput(inputPath) || outExt != ".jsonl")
+                if (!CliFileFormat.IsCsvInput(inputPath) || outExt != ".jsonl")
                 {
                     console.Error("CSV import plans currently support CSV/TSV to JSONL conversion only.");
                     return false;
                 }
 
-                var (sample, sampleLength) = ReadCsvSample(inputPath);
+                var (sample, sampleLength) = CliFileFormat.ReadCsvSample(inputPath);
                 DetectedBom bom = EncodingBomSniffer.Detect(sample.AsSpan(0, sampleLength));
                 if (bom.IsUtf32)
                 {
@@ -96,7 +71,7 @@ internal sealed partial class CliCommands
 
             char inputDelimiter = delimiter ?? (inExt == ".tsv" ? '\t' : ',');
 
-            if (IsCsvInput(inputPath) && outExt == ".jsonl")
+            if (CliFileFormat.IsCsvInput(inputPath) && outExt == ".jsonl")
             {
                 CsvToJsonlShape shape = CsvToJsonlShape.FlatObject();
                 if (!string.IsNullOrWhiteSpace(shapeName))
@@ -126,17 +101,17 @@ internal sealed partial class CliCommands
                 JsonlToCsvConverter.Convert(inputPath, outputPath, options);
                 console.Success($"Converted JSONL to CSV successfully.");
             }
-            else if (IsCsvInput(inputPath) && outExt == ".xlsx")
+            else if (CliFileFormat.IsCsvInput(inputPath) && outExt == ".xlsx")
             {
                 ConvertCsvToExcel(inputPath, outputPath, inputDelimiter, sheet ?? "Sheet1");
                 console.Success("Converted CSV to Excel successfully.");
             }
             else if (inExt == ".jsonl" && outExt == ".xlsx")
             {
-                ConvertJsonlToExcel(inputPath, outputPath, sheet ?? "Sheet1");
+                jsonlToExcelConverter.Convert(inputPath, outputPath, sheet ?? "Sheet1");
                 console.Success("Converted JSONL to Excel successfully.");
             }
-            else if (IsCsvInput(inputPath) && outExt == ".htb")
+            else if (CliFileFormat.IsCsvInput(inputPath) && outExt == ".htb")
             {
                 ConvertCsvToHtb(inputPath, outputPath, inputDelimiter);
                 console.Success("Converted CSV to HTB successfully.");
@@ -151,7 +126,7 @@ internal sealed partial class CliCommands
                 ConvertHtbToCsv(inputPath, outputPath, options);
                 console.Success("Converted HTB to CSV successfully.");
             }
-            else if (IsCsvInput(inputPath) && outExt == ".txt") // CSV -> FixedWidth
+            else if (CliFileFormat.IsCsvInput(inputPath) && outExt == ".txt") // CSV -> FixedWidth
             {
                 ConvertCsvToFixedWidth(inputPath, outputPath, inputDelimiter);
                 console.Success($"Converted CSV to Fixed-Width successfully.");
@@ -171,7 +146,7 @@ internal sealed partial class CliCommands
                 var allRows = Excel.Read().WithoutHeader().FromSheet(sheet ?? "Sheet1").FromFile(inputPath);
                 if (allRows.Count == 0)
                 {
-                    WriteEmptyOutputFile(outputPath);
+                    AtomicFileWriter.WriteEmptyFile(outputPath);
                     console.Warning("Excel sheet was empty.");
                     return true;
                 }
@@ -192,12 +167,12 @@ internal sealed partial class CliCommands
                 {
                     if (dataRows.Count == 0)
                     {
-                        WriteEmptyOutputFile(outputPath);
+                        AtomicFileWriter.WriteEmptyFile(outputPath);
                     }
                     else
                     {
-                        using var fileStream = OpenWriteStream(outputPath);
-                        using var writer = new System.Text.Json.Utf8JsonWriter(fileStream);
+                        using var fileStream = CliFileFormat.OpenWriteStream(outputPath);
+                        using var writer = new Utf8JsonWriter(fileStream);
                         foreach (var row in dataRows)
                         {
                             writer.WriteStartObject();
@@ -235,7 +210,7 @@ internal sealed partial class CliCommands
 
     private static void ConvertCsvToExcel(string inputPath, string outputPath, char delimiter, string sheetName)
     {
-        WriteAtomically(outputPath, stagingPath =>
+        AtomicFileWriter.Write(outputPath, stagingPath =>
         {
             using var outStream = new FileStream(stagingPath, FileMode.Create, FileAccess.Write, FileShare.None);
             using var xlsxWriter = XlsxWriter.CreateStreaming(outStream, leaveOpen: false);
@@ -243,7 +218,7 @@ internal sealed partial class CliCommands
 
             var reader = Csv.Read()
                 .WithDelimiter(delimiter)
-                .WithMaxColumns(EXCEL_MAX_COLUMNS)
+                .WithMaxColumns(CliFileFormat.EXCEL_MAX_COLUMNS)
                 .WithMaxRows(int.MaxValue)
                 .WithMaxRowSize(null)
                 .AllowNewlinesInQuotes()
@@ -287,7 +262,7 @@ internal sealed partial class CliCommands
 
         var measureReader = Csv.Read()
             .WithDelimiter(delimiter)
-            .WithMaxColumns(EXCEL_MAX_COLUMNS)
+            .WithMaxColumns(CliFileFormat.EXCEL_MAX_COLUMNS)
             .WithMaxRows(int.MaxValue)
             .WithMaxRowSize(null)
             .AllowNewlinesInQuotes()
@@ -339,10 +314,10 @@ internal sealed partial class CliCommands
             measureReader.DisposeAsync().AsTask().ConfigureAwait(false).GetAwaiter().GetResult();
         }
 
-        var outputFormat = DetectCompressionFormat(outputPath);
-        WriteAtomically(outputPath, stagingPath =>
+        var outputFormat = CliFileFormat.DetectCompression(outputPath);
+        AtomicFileWriter.Write(outputPath, stagingPath =>
         {
-            using var outStream = OpenWriteStream(stagingPath, outputFormat);
+            using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
             using var sw = new StreamWriter(outStream, utf8NoBom);
             using var fwWriter = new FixedWidthStreamWriter(sw, leaveOpen: true);
 
@@ -350,7 +325,7 @@ internal sealed partial class CliCommands
             {
                 var reader = Csv.Read()
                     .WithDelimiter(delimiter)
-                    .WithMaxColumns(EXCEL_MAX_COLUMNS)
+                    .WithMaxColumns(CliFileFormat.EXCEL_MAX_COLUMNS)
                     .WithMaxRows(int.MaxValue)
                     .WithMaxRowSize(null)
                     .AllowNewlinesInQuotes()
@@ -402,12 +377,12 @@ internal sealed partial class CliCommands
 
     private static void ConvertHtbToCsv(string inputPath, string outputPath, HtbToCsvOptions options)
     {
-        CliCompressionFormat outputFormat = DetectCompressionFormat(outputPath);
+        CliCompressionFormat outputFormat = CliFileFormat.DetectCompression(outputPath);
 
-        WriteAtomically(outputPath, stagingPath =>
+        AtomicFileWriter.Write(outputPath, stagingPath =>
         {
-            using var inStream = OpenReadStream(inputPath, bufferSize: 4096, FileOptions.SequentialScan);
-            using var outStream = OpenWriteStream(stagingPath, outputFormat);
+            using var inStream = CliFileFormat.OpenReadStream(inputPath, bufferSize: 4096, FileOptions.SequentialScan);
+            using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
             using var writer = new StreamWriter(outStream, utf8NoBom);
             HtbToCsvConverter.Convert(inStream, writer, options);
         });
@@ -442,13 +417,13 @@ internal sealed partial class CliCommands
             isNullable: true)).ToList();
 
         var schema = new HtbSchema(columns);
-        CliCompressionFormat outputFormat = DetectCompressionFormat(outputPath);
+        CliCompressionFormat outputFormat = CliFileFormat.DetectCompression(outputPath);
 
-        WriteAtomically(outputPath, stagingPath =>
+        AtomicFileWriter.Write(outputPath, stagingPath =>
         {
-            using var inStream = OpenReadStream(inputPath, bufferSize: 4096,
+            using var inStream = CliFileFormat.OpenReadStream(inputPath, bufferSize: 4096,
                 FileOptions.SequentialScan | FileOptions.Asynchronous);
-            using var outStream = OpenWriteStream(stagingPath, outputFormat, bufferSize: 4096, FileOptions.Asynchronous);
+            using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat, bufferSize: 4096, FileOptions.Asynchronous);
 
             CsvToHtbConverter.ConvertAsync(inStream, outStream, schema, new CsvToHtbOptions
             {

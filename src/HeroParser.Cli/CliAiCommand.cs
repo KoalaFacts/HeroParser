@@ -1,48 +1,36 @@
 using System;
 using System.Buffers;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
-using System.Threading;
 using System.Threading.Tasks;
 using HeroParser.AI;
-using HeroParser.Conversion;
-using HeroParser.Excels.Reading.Data;
-using HeroParser.Excels.Xlsx;
-using HeroParser.FixedWidths;
-using HeroParser.FixedWidths.Writing;
-using HeroParser.Htbs.Records;
-using HeroParser.JsonLines.Reading;
-using HeroParser.SeparatedValues.Core;
-using HeroParser.SeparatedValues.Detection;
-using HeroParser.SeparatedValues.Validation;
-using HeroParser.SeparatedValues.Writing;
 using HeroParser.Cli.AI;
+using HeroParser.SeparatedValues.Detection;
+using HeroParser.SeparatedValues.Writing;
 using AnsiConsole = HeroParser.Console.AnsiConsole;
+using BoxBorder = HeroParser.Console.BoxBorder;
 using Color = HeroParser.Console.Color;
 using Markup = HeroParser.Console.Markup;
 using Panel = HeroParser.Console.Panel;
-using Rule = HeroParser.Console.Rule;
-using Style = HeroParser.Console.Style;
-using Table = HeroParser.Console.Table;
-using Text = HeroParser.Console.Text;
-using ProgressBarColumn = HeroParser.Console.ProgressBarColumn;
-using TaskDescriptionColumn = HeroParser.Console.TaskDescriptionColumn;
+using PanelHeader = HeroParser.Console.PanelHeader;
 using PercentageColumn = HeroParser.Console.PercentageColumn;
+using ProgressBarColumn = HeroParser.Console.ProgressBarColumn;
 using RemainingTimeColumn = HeroParser.Console.RemainingTimeColumn;
 using SpinnerColumn = HeroParser.Console.SpinnerColumn;
-using TableBorder = HeroParser.Console.TableBorder;
-using BoxBorder = HeroParser.Console.BoxBorder;
-using PanelHeader = HeroParser.Console.PanelHeader;
+using Style = HeroParser.Console.Style;
 using SysConsole = System.Console;
+using Table = HeroParser.Console.Table;
+using TableBorder = HeroParser.Console.TableBorder;
+using TaskDescriptionColumn = HeroParser.Console.TaskDescriptionColumn;
+using Text = HeroParser.Console.Text;
 
 namespace HeroParser.Cli;
 
-internal sealed partial class CliCommands
+/// <summary>Implements LLM-assisted CLI commands: schema generation, dataset Q&amp;A, and batch translation.</summary>
+internal sealed class CliAiCommand(CliConsole console)
 {
     public async Task<bool> SchemaAsync(string path, char? delimiter, bool useAi, string? providerName, string? apiKey, string? model,
         LlmClient? aiClientOverride = null, CsvImportPlan? plan = null)
@@ -57,13 +45,13 @@ internal sealed partial class CliCommands
 
         try
         {
-            if (plan is not null && !IsCsvInput(path))
+            if (plan is not null && !CliFileFormat.IsCsvInput(path))
             {
                 console.Error("CSV import plans support .csv and .tsv UTF-8 input only.");
                 return false;
             }
 
-            var (sample, sampleLength) = ReadCsvSample(path);
+            var (sample, sampleLength) = CliFileFormat.ReadCsvSample(path);
             DetectedBom bom = EncodingBomSniffer.Detect(sample.AsSpan(0, sampleLength));
             if (plan is not null && bom.IsUtf32)
             {
@@ -76,7 +64,7 @@ internal sealed partial class CliCommands
                 return false;
             }
 
-            char effectiveDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength);
+            char effectiveDelimiter = delimiter ?? CliFileFormat.DetectSchemaDelimiter(path, sample, sampleLength);
             var schemaResult = await Csv.InferSchemaFileAsync(path, new CsvSchemaInferenceOptions
             {
                 Delimiter = effectiveDelimiter,
@@ -237,18 +225,18 @@ Output ONLY the complete C# code, wrapped inside a single C# markdown code block
             List<string[]> sampleRows;
             var filename = Path.GetFileName(path);
             string card;
-            if (!IsExcelInput(path))
+            if (!CliFileFormat.IsExcelInput(path))
             {
-                var (sample, sampleLength) = ReadCsvSample(path);
-                char effectiveDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength);
-                var (streamHeaders, stats, totalRows) = await ProfileCsvAsync(path, effectiveDelimiter).ConfigureAwait(false);
+                var (sample, sampleLength) = CliFileFormat.ReadCsvSample(path);
+                char effectiveDelimiter = delimiter ?? CliFileFormat.DetectSchemaDelimiter(path, sample, sampleLength);
+                var (streamHeaders, stats, totalRows) = await CliCommands.ProfileCsvAsync(path, effectiveDelimiter).ConfigureAwait(false);
                 headers = streamHeaders;
                 (_, sampleRows) = await ReadSchemaContextAsync(path, effectiveDelimiter, 100).ConfigureAwait(false);
                 card = new DynamicProfiler(stats, totalRows).GenerateContextCard(filename);
             }
             else
             {
-                (headers, var stats, var totalRows, sampleRows) = ProfileExcel(path, sheet);
+                (headers, var stats, var totalRows, sampleRows) = CliCommands.ProfileExcel(path, sheet);
                 card = new DynamicProfiler(stats, totalRows).GenerateContextCard(filename);
             }
 
@@ -325,12 +313,12 @@ Answer the query clearly and concisely based on the schema, stats, and sample ro
         string? stagingPath = null;
         try
         {
-            bool streamCsv = !IsExcelInput(path);
+            bool streamCsv = !CliFileFormat.IsExcelInput(path);
             char inputDelimiter = ',';
             if (streamCsv)
             {
-                var (sample, sampleLength) = ReadCsvSample(path);
-                inputDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength);
+                var (sample, sampleLength) = CliFileFormat.ReadCsvSample(path);
+                inputDelimiter = delimiter ?? CliFileFormat.DetectSchemaDelimiter(path, sample, sampleLength);
             }
             string[] headers;
             long totalRows;
@@ -369,7 +357,6 @@ Answer the query clearly and concisely based on the schema, stats, and sample ro
             using (var fileWriter = Csv.CreateStreamWriter(stagingStream,
                 new CsvWriteOptions { Delimiter = delimiter ?? ',' }, leaveOpen: false))
             {
-
                 bool isFirstBatch = true;
                 string[] outputHeaders = headers;
 
@@ -381,10 +368,10 @@ Answer the query clearly and concisely based on the schema, stats, and sample ro
                 await AnsiConsole.Progress()
                     .Columns([
                         new TaskDescriptionColumn(),
-                    new ProgressBarColumn(),
-                    new PercentageColumn(),
-                    new RemainingTimeColumn(),
-                    new SpinnerColumn()
+                        new ProgressBarColumn(),
+                        new PercentageColumn(),
+                        new RemainingTimeColumn(),
+                        new SpinnerColumn()
                     ])
                     .StartAsync(async ctx =>
                     {
@@ -549,23 +536,6 @@ Instructions:
         {
             if (stagingPath is not null)
                 File.Delete(stagingPath);
-        }
-    }
-
-    private static char DetectSchemaDelimiter(string path, byte[] sample, int length)
-    {
-        try
-        {
-            if (EncodingBomSniffer.Detect(sample.AsSpan(0, length)).IsMultiByte)
-                return CsvDelimiterDetector.DetectDelimiter(EncodingBomSniffer.DecodeSample(sample.AsSpan(0, length)));
-
-            return CsvDelimiterDetector.DetectDelimiter(sample.AsSpan(0, length));
-        }
-        catch (InvalidOperationException)
-        {
-            if (new FileInfo(path).Length > length)
-                throw new InvalidOperationException("Cannot detect delimiter from the bounded sample; specify --delimiter explicitly.");
-            return ',';
         }
     }
 

@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>HeroParser.Benchmarks.FixedWidthStreamingBenchmarks</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.16.0-preview.2, Linux Ubuntu 26.04.1 LTS (Resolute Raccoon)
+AMD EPYC 9V45 4.31GHz, 1 CPU, 4 logical and 2 physical cores
+Memory: 15.61 GB Total, 7.49 GB Available
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-INMAZI : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>IterationCount=5  RunStrategy=Throughput  WarmupCount=3  
+</code></pre>
+
+<table>
+<thead><tr><th>Method                             </th><th>Rows</th><th>Fields</th><th>Mean </th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Gen0</th><th>Gen1</th><th>Gen2</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>ParseFromText</td><td>10000</td><td>4</td><td>123.5 μs</td><td>7.33 μs</td><td>1.90 μs</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>ParseFromAsyncStreamReader_MemoryStream</td><td>10000</td><td>4</td><td>248.7 μs</td><td>28.50 μs</td><td>4.41 μs</td><td>2.01</td><td>0.04</td><td>-</td><td>-</td><td>-</td><td>480 B</td><td>NA</td>
+</tr><tr><td>ParseFromAsyncStreamReader_File</td><td>10000</td><td>4</td><td>330.4 μs</td><td>13.88 μs</td><td>3.61 μs</td><td>2.68</td><td>0.05</td><td>-</td><td>-</td><td>-</td><td>1852 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedStreamMemory</td><td>10000</td><td>4</td><td>876.1 μs</td><td>166.53 μs</td><td>43.25 μs</td><td>7.10</td><td>0.34</td><td>184.5703</td><td>120.1172</td><td>72.2656</td><td>2381674 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedFileStream</td><td>10000</td><td>4</td><td>956.6 μs</td><td>60.67 μs</td><td>9.39 μs</td><td>7.75</td><td>0.13</td><td>186.5234</td><td>117.1875</td><td>75.1953</td><td>2385976 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedFileAsyncEnumerable</td><td>10000</td><td>4</td><td>939.3 μs</td><td>34.52 μs</td><td>5.34 μs</td><td>7.61</td><td>0.12</td><td>125.9766</td><td>-</td><td>-</td><td>642313 B</td><td>NA</td>
+</tr><tr><td>ParseFromText</td><td>10000</td><td>8</td><td>129.3 μs</td><td>4.46 μs</td><td>1.16 μs</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>ParseFromAsyncStreamReader_MemoryStream</td><td>10000</td><td>8</td><td>267.2 μs</td><td>22.89 μs</td><td>5.94 μs</td><td>2.07</td><td>0.05</td><td>-</td><td>-</td><td>-</td><td>480 B</td><td>NA</td>
+</tr><tr><td>ParseFromAsyncStreamReader_File</td><td>10000</td><td>8</td><td>382.8 μs</td><td>19.10 μs</td><td>2.96 μs</td><td>2.96</td><td>0.03</td><td>-</td><td>-</td><td>-</td><td>1894 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedStreamMemory</td><td>10000</td><td>8</td><td>1,759.4 μs</td><td>232.72 μs</td><td>60.44 μs</td><td>13.61</td><td>0.44</td><td>324.2188</td><td>302.7344</td><td>162.1094</td><td>4066124 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedFileStream</td><td>10000</td><td>8</td><td>1,974.0 μs</td><td>497.59 μs</td><td>129.22 μs</td><td>15.26</td><td>0.92</td><td>324.2188</td><td>285.1563</td><td>160.1563</td><td>4070224 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedFileAsyncEnumerable</td><td>10000</td><td>8</td><td>1,015.4 μs</td><td>77.46 μs</td><td>20.12 μs</td><td>7.85</td><td>0.16</td><td>110.3516</td><td>0.9766</td><td>0.9766</td><td>-</td><td>NA</td>
+</tr><tr><td>ParseFromText</td><td>100000</td><td>4</td><td>1,201.9 μs</td><td>46.04 μs</td><td>11.96 μs</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>ParseFromAsyncStreamReader_MemoryStream</td><td>100000</td><td>4</td><td>2,599.9 μs</td><td>118.30 μs</td><td>30.72 μs</td><td>2.16</td><td>0.03</td><td>-</td><td>-</td><td>-</td><td>480 B</td><td>NA</td>
+</tr><tr><td>ParseFromAsyncStreamReader_File</td><td>100000</td><td>4</td><td>3,083.6 μs</td><td>237.52 μs</td><td>61.68 μs</td><td>2.57</td><td>0.05</td><td>-</td><td>-</td><td>-</td><td>1858 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedStreamMemory</td><td>100000</td><td>4</td><td>13,371.2 μs</td><td>703.05 μs</td><td>182.58 μs</td><td>11.13</td><td>0.17</td><td>1828.1250</td><td>1156.2500</td><td>781.2500</td><td>23673076 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedFileStream</td><td>100000</td><td>4</td><td>14,155.5 μs</td><td>928.28 μs</td><td>241.07 μs</td><td>11.78</td><td>0.21</td><td>1875.0000</td><td>1265.6250</td><td>843.7500</td><td>23677112 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedFileAsyncEnumerable</td><td>100000</td><td>4</td><td>8,574.1 μs</td><td>651.31 μs</td><td>100.79 μs</td><td>7.13</td><td>0.10</td><td>906.2500</td><td>15.6250</td><td>15.6250</td><td>-</td><td>NA</td>
+</tr><tr><td>ParseFromText</td><td>100000</td><td>8</td><td>1,214.6 μs</td><td>43.32 μs</td><td>11.25 μs</td><td>1.00</td><td>0.00</td><td>-</td><td>-</td><td>-</td><td>-</td><td>NA</td>
+</tr><tr><td>ParseFromAsyncStreamReader_MemoryStream</td><td>100000</td><td>8</td><td>2,738.5 μs</td><td>258.94 μs</td><td>40.07 μs</td><td>2.25</td><td>0.04</td><td>-</td><td>-</td><td>-</td><td>480 B</td><td>NA</td>
+</tr><tr><td>ParseFromAsyncStreamReader_File</td><td>100000</td><td>8</td><td>3,606.2 μs</td><td>158.25 μs</td><td>41.10 μs</td><td>2.97</td><td>0.04</td><td>-</td><td>-</td><td>-</td><td>2018 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedStreamMemory</td><td>100000</td><td>8</td><td>19,513.7 μs</td><td>4,119.74 μs</td><td>1,069.88 μs</td><td>16.07</td><td>0.82</td><td>2437.5000</td><td>1500.0000</td><td>875.0000</td><td>40511194 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedFileStream</td><td>100000</td><td>8</td><td>21,413.6 μs</td><td>5,286.35 μs</td><td>1,372.85 μs</td><td>17.63</td><td>1.04</td><td>2562.5000</td><td>1593.7500</td><td>937.5000</td><td>40513850 B</td><td>NA</td>
+</tr><tr><td>ParseTypedFromBufferedFileAsyncEnumerable</td><td>100000</td><td>8</td><td>10,099.1 μs</td><td>764.68 μs</td><td>198.58 μs</td><td>8.32</td><td>0.17</td><td>703.1250</td><td>15.6250</td><td>15.6250</td><td>-</td><td>NA</td>
+</tr></tbody></table>
+</body>
+</html>

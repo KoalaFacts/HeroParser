@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang='en'>
+<head>
+<meta charset='utf-8' />
+<title>HeroParser.Benchmarks.JsonlBenchmark</title>
+
+<style type="text/css">
+	table { border-collapse: collapse; display: block; width: 100%; overflow: auto; }
+	td, th { padding: 6px 13px; border: 1px solid #ddd; text-align: right; }
+	tr { background-color: #fff; border-top: 1px solid #ccc; }
+	tr:nth-child(even) { background: #f8f8f8; }
+</style>
+</head>
+<body>
+<pre><code>
+BenchmarkDotNet v0.16.0-preview.2, Linux Ubuntu 26.04.1 LTS (Resolute Raccoon)
+AMD EPYC 9V45 4.26GHz, 1 CPU, 4 logical and 2 physical cores
+Memory: 15.61 GB Total, 7.69 GB Available
+.NET SDK 11.0.100
+  [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+  Job-INMAZI : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
+</code></pre>
+<pre><code>IterationCount=5  RunStrategy=Throughput  WarmupCount=3  
+</code></pre>
+
+<table>
+<thead><tr><th>Method                  </th><th>Rows</th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>RatioSD</th><th>Gen0</th><th>Gen1</th><th>Gen2</th><th>Allocated</th><th>Alloc Ratio</th>
+</tr>
+</thead><tbody><tr><td>ReadFromText</td><td>10000</td><td>2.646 ms</td><td>0.3266 ms</td><td>0.0848 ms</td><td>1.00</td><td>0.00</td><td>226.5625</td><td>93.7500</td><td>89.8438</td><td>-</td><td>NA</td>
+</tr><tr><td>ReadFromStream</td><td>10000</td><td>2.181 ms</td><td>0.1079 ms</td><td>0.0167 ms</td><td>0.83</td><td>0.02</td><td>97.6563</td><td>3.9063</td><td>3.9063</td><td>969085 B</td><td>NA</td>
+</tr><tr><td>ReadFromFileAsync</td><td>10000</td><td>3.493 ms</td><td>0.1527 ms</td><td>0.0236 ms</td><td>1.32</td><td>0.04</td><td>93.7500</td><td>-</td><td>-</td><td>963062 B</td><td>NA</td>
+</tr><tr><td>WriteToText</td><td>10000</td><td>2.039 ms</td><td>0.1407 ms</td><td>0.0218 ms</td><td>0.77</td><td>0.02</td><td>197.2656</td><td>197.2656</td><td>197.2656</td><td>2574108 B</td><td>NA</td>
+</tr><tr><td>WriteToStream</td><td>10000</td><td>1.611 ms</td><td>0.2229 ms</td><td>0.0579 ms</td><td>0.61</td><td>0.03</td><td>66.4063</td><td>66.4063</td><td>66.4063</td><td>647149 B</td><td>NA</td>
+</tr><tr><td>ReadFromText_SourceGenerated</td><td>10000</td><td>2.329 ms</td><td>0.2088 ms</td><td>0.0323 ms</td><td>0.88</td><td>0.03</td><td>175.7813</td><td>74.2188</td><td>74.2188</td><td>-</td><td>NA</td>
+</tr><tr><td>ReadFromStream_SourceGenerated</td><td>10000</td><td>1.906 ms</td><td>0.1157 ms</td><td>0.0301 ms</td><td>0.72</td><td>0.02</td><td>128.9063</td><td>3.9063</td><td>3.9063</td><td>968542 B</td><td>NA</td>
+</tr><tr><td>WriteToText_SourceGenerated</td><td>10000</td><td>1.887 ms</td><td>0.0950 ms</td><td>0.0247 ms</td><td>0.71</td><td>0.02</td><td>195.3125</td><td>195.3125</td><td>195.3125</td><td>2573210 B</td><td>NA</td>
+</tr><tr><td>WriteToStream_SourceGenerated</td><td>10000</td><td>1.325 ms</td><td>0.1358 ms</td><td>0.0210 ms</td><td>0.50</td><td>0.02</td><td>64.4531</td><td>64.4531</td><td>64.4531</td><td>646692 B</td><td>NA</td>
+</tr><tr><td>ReadFromText_GenerateBinder</td><td>10000</td><td>1.767 ms</td><td>0.1119 ms</td><td>0.0173 ms</td><td>0.67</td><td>0.02</td><td>267.5781</td><td>107.4219</td><td>107.4219</td><td>-</td><td>NA</td>
+</tr><tr><td>ReadFromStream_GenerateBinder</td><td>10000</td><td>1.508 ms</td><td>0.0707 ms</td><td>0.0184 ms</td><td>0.57</td><td>0.02</td><td>97.6563</td><td>3.9063</td><td>3.9063</td><td>968551 B</td><td>NA</td>
+</tr><tr><td>ConvertCsvToJsonlFlat</td><td>10000</td><td>2.785 ms</td><td>0.7785 ms</td><td>0.2022 ms</td><td>1.05</td><td>0.08</td><td>308.5938</td><td>292.9688</td><td>292.9688</td><td>3509471 B</td><td>NA</td>
+</tr><tr><td>ConvertJsonlToCsv</td><td>10000</td><td>4.410 ms</td><td>0.5131 ms</td><td>0.0794 ms</td><td>1.67</td><td>0.06</td><td>375.0000</td><td>218.7500</td><td>132.8125</td><td>-</td><td>NA</td>
+</tr><tr><td>ReadFromText</td><td>100000</td><td>27.774 ms</td><td>2.3317 ms</td><td>0.6055 ms</td><td>1.00</td><td>0.00</td><td>2000.0000</td><td>968.7500</td><td>968.7500</td><td>17089366 B</td><td>1.00</td>
+</tr><tr><td>ReadFromStream</td><td>100000</td><td>23.600 ms</td><td>1.1706 ms</td><td>0.1812 ms</td><td>0.85</td><td>0.02</td><td>1062.5000</td><td>62.5000</td><td>62.5000</td><td>10330624 B</td><td>0.60</td>
+</tr><tr><td>ReadFromFileAsync</td><td>100000</td><td>33.502 ms</td><td>2.2806 ms</td><td>0.3529 ms</td><td>1.21</td><td>0.03</td><td>1000.0000</td><td>-</td><td>-</td><td>10325581 B</td><td>0.60</td>
+</tr><tr><td>WriteToText</td><td>100000</td><td>21.170 ms</td><td>2.5977 ms</td><td>0.4020 ms</td><td>0.76</td><td>0.02</td><td>375.0000</td><td>375.0000</td><td>375.0000</td><td>26316680 B</td><td>1.54</td>
+</tr><tr><td>WriteToStream</td><td>100000</td><td>17.399 ms</td><td>1.4478 ms</td><td>0.3760 ms</td><td>0.63</td><td>0.02</td><td>187.5000</td><td>187.5000</td><td>187.5000</td><td>6757364 B</td><td>0.40</td>
+</tr><tr><td>ReadFromText_SourceGenerated</td><td>100000</td><td>24.867 ms</td><td>0.9379 ms</td><td>0.2436 ms</td><td>0.90</td><td>0.02</td><td>1843.7500</td><td>812.5000</td><td>812.5000</td><td>17084204 B</td><td>1.00</td>
+</tr><tr><td>ReadFromStream_SourceGenerated</td><td>100000</td><td>21.444 ms</td><td>0.6245 ms</td><td>0.1622 ms</td><td>0.77</td><td>0.02</td><td>1000.0000</td><td>-</td><td>-</td><td>-</td><td>0.00</td>
+</tr><tr><td>WriteToText_SourceGenerated</td><td>100000</td><td>18.354 ms</td><td>0.8034 ms</td><td>0.2087 ms</td><td>0.66</td><td>0.01</td><td>343.7500</td><td>343.7500</td><td>343.7500</td><td>26310250 B</td><td>1.54</td>
+</tr><tr><td>WriteToStream_SourceGenerated</td><td>100000</td><td>14.039 ms</td><td>0.1257 ms</td><td>0.0194 ms</td><td>0.51</td><td>0.01</td><td>187.5000</td><td>187.5000</td><td>187.5000</td><td>6756052 B</td><td>0.40</td>
+</tr><tr><td>ReadFromText_GenerateBinder</td><td>100000</td><td>20.330 ms</td><td>1.8848 ms</td><td>0.4895 ms</td><td>0.73</td><td>0.02</td><td>1968.7500</td><td>937.5000</td><td>937.5000</td><td>17084488 B</td><td>1.00</td>
+</tr><tr><td>ReadFromStream_GenerateBinder</td><td>100000</td><td>15.938 ms</td><td>0.9012 ms</td><td>0.1395 ms</td><td>0.57</td><td>0.01</td><td>1156.2500</td><td>31.2500</td><td>31.2500</td><td>-</td><td>0.00</td>
+</tr><tr><td>ConvertCsvToJsonlFlat</td><td>100000</td><td>25.274 ms</td><td>5.2028 ms</td><td>1.3512 ms</td><td>0.91</td><td>0.05</td><td>531.2500</td><td>531.2500</td><td>531.2500</td><td>31486748 B</td><td>1.84</td>
+</tr><tr><td>ConvertJsonlToCsv</td><td>100000</td><td>48.463 ms</td><td>2.1187 ms</td><td>0.5502 ms</td><td>1.75</td><td>0.04</td><td>1454.5455</td><td>1181.8182</td><td>727.2727</td><td>61566999 B</td><td>3.60</td>
+</tr></tbody></table>
+</body>
+</html>

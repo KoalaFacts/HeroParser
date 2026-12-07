@@ -14,8 +14,8 @@
 <body>
 <pre><code>
 BenchmarkDotNet v0.16.0-preview.2, Linux Ubuntu 26.04.1 LTS (Resolute Raccoon)
-AMD EPYC 9V74 3.67GHz, 1 CPU, 4 logical and 2 physical cores
-Memory: 15.61 GB Total, 7.85 GB Available
+AMD EPYC 9V45 4.39GHz, 1 CPU, 4 logical and 2 physical cores
+Memory: 15.61 GB Total, 7.62 GB Available
 .NET SDK 11.0.100
   [Host]     : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
   Job-INMAZI : .NET 10.0.15 (10.0.15, 10.0.1526.53008), X64 RyuJIT x86-64-v4
@@ -26,8 +26,8 @@ Memory: 15.61 GB Total, 7.85 GB Available
 <table>
 <thead><tr><th>Method                     </th><th>Mean</th><th>Error</th><th>StdDev</th><th>Ratio</th><th>Gen0</th><th>Gen1</th><th>Gen2</th><th>Allocated</th><th>Alloc Ratio</th>
 </tr>
-</thead><tbody><tr><td>ReadWithGeneratedCharBinder</td><td>39.22 ms</td><td>1.678 ms</td><td>0.260 ms</td><td>1.00</td><td>1153.8462</td><td>461.5385</td><td>230.7692</td><td>14.32 MB</td><td>1.00</td>
-</tr><tr><td>ReadWithFallbackCharToByteAdapter</td><td>40.96 ms</td><td>0.853 ms</td><td>0.132 ms</td><td>1.04</td><td>1230.7692</td><td>461.5385</td><td>230.7692</td><td>15.9 MB</td><td>1.11</td>
+</thead><tbody><tr><td>ReadWithGeneratedCharBinder</td><td>29.87 ms</td><td>0.905 ms</td><td>0.235 ms</td><td>1.00</td><td>1156.2500</td><td>468.7500</td><td>218.7500</td><td>14.32 MB</td><td>1.00</td>
+</tr><tr><td>ReadWithFallbackCharToByteAdapter</td><td>29.92 ms</td><td>0.526 ms</td><td>0.081 ms</td><td>1.00</td><td>1093.7500</td><td>468.7500</td><td>218.7500</td><td>14.07 MB</td><td>0.98</td>
 </tr></tbody></table>
 </body>
 </html>

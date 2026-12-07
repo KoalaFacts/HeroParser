@@ -1,18 +1,17 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading;
-
 namespace HeroParser.Generators;
 
-public sealed partial class FixedWidthRecordBinderGenerator
+/// <summary>
+/// Emits char-span parsing logic for fixed-width record descriptors and inline binders.
+/// </summary>
+internal readonly struct FixedWidthCharParsingEmitter
 {
-    private static void EmitInlineParsingLogic(SourceBuilder builder, MemberDescriptor member)
+    internal static void EmitInlineParsingLogic(SourceBuilder builder, FixedWidthMemberDescriptor member)
         => EmitCharParsingSwitch(builder, member, "cultureLocal", honorValidationNotNull: true);
 
-    private static void EmitCharParsingSwitch(SourceBuilder builder, MemberDescriptor member, string cultureVar, bool honorValidationNotNull)
+    internal static void EmitSetterParsingLogic(SourceBuilder builder, FixedWidthMemberDescriptor member)
+        => EmitCharParsingSwitch(builder, member, "culture", honorValidationNotNull: false);
+
+    internal static void EmitCharParsingSwitch(SourceBuilder builder, FixedWidthMemberDescriptor member, string cultureVar, bool honorValidationNotNull)
     {
         if (PrimitiveParseDescriptor.TryResolve(member.BaseTypeName, out var primitive))
         {
@@ -82,7 +81,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitNumericParsing(SourceBuilder builder, MemberDescriptor member, string typeName, string numberStyle, string cultureVar, bool honorValidationNotNull)
+    private static void EmitNumericParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string typeName, string numberStyle, string cultureVar, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
         var styles = numberStyle == "Integer" ? "NumberStyles.Integer" : "NumberStyles.Number";
@@ -107,7 +106,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitFloatParsing(SourceBuilder builder, MemberDescriptor member, string typeName, string cultureVar, bool honorValidationNotNull)
+    private static void EmitFloatParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string typeName, string cultureVar, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
         const string STYLES = "NumberStyles.Float | NumberStyles.AllowThousands";
@@ -132,7 +131,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitBooleanParsing(SourceBuilder builder, MemberDescriptor member, bool honorValidationNotNull)
+    private static void EmitBooleanParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
 
@@ -176,7 +175,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitCharParsing(SourceBuilder builder, MemberDescriptor member, bool honorValidationNotNull)
+    private static void EmitCharParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
 
@@ -200,7 +199,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitDateTimeParsing(SourceBuilder builder, MemberDescriptor member, string typeName, string cultureVar, bool honorValidationNotNull)
+    private static void EmitDateTimeParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string typeName, string cultureVar, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
         var format = member.Format;
@@ -231,7 +230,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitTimeSpanParsing(SourceBuilder builder, MemberDescriptor member, string cultureVar, bool honorValidationNotNull)
+    private static void EmitTimeSpanParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string cultureVar, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
         var format = member.Format;
@@ -262,7 +261,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitGuidParsing(SourceBuilder builder, MemberDescriptor member, bool honorValidationNotNull)
+    private static void EmitGuidParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
 
@@ -286,7 +285,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitSimpleCharParsing(SourceBuilder builder, MemberDescriptor member, string helperMethod, string typeName, bool honorValidationNotNull)
+    private static void EmitSimpleCharParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string helperMethod, string typeName, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
 
@@ -311,7 +310,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitSpanParsableParsing(SourceBuilder builder, MemberDescriptor member, string helperMethod, string cultureVar, bool honorValidationNotNull)
+    private static void EmitSpanParsableParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string helperMethod, string cultureVar, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
         var typeName = member.UnderlyingTypeName;
@@ -338,7 +337,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         }
     }
 
-    private static void EmitEnumParsing(SourceBuilder builder, MemberDescriptor member, bool honorValidationNotNull)
+    private static void EmitEnumParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
         var enumType = member.UnderlyingTypeName;
@@ -361,5 +360,16 @@ public sealed partial class FixedWidthRecordBinderGenerator
                 builder.AppendLine("else");
             EmitThrowParseError(builder, propertyName, enumType);
         }
+    }
+
+    private static void EmitThrowParseError(SourceBuilder builder, string propertyName, string typeName)
+    {
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("throw new global::HeroParser.FixedWidths.FixedWidthException(");
+        builder.AppendLine("    global::HeroParser.FixedWidths.FixedWidthErrorCode.ParseError,");
+        builder.AppendLine($"    $\"Failed to parse '{{new string(span)}}' for property '{propertyName}' as {typeName}.\");");
+        builder.Unindent();
+        builder.AppendLine("}");
     }
 }

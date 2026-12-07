@@ -1,6 +1,5 @@
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
@@ -12,18 +11,8 @@ namespace HeroParser.Generators;
 /// Generates property descriptors for high-performance binding via FixedWidthDescriptorBinder{T}.
 /// </summary>
 [Generator(LanguageNames.CSharp)]
-public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenerator
+public sealed class FixedWidthRecordBinderGenerator : IIncrementalGenerator
 {
-    private const string GENERATED_NAMESPACE = "HeroParser.FixedWidths.Records.Binding";
-    private const string BINDER_FACTORY_TYPE = "global::HeroParser.FixedWidths.Records.Binding.FixedWidthRecordBinderFactory";
-    private const string WRITER_TYPE = "global::HeroParser.FixedWidths.Writing.FixedWidthRecordWriter";
-    private const string WRITER_FACTORY_TYPE = "global::HeroParser.FixedWidths.Writing.FixedWidthRecordWriterFactory";
-    private const string FIELD_ALIGNMENT_TYPE = "global::HeroParser.FieldAlignment";
-    private const string DESCRIPTOR_TYPE = "global::HeroParser.FixedWidths.Records.Binding.FixedWidthRecordDescriptor";
-    private const string PROPERTY_DESCRIPTOR_TYPE = "global::HeroParser.FixedWidths.Records.Binding.FixedWidthPropertyDescriptor";
-    private const string BINDER_INTERFACE_TYPE = "global::HeroParser.FixedWidths.Records.Binding.IFixedWidthSourceBinder";
-    private const string BYTE_BINDER_INTERFACE_TYPE = "global::HeroParser.FixedWidths.Records.Binding.IFixedWidthByteSourceBinder";
-
     private static readonly string[] generateAttributeNames =
     [
         "HeroParser.GenerateBinderAttribute"
@@ -46,7 +35,6 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
 #pragma warning restore RS2008
 
     /// <inheritdoc/>
-
     public void Initialize(IncrementalGeneratorInitializationContext context)
     {
         // Use ForAttributeWithMetadataName for better caching
@@ -65,11 +53,11 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
         {
             var all = descriptors.Where(x => x is not null).ToList();
             if (all.Count > 0)
-                EmitRegistration(spc, all!);
+                FixedWidthWriterEmitter.EmitRegistration(spc, all!);
         });
     }
 
-    private static TypeDescriptor? TransformToDescriptor(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
+    private static FixedWidthTypeDescriptor? TransformToDescriptor(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
     {
         if (ctx.TargetSymbol is not INamedTypeSymbol symbol)
             return null;
@@ -81,7 +69,7 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
         return BuildDescriptor(target, ct);
     }
 
-    private static void EmitDescriptor(SourceProductionContext context, TypeDescriptor descriptor)
+    private static void EmitDescriptor(SourceProductionContext context, FixedWidthTypeDescriptor descriptor)
     {
         // Report diagnostics
         foreach (var diag in descriptor.Diagnostics)
@@ -89,7 +77,7 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
             context.ReportDiagnostic(diag);
         }
 
-        var binderMembers = GetMembersWithSetters(descriptor.Members);
+        var binderMembers = FixedWidthGeneratorTypes.GetMembersWithSetters(descriptor.Members);
         if (binderMembers.Count > 0)
         {
             var builder = new SourceBuilder(16384);
@@ -102,20 +90,20 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
             builder.AppendLine("using System.Text;");
             builder.AppendLine("using HeroParser.Validation;");
             builder.AppendLine();
-            builder.AppendLine($"namespace {GENERATED_NAMESPACE};");
+            builder.AppendLine($"namespace {FixedWidthGeneratorTypes.GENERATED_NAMESPACE};");
             builder.AppendLine();
 
             // Emit descriptor class for optimized binding (writer + descriptor registration)
-            EmitDescriptorClass(builder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
+            FixedWidthCharBinderEmitter.EmitDescriptorClass(builder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
 
             // Emit generated binder class for inline validation support
-            EmitGeneratedBinderClass(builder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
-            EmitGeneratedByteBinderClass(builder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
+            FixedWidthCharBinderEmitter.EmitGeneratedBinderClass(builder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
+            FixedWidthByteBinderEmitter.EmitGeneratedByteBinderClass(builder, descriptor.FullyQualifiedName, descriptor.SafeClassName, binderMembers);
 
             context.AddSource($"FixedWidthDescriptor.{descriptor.SafeClassName}.g.cs", builder.ToString());
         }
 
-        var writerMembers = GetMembersWithGetters(descriptor.Members);
+        var writerMembers = FixedWidthGeneratorTypes.GetMembersWithGetters(descriptor.Members);
         if (writerMembers.Count > 0)
         {
             var writerBuilder = new SourceBuilder(16384);
@@ -130,112 +118,19 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
             writerBuilder.AppendLine("using System.Text;");
             writerBuilder.AppendLine("using HeroParser.Validation;");
             writerBuilder.AppendLine();
-            writerBuilder.AppendLine($"namespace {GENERATED_NAMESPACE};");
+            writerBuilder.AppendLine($"namespace {FixedWidthGeneratorTypes.GENERATED_NAMESPACE};");
             writerBuilder.AppendLine();
 
-            EmitInlineSourceWriterClass(writerBuilder, descriptor.FullyQualifiedName, descriptor.SafeClassName, writerMembers, descriptor.IsValueType);
+            FixedWidthWriterEmitter.EmitInlineSourceWriterClass(writerBuilder, descriptor.FullyQualifiedName, descriptor.SafeClassName, writerMembers, descriptor.IsValueType);
 
             context.AddSource($"FixedWidthInlineSourceWriter.{descriptor.SafeClassName}.g.cs", writerBuilder.ToString());
         }
     }
 
-    private static void EmitDescriptorClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<MemberDescriptor> members)
-    {
-        var descriptorClassName = $"FixedWidthDescriptor_{safeClassName}";
-
-        builder.AppendLine($"internal static class {descriptorClassName}");
-        builder.AppendLine("{");
-        builder.Indent();
-
-        // Emit static setter methods for each property
-        foreach (var member in members)
-        {
-            EmitPropertySetterMethod(builder, fullyQualifiedName, member);
-        }
-        builder.AppendLine();
-
-        // Emit static descriptor instance using Lazy<T> for thread-safe initialization
-        builder.AppendLine($"private static readonly global::System.Lazy<{DESCRIPTOR_TYPE}<{fullyQualifiedName}>> _instance = new(CreateDescriptor);");
-        builder.AppendLine();
-
-        // Emit GetDescriptor method that returns the cached descriptor
-        builder.AppendLine($"public static {DESCRIPTOR_TYPE}<{fullyQualifiedName}> GetDescriptor() => _instance.Value;");
-        builder.AppendLine();
-
-        // Emit CreateDescriptor method that builds the descriptor
-        builder.AppendLine($"private static {DESCRIPTOR_TYPE}<{fullyQualifiedName}> CreateDescriptor()");
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine($"var properties = new {PROPERTY_DESCRIPTOR_TYPE}<{fullyQualifiedName}>[]");
-        builder.AppendLine("{");
-        builder.Indent();
-
-        foreach (var member in members)
-        {
-            var isRequired = !member.IsNullable && !member.IsReferenceType;
-            builder.AppendLine($"new {PROPERTY_DESCRIPTOR_TYPE}<{fullyQualifiedName}>(" +
-                $"\"{member.MemberName}\", " +
-                $"{member.Start}, " +
-                $"{member.Length}, " +
-                $"{new CSharpCharLiteral(member.PadChar).Quoted}, " +
-                $"{FIELD_ALIGNMENT_TYPE}.{member.Alignment}, " +
-                $"Set_{member.MemberName}, " +
-                $"{(isRequired ? "true" : "false")}),");
-        }
-
-        builder.Unindent();
-        builder.AppendLine("};");
-        builder.AppendLine($"return new {DESCRIPTOR_TYPE}<{fullyQualifiedName}>(properties);");
-        builder.Unindent();
-        builder.AppendLine("}");
-
-        EmitCharParsingHelpers(builder, members);
-
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.AppendLine();
-    }
-
-    private static void EmitPropertySetterMethod(SourceBuilder builder, string fullyQualifiedName, MemberDescriptor member)
-    {
-        builder.AppendLine($"private static void Set_{member.MemberName}(ref {fullyQualifiedName} instance, ReadOnlySpan<char> span, CultureInfo culture)");
-        builder.AppendLine("{");
-        builder.Indent();
-
-        // Emit parsing logic based on type
-        EmitSetterParsingLogic(builder, member);
-
-        builder.Unindent();
-        builder.AppendLine("}");
-        builder.AppendLine();
-    }
-
-    private static List<MemberDescriptor> GetMembersWithSetters(IReadOnlyList<MemberDescriptor> members)
-    {
-        var result = new List<MemberDescriptor>(members.Count);
-        foreach (var m in members)
-        {
-            if (m.SetterFactory != null)
-                result.Add(m);
-        }
-        return result;
-    }
-
-    private static List<MemberDescriptor> GetMembersWithGetters(IReadOnlyList<MemberDescriptor> members)
-    {
-        var result = new List<MemberDescriptor>(members.Count);
-        foreach (var m in members)
-        {
-            if (m.GetterFactory != null)
-                result.Add(m);
-        }
-        return result;
-    }
-
-    private static TypeDescriptor? BuildDescriptor(RecordTypeTarget target, CancellationToken ct)
+    private static FixedWidthTypeDescriptor? BuildDescriptor(RecordTypeTarget target, CancellationToken ct)
     {
         var type = target.Symbol;
-        var members = new List<MemberDescriptor>();
+        var members = new List<FixedWidthMemberDescriptor>();
         var diagnostics = new List<Diagnostic>();
 
         foreach (var property in type.GetMembers().OfType<IPropertySymbol>())
@@ -280,7 +175,7 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
                         padChar = p;
                         break;
                     case "Alignment" when arg.Value.Value is int a:
-                        alignment = GetAlignmentName(a);
+                        alignment = FixedWidthGeneratorTypes.GetAlignmentName(a);
                         break;
                 }
             }
@@ -319,7 +214,7 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
             var setterFactory = hasSetter ? target.CreateSetterExpression(property.Name, typeName) : null;
             var getterFactory = hasGetter ? target.CreateGetterExpression(property.Name) : null;
 
-            members.Add(new MemberDescriptor(
+            members.Add(new FixedWidthMemberDescriptor(
                 property.Name,
                 start,
                 length,
@@ -349,85 +244,6 @@ public sealed partial class FixedWidthRecordBinderGenerator : IIncrementalGenera
         // Sort by Start position
         members.Sort((a, b) => a.Start.CompareTo(b.Start));
 
-        return new TypeDescriptor(target.FullyQualifiedName, target.SafeClassName, members, diagnostics, type.IsValueType);
+        return new FixedWidthTypeDescriptor(target.FullyQualifiedName, target.SafeClassName, members, diagnostics, type.IsValueType);
     }
-
-    private static string GetAlignmentName(int value)
-    {
-        return value switch
-        {
-            0 => "Left",
-            1 => "Right",
-            2 => "Center",
-            3 => "None",
-            _ => "Left"
-        };
-    }
-
-    private static bool IsBuiltInFixedWidthType(MemberDescriptor member)
-    {
-        if (member.IsEnum)
-            return true;
-
-        return member.BaseTypeName switch
-        {
-            "string" or
-            "int" or "System.Int32" or
-            "long" or "System.Int64" or
-            "short" or "System.Int16" or
-            "byte" or "System.Byte" or
-            "uint" or "System.UInt32" or
-            "ulong" or "System.UInt64" or
-            "ushort" or "System.UInt16" or
-            "sbyte" or "System.SByte" or
-            "System.Int128" or
-            "System.UInt128" or
-            "System.Numerics.BigInteger" or
-            "decimal" or "System.Decimal" or
-            "double" or "System.Double" or
-            "float" or "System.Single" or
-            "System.Half" or
-            "bool" or "System.Boolean" or
-            "char" or "System.Char" or
-            "System.DateTime" or
-            "System.DateTimeOffset" or
-            "System.DateOnly" or
-            "System.TimeOnly" or
-            "System.TimeSpan" or
-            "System.Guid" or
-            "System.Uri" or
-            "byte[]" or "System.Byte[]" => true,
-            _ => false
-        };
-    }
-
-    private sealed record TypeDescriptor(
-        string FullyQualifiedName,
-        string SafeClassName,
-        IReadOnlyList<MemberDescriptor> Members,
-        IReadOnlyList<Diagnostic> Diagnostics,
-        bool IsValueType);
-
-    private sealed record MemberDescriptor(
-        string MemberName,
-        int Start,
-        int Length,
-        char PadChar,
-        string Alignment,
-        string TypeName,
-        string TypeofTypeName,
-        string? Format,
-        string? WriteFormat,
-        string? SetterFactory,
-        string? GetterFactory,
-        string BaseTypeName,
-        bool IsNullable,
-        bool IsEnum,
-        bool IsReferenceType,
-        string UnderlyingTypeName,
-        bool IsSpanParsable,
-        bool IsUtf8SpanParsable,
-        bool IsSpanFormattable,
-        bool IsFormattable,
-        ParsedValidationRules Validation);
 }

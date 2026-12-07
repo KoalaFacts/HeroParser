@@ -1,19 +1,18 @@
-using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
-using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class FixedWidthRecordBinderGenerator
+/// <summary>
+/// Emits UTF-8 byte-based fixed-width inline source binder classes.
+/// </summary>
+internal readonly struct FixedWidthByteBinderEmitter
 {
-    private static void EmitGeneratedByteBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<MemberDescriptor> members)
+    internal static void EmitGeneratedByteBinderClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<FixedWidthMemberDescriptor> members)
     {
         var binderClassName = $"FixedWidthInlineByteSourceBinder_{safeClassName}";
 
-        builder.AppendLine($"internal sealed class {binderClassName} : {BYTE_BINDER_INTERFACE_TYPE}<{fullyQualifiedName}>");
+        builder.AppendLine($"internal sealed class {binderClassName} : {FixedWidthGeneratorTypes.BYTE_BINDER_INTERFACE_TYPE}<{fullyQualifiedName}>");
         builder.AppendLine("{");
         builder.Indent();
 
@@ -53,7 +52,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
 
         EmitGeneratedByteBindIntoMethod(builder, fullyQualifiedName, members);
 
-        builder.AppendLine($"public static {BYTE_BINDER_INTERFACE_TYPE}<{fullyQualifiedName}> Create(CultureInfo? culture, IReadOnlyList<string>? nullValues)");
+        builder.AppendLine($"public static {FixedWidthGeneratorTypes.BYTE_BINDER_INTERFACE_TYPE}<{fullyQualifiedName}> Create(CultureInfo? culture, IReadOnlyList<string>? nullValues)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine($"return new {binderClassName}(culture, nullValues);");
@@ -100,33 +99,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static SpanValidationCodeEmitter CreateFixedWidthValidationEmitter(MemberDescriptor member, bool isByte)
-    {
-        var spanVar = isByte ? "utf8" : "span";
-        var nullOrWs = isByte
-            ? "utf8.IsEmpty || FixedWidthUtf8BindingHelper.IsNullOrWhiteSpace(utf8)"
-            : "span.IsEmpty || span.IsWhiteSpace()";
-        var patternField = isByte
-            ? $"_byte_pattern_{member.MemberName}"
-            : $"_pattern_{member.MemberName}";
-        var rawValue = isByte
-            ? "FixedWidthUtf8BindingHelper.Decode(utf8)"
-            : "new string(span)";
-
-        return new SpanValidationCodeEmitter(new SpanValidationEmitSpec(
-            member.Validation,
-            member.MemberName,
-            member.BaseTypeName,
-            $"instance.{member.MemberName}",
-            spanVar,
-            nullOrWs,
-            patternField,
-            member.Start.ToString(System.Globalization.CultureInfo.InvariantCulture),
-            "null",
-            rawValue));
-    }
-
-    private static void EmitGeneratedByteBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<MemberDescriptor> members)
+    private static void EmitGeneratedByteBindIntoMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<FixedWidthMemberDescriptor> members)
     {
         bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
 
@@ -156,13 +129,13 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.AppendLine();
     }
 
-    private static void EmitGeneratedBytePropertyBinding(SourceBuilder builder, MemberDescriptor member)
+    private static void EmitGeneratedBytePropertyBinding(SourceBuilder builder, FixedWidthMemberDescriptor member)
     {
-        var validationEmitter = CreateFixedWidthValidationEmitter(member, isByte: true);
+        var validationEmitter = FixedWidthGeneratorTypes.CreateValidationEmitter(member, isByte: true);
 
         builder.AppendLine("{");
         builder.Indent();
-        builder.AppendLine($"var field = row.GetField({member.Start}, {member.Length}, (byte){new CSharpCharLiteral(member.PadChar).Quoted}, {FIELD_ALIGNMENT_TYPE}.{member.Alignment});");
+        builder.AppendLine($"var field = row.GetField({member.Start}, {member.Length}, (byte){new CSharpCharLiteral(member.PadChar).Quoted}, {FixedWidthGeneratorTypes.FIELD_ALIGNMENT_TYPE}.{member.Alignment});");
         builder.AppendLine("var utf8 = field.ByteSpan;");
         builder.AppendLine();
         builder.AppendLine("bool isNullVal = nullVals is not null && IsNullValue(utf8, nullVals);");
@@ -189,7 +162,7 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.AppendLine("{");
         builder.Indent();
 
-        EmitByteInlineParsingLogic(builder, member);
+        FixedWidthByteParsingEmitter.EmitByteInlineParsingLogic(builder, member);
 
         if (member.Validation.HasAny(excludeNotNull: true))
         {
@@ -201,16 +174,5 @@ public sealed partial class FixedWidthRecordBinderGenerator
         builder.Unindent();
         builder.AppendLine("}");
         builder.AppendLine();
-    }
-
-    private static void EmitByteThrowParseError(SourceBuilder builder, string propertyName, string typeName)
-    {
-        builder.AppendLine("{");
-        builder.Indent();
-        builder.AppendLine("throw new global::HeroParser.FixedWidths.FixedWidthException(");
-        builder.AppendLine("    global::HeroParser.FixedWidths.FixedWidthErrorCode.ParseError,");
-        builder.AppendLine($"    $\"Failed to parse '{{FixedWidthUtf8BindingHelper.Decode(utf8)}}' for property '{propertyName}' as {typeName}.\");");
-        builder.Unindent();
-        builder.AppendLine("}");
     }
 }

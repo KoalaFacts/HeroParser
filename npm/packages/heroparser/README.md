@@ -1,6 +1,6 @@
 # heroparser
 
-Tabular data parser (CSV, Fixed-Width, Excel, JSONL, and HTB Binary) for JavaScript/TypeScript environments (Node.js and Browser) powered by .NET WebAssembly. This package is an unpublished preview in the repository.
+Tabular data parser (CSV, Fixed-Width, Excel, JSONL, and HTB Binary) for JavaScript/TypeScript environments (Node.js and Browser) powered by .NET WebAssembly.
 
 ## Features
 
@@ -11,13 +11,13 @@ Tabular data parser (CSV, Fixed-Width, Excel, JSONL, and HTB Binary) for JavaScr
 
 ---
 
-## Local Preview
+## Installation
 
 ```bash
-dotnet publish src/HeroParser.Wasm/HeroParser.Wasm.csproj -c Release
+npm install heroparser
 ```
 
-Run this from the repository root before using the workspace package. The package needs the generated `_framework` runtime assets; it is not yet available on npm.
+When building from source inside this repository, run `dotnet publish src/HeroParser.Wasm/HeroParser.Wasm.csproj -c Release` from the repository root to populate the local `_framework` WebAssembly runtime assets.
 
 ## Interactive Playground Demo
 

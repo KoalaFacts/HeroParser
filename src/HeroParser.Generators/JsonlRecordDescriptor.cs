@@ -1,19 +1,185 @@
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.CSharp.Syntax;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
 using System.Threading;
 
 namespace HeroParser.Generators;
 
-public sealed partial class JsonlRecordBinderGenerator
+internal sealed record JsonlTypeDescriptor(
+    string FullyQualifiedName,
+    string SafeClassName,
+    bool IsValueType,
+    bool CanGenerateBinder,
+    bool CanRegisterValidator,
+    IReadOnlyList<JsonlMemberDescriptor> Members,
+    IReadOnlyList<Diagnostic> Diagnostics);
+
+internal sealed record JsonlMemberDescriptor(
+    string MemberName,
+    string? HeaderName,
+    string TypeName,
+    string TypeOfTypeName,
+    string BaseTypeName,
+    bool IsNullable,
+    bool IsEnum,
+    string? EnumUnderlyingReaderMethod,
+    bool IsReferenceType,
+    string UnderlyingTypeName,
+    bool IsSpanParsable,
+    bool IsUtf8SpanParsable,
+    string? CustomJsonName,
+    bool HasSetter,
+    bool HasGetter,
+    string? ParseFormat,
+    ParsedValidationRules Validation);
+
+/// <summary>
+/// Shared constants and descriptor helpers for JSONL source generation.
+/// </summary>
+internal readonly struct JsonlGeneratorTypes
 {
-    private static TypeDescriptor? BuildDescriptor(RecordTypeTarget target, CancellationToken ct)
+    internal const string GENERATED_NAMESPACE = "HeroParser.JsonLines.Reading.Binding";
+    internal const string BINDER_FACTORY_TYPE = "global::HeroParser.JsonLines.Reading.Binders.JsonlRecordBinderFactory";
+    internal const string BINDER_INTERFACE_TYPE = "global::HeroParser.JsonLines.Reading.Binders.IJsonlSourceBinder<";
+
+    internal static List<JsonlMemberDescriptor> GetMembersWithSetters(IReadOnlyList<JsonlMemberDescriptor> members)
+    {
+        var list = new List<JsonlMemberDescriptor>();
+        foreach (var m in members)
+        {
+            if (m.HasSetter)
+                list.Add(m);
+        }
+        return list;
+    }
+
+    internal static List<JsonlMemberDescriptor> GetValidatorMembers(IReadOnlyList<JsonlMemberDescriptor> members)
+    {
+        var list = new List<JsonlMemberDescriptor>();
+        foreach (var m in members)
+        {
+            if (m.HasGetter && JsonlValidationEmitter.HasAnyValidation(m))
+                list.Add(m);
+        }
+        return list;
+    }
+
+    internal static bool NeedsCharDecodeHelper(IReadOnlyList<JsonlMemberDescriptor> members)
+    {
+        foreach (var m in members)
+        {
+            if (m.IsEnum)
+                return true;
+            if ((m.BaseTypeName is "System.DateTime" or "System.DateTimeOffset" or "System.Guid") && m.ParseFormat is not null)
+                return true;
+            if (m.BaseTypeName is "System.DateOnly" or "System.TimeOnly" or "System.TimeSpan" or "System.Numerics.BigInteger")
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool IsCustomParsable(JsonlMemberDescriptor member)
+        => !member.IsEnum
+           && (member.IsSpanParsable || member.IsUtf8SpanParsable)
+           && !IsExplicitlyHandledType(member.BaseTypeName);
+
+    internal static bool IsExplicitlyHandledType(string baseTypeName)
+        => baseTypeName is "string" or "System.String"
+            or "int" or "System.Int32"
+            or "long" or "System.Int64"
+            or "short" or "System.Int16"
+            or "byte" or "System.Byte"
+            or "sbyte" or "System.SByte"
+            or "uint" or "System.UInt32"
+            or "ulong" or "System.UInt64"
+            or "ushort" or "System.UInt16"
+            or "double" or "System.Double"
+            or "float" or "System.Single"
+            or "decimal" or "System.Decimal"
+            or "bool" or "System.Boolean"
+            or "float[]" or "System.Single[]"
+            or "System.DateTime" or "System.DateTimeOffset" or "System.Guid"
+            or "System.DateOnly" or "System.TimeOnly"
+            or "char" or "System.Char"
+            or "System.TimeSpan" or "System.Half" or "System.Int128" or "System.UInt128"
+            or "System.Numerics.BigInteger" or "System.Uri"
+            or "byte[]" or "System.Byte[]";
+
+    internal static string JsonCamelCase(string s)
+    {
+        if (string.IsNullOrEmpty(s) || !char.IsUpper(s[0]))
+            return s;
+
+        char[] chars = s.ToCharArray();
+        for (int i = 0; i < chars.Length; i++)
+        {
+            if (i == 1 && !char.IsUpper(chars[i]))
+                break;
+
+            bool hasNext = (i + 1 < chars.Length);
+            if (i > 0 && hasNext && !char.IsUpper(chars[i + 1]))
+                break;
+
+            chars[i] = char.ToLowerInvariant(chars[i]);
+        }
+        return new string(chars);
+    }
+}
+
+/// <summary>
+/// Extracts JSONL record and member descriptors from Roslyn symbols.
+/// </summary>
+internal readonly struct JsonlRecordDescriptorBuilder
+{
+    private static readonly string[] columnAttributeNames =
+    [
+        "HeroParser.TabularMapAttribute"
+    ];
+
+    private static readonly string[] jsonPropertyAttributeNames =
+    [
+        "System.Text.Json.Serialization.JsonPropertyNameAttribute"
+    ];
+
+    private static readonly string[] jsonTypeContractAttributeNames =
+    [
+        "System.Text.Json.Serialization.JsonConverterAttribute",
+        "System.Text.Json.Serialization.JsonPolymorphicAttribute",
+        "System.Text.Json.Serialization.JsonDerivedTypeAttribute",
+        "System.Text.Json.Serialization.JsonUnmappedMemberHandlingAttribute",
+        "System.Text.Json.Serialization.JsonNumberHandlingAttribute",
+        "System.Text.Json.Serialization.JsonObjectCreationHandlingAttribute"
+    ];
+
+    private static readonly string[] jsonMemberContractAttributeNames =
+    [
+        "System.Text.Json.Serialization.JsonIncludeAttribute",
+        "System.Text.Json.Serialization.JsonExtensionDataAttribute"
+    ];
+
+    private static readonly string[] jsonPropertyContractAttributeNames =
+    [
+        "System.Text.Json.Serialization.JsonConverterAttribute",
+        "System.Text.Json.Serialization.JsonNumberHandlingAttribute",
+        "System.Text.Json.Serialization.JsonRequiredAttribute",
+        "System.Text.Json.Serialization.JsonObjectCreationHandlingAttribute"
+    ];
+
+#pragma warning disable RS2008 // Enable analyzer release tracking - not needed for internal generator
+    private static readonly DiagnosticDescriptor unsupportedPropertyTypeDiagnostic = new(
+        "HERO101",
+        "Unsupported property type for JSONL",
+        "Property '{0}' of type '{1}' is supported only when its type is supported by the JSONL record binder generator. Supported types include primitives, float[], byte[], DateTime, DateTimeOffset, DateOnly, TimeOnly, TimeSpan, Guid, Half, Int128, UInt128, BigInteger, Uri, enums, string, ISpanParsable<T>, and IUtf8SpanParsable<T>.",
+        "HeroParser.Generators",
+        DiagnosticSeverity.Warning,
+        isEnabledByDefault: true);
+#pragma warning restore RS2008
+
+    internal static JsonlTypeDescriptor? BuildDescriptor(RecordTypeTarget target, CancellationToken ct)
     {
         var type = target.Symbol;
-        var members = new List<MemberDescriptor>();
+        var members = new List<JsonlMemberDescriptor>();
         var diagnostics = new List<Diagnostic>();
         bool canGenerateBinder = true;
         bool canRegisterValidator = true;
@@ -106,7 +272,7 @@ public sealed partial class JsonlRecordBinderGenerator
                 {
                     var (headerName, customJsonName) = ExtractMemberNames(fieldAttrs);
                     var parsedAttrs = ParsedPropertyAttributes.Extract(field);
-                    members.Add(new MemberDescriptor(
+                    members.Add(new JsonlMemberDescriptor(
                         field.Name,
                         headerName,
                         fieldMeta.FullyQualifiedName,
@@ -171,7 +337,7 @@ public sealed partial class JsonlRecordBinderGenerator
                         {
                             var (hiddenHeaderName, hiddenCustomJsonName) = ExtractMemberNames(attrs);
                             var hiddenParsedAttrs = ParsedPropertyAttributes.Extract(property);
-                            members.Add(new MemberDescriptor(
+                            members.Add(new JsonlMemberDescriptor(
                                 property.Name,
                                 hiddenHeaderName,
                                 hiddenMeta.FullyQualifiedName,
@@ -238,7 +404,7 @@ public sealed partial class JsonlRecordBinderGenerator
                 var typeofTypeName = property.Type.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat);
                 var parsedAttrs = ParsedPropertyAttributes.Extract(property);
 
-                members.Add(new MemberDescriptor(
+                members.Add(new JsonlMemberDescriptor(
                     property.Name,
                     headerName,
                     typeName,
@@ -262,7 +428,7 @@ public sealed partial class JsonlRecordBinderGenerator
         if (members.Count == 0 && diagnostics.Count == 0 && canRegisterValidator)
             return null;
 
-        return new TypeDescriptor(target.FullyQualifiedName, target.SafeClassName, type.IsValueType, canGenerateBinder, canRegisterValidator, members, diagnostics);
+        return new JsonlTypeDescriptor(target.FullyQualifiedName, target.SafeClassName, type.IsValueType, canGenerateBinder, canRegisterValidator, members, diagnostics);
     }
 
     private static (string? HeaderName, string? CustomJsonName) ExtractMemberNames(SymbolAttributes attrs)
@@ -336,65 +502,4 @@ public sealed partial class JsonlRecordBinderGenerator
 
     private static bool IsFloatArray(ITypeSymbol type)
         => type is IArrayTypeSymbol { Rank: 1, ElementType.SpecialType: SpecialType.System_Single };
-
-    private static bool NeedsCharDecodeHelper(IReadOnlyList<MemberDescriptor> members)
-    {
-        foreach (var m in members)
-        {
-            if (m.IsEnum)
-                return true;
-            if ((m.BaseTypeName is "System.DateTime" or "System.DateTimeOffset" or "System.Guid") && m.ParseFormat is not null)
-                return true;
-            if (m.BaseTypeName is "System.DateOnly" or "System.TimeOnly" or "System.TimeSpan" or "System.Numerics.BigInteger")
-                return true;
-        }
-        return false;
-    }
-
-    private static bool IsCustomParsable(MemberDescriptor member)
-        => !member.IsEnum
-           && (member.IsSpanParsable || member.IsUtf8SpanParsable)
-           && !IsExplicitlyHandledType(member.BaseTypeName);
-
-    private static bool IsExplicitlyHandledType(string baseTypeName)
-        => baseTypeName is "string" or "System.String"
-            or "int" or "System.Int32"
-            or "long" or "System.Int64"
-            or "short" or "System.Int16"
-            or "byte" or "System.Byte"
-            or "sbyte" or "System.SByte"
-            or "uint" or "System.UInt32"
-            or "ulong" or "System.UInt64"
-            or "ushort" or "System.UInt16"
-            or "double" or "System.Double"
-            or "float" or "System.Single"
-            or "decimal" or "System.Decimal"
-            or "bool" or "System.Boolean"
-            or "float[]" or "System.Single[]"
-            or "System.DateTime" or "System.DateTimeOffset" or "System.Guid"
-            or "System.DateOnly" or "System.TimeOnly"
-            or "char" or "System.Char"
-            or "System.TimeSpan" or "System.Half" or "System.Int128" or "System.UInt128"
-            or "System.Numerics.BigInteger" or "System.Uri"
-            or "byte[]" or "System.Byte[]";
-
-    private static string JsonCamelCase(string s)
-    {
-        if (string.IsNullOrEmpty(s) || !char.IsUpper(s[0]))
-            return s;
-
-        char[] chars = s.ToCharArray();
-        for (int i = 0; i < chars.Length; i++)
-        {
-            if (i == 1 && !char.IsUpper(chars[i]))
-                break;
-
-            bool hasNext = (i + 1 < chars.Length);
-            if (i > 0 && hasNext && !char.IsUpper(chars[i + 1]))
-                break;
-
-            chars[i] = char.ToLowerInvariant(chars[i]);
-        }
-        return new string(chars);
-    }
 }

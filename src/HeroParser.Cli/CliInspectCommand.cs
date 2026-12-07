@@ -11,7 +11,8 @@ using TableBorder = HeroParser.Console.TableBorder;
 
 namespace HeroParser.Cli;
 
-internal sealed partial class CliCommands
+/// <summary>Implements quick CSV inspection and sampled import plan generation.</summary>
+internal sealed class CliInspectCommand(CliConsole console)
 {
     public async Task<bool> InspectAsync(string path, char? delimiter, int sampleRows, string? savePlanPath = null)
     {
@@ -34,7 +35,7 @@ internal sealed partial class CliCommands
             return false;
         }
 
-        if (!IsCsvInput(path))
+        if (!CliFileFormat.IsCsvInput(path))
         {
             console.Error("Quick inspect supports UTF-8 CSV/TSV only. Use profile for Excel or JSONL-specific tooling for JSONL.");
             return false;
@@ -42,7 +43,7 @@ internal sealed partial class CliCommands
 
         try
         {
-            var (sample, sampleLength) = ReadCsvSample(path);
+            var (sample, sampleLength) = CliFileFormat.ReadCsvSample(path);
             DetectedBom bom = EncodingBomSniffer.Detect(sample.AsSpan(0, sampleLength));
             if (bom.IsUtf32)
             {
@@ -205,13 +206,13 @@ internal sealed partial class CliCommands
         }
     }
 
-    private static string TruncatePreview(string value)
+    internal static string TruncatePreview(string value)
     {
         string shortened = value.Length <= 80 ? value : value[..80];
         return SanitizeTerminalText(shortened) + (value.Length > 80 ? "..." : "");
     }
 
-    private static string SanitizeTerminalText(string value)
+    internal static string SanitizeTerminalText(string value)
     {
         var result = new StringBuilder(value.Length);
         foreach (char character in value)

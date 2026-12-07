@@ -1,6 +1,7 @@
 using System;
 using System.IO;
 using System.IO.Compression;
+using HeroParser.SeparatedValues.Detection;
 
 namespace HeroParser.Cli;
 
@@ -16,6 +17,8 @@ internal enum CliCompressionFormat
 /// <summary>Resolves file formats and transparent compression streams for CLI file operations.</summary>
 internal readonly struct CliFileFormat
 {
+    internal const int EXCEL_MAX_COLUMNS = 16_384;
+
     public static string GetFormatExtension(string path)
     {
         string ext = Path.GetExtension(path);
@@ -121,6 +124,38 @@ internal readonly struct CliFileFormat
         {
             fileStream.Dispose();
             throw;
+        }
+    }
+
+    public static (byte[] Bytes, int Length) ReadCsvSample(string path)
+    {
+        var sample = new byte[64 * 1024];
+        using var stream = OpenReadStream(path, bufferSize: 4096, FileOptions.SequentialScan);
+        int length = 0;
+        while (length < sample.Length)
+        {
+            int read = stream.Read(sample, length, sample.Length - length);
+            if (read == 0)
+                break;
+            length += read;
+        }
+        return (sample, length);
+    }
+
+    public static char DetectSchemaDelimiter(string path, byte[] sample, int length)
+    {
+        try
+        {
+            if (EncodingBomSniffer.Detect(sample.AsSpan(0, length)).IsMultiByte)
+                return CsvDelimiterDetector.DetectDelimiter(EncodingBomSniffer.DecodeSample(sample.AsSpan(0, length)));
+
+            return CsvDelimiterDetector.DetectDelimiter(sample.AsSpan(0, length));
+        }
+        catch (InvalidOperationException)
+        {
+            if (new FileInfo(path).Length > length)
+                throw new InvalidOperationException("Cannot detect delimiter from the bounded sample; specify --delimiter explicitly.");
+            return ',';
         }
     }
 }

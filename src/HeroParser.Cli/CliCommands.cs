@@ -1,53 +1,58 @@
 using System;
-using System.Buffers;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
-using System.IO.Compression;
 using System.Linq;
 using System.Text;
-using System.Text.Json;
-using System.Threading;
 using System.Threading.Tasks;
 using HeroParser.AI;
-using HeroParser.Conversion;
+using HeroParser.Cli.AI;
 using HeroParser.Excels.Reading.Data;
-using HeroParser.Excels.Xlsx;
-using HeroParser.FixedWidths;
-using HeroParser.FixedWidths.Writing;
-using HeroParser.Htbs.Records;
-using HeroParser.JsonLines.Reading;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Detection;
 using HeroParser.SeparatedValues.Validation;
-using HeroParser.SeparatedValues.Writing;
-using HeroParser.Cli.AI;
 using AnsiConsole = HeroParser.Console.AnsiConsole;
+using BoxBorder = HeroParser.Console.BoxBorder;
 using Color = HeroParser.Console.Color;
 using Markup = HeroParser.Console.Markup;
 using Panel = HeroParser.Console.Panel;
-using Rule = HeroParser.Console.Rule;
-using Style = HeroParser.Console.Style;
-using Table = HeroParser.Console.Table;
-using Text = HeroParser.Console.Text;
-using ProgressBarColumn = HeroParser.Console.ProgressBarColumn;
-using TaskDescriptionColumn = HeroParser.Console.TaskDescriptionColumn;
-using PercentageColumn = HeroParser.Console.PercentageColumn;
-using RemainingTimeColumn = HeroParser.Console.RemainingTimeColumn;
-using SpinnerColumn = HeroParser.Console.SpinnerColumn;
-using TableBorder = HeroParser.Console.TableBorder;
-using BoxBorder = HeroParser.Console.BoxBorder;
 using PanelHeader = HeroParser.Console.PanelHeader;
+using Style = HeroParser.Console.Style;
 using SysConsole = System.Console;
+using Table = HeroParser.Console.Table;
+using TableBorder = HeroParser.Console.TableBorder;
 
 namespace HeroParser.Cli;
 
-internal sealed partial class CliCommands
+internal sealed class CliCommands
 {
-    private const int EXCEL_MAX_COLUMNS = 16_384;
-    private static readonly UTF8Encoding utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
+    private readonly CliConsole console;
+    private readonly CliInspectCommand inspectCommand;
+    private readonly CliConvertCommand convertCommand;
+    private readonly CliAiCommand aiCommand;
 
-    private readonly CliConsole console = new();
+    public CliCommands()
+    {
+        console = new CliConsole();
+        inspectCommand = new CliInspectCommand(console);
+        convertCommand = new CliConvertCommand(console);
+        aiCommand = new CliAiCommand(console);
+    }
+
+    public Task<bool> InspectAsync(string path, char? delimiter, int sampleRows, string? savePlanPath = null)
+        => inspectCommand.InspectAsync(path, delimiter, sampleRows, savePlanPath);
+
+    public bool Convert(string inputPath, string outputPath, char? delimiter, string? shapeName, string? sheet, CsvImportPlan? plan = null)
+        => convertCommand.Convert(inputPath, outputPath, delimiter, shapeName, sheet, plan);
+
+    public Task<bool> SchemaAsync(string path, char? delimiter, bool useAi, string? providerName, string? apiKey, string? model,
+        LlmClient? aiClientOverride = null, CsvImportPlan? plan = null)
+        => aiCommand.SchemaAsync(path, delimiter, useAi, providerName, apiKey, model, aiClientOverride, plan);
+
+    public Task<bool> QueryAsync(string path, char? delimiter, string? sheet, string userQuery, string? providerName, string? apiKey, string? model, LlmClient? aiClientOverride = null)
+        => aiCommand.QueryAsync(path, delimiter, sheet, userQuery, providerName, apiKey, model, aiClientOverride);
+
+    public Task<bool> TranslateAsync(string path, char? delimiter, string? sheet, string transformPrompt, string outputPath, int batchSize, string? providerName, string? apiKey, string? model, LlmClient? aiClientOverride = null)
+        => aiCommand.TranslateAsync(path, delimiter, sheet, transformPrompt, outputPath, batchSize, providerName, apiKey, model, aiClientOverride);
 
     public bool Detect(string path)
     {
@@ -61,7 +66,7 @@ internal sealed partial class CliCommands
 
         try
         {
-            var (bytes, length) = ReadCsvSample(path);
+            var (bytes, length) = CliFileFormat.ReadCsvSample(path);
             DetectedBom bom = EncodingBomSniffer.Detect(bytes.AsSpan(0, length));
             string content = EncodingBomSniffer.DecodeSample(bytes.AsSpan(0, length));
 
@@ -163,7 +168,7 @@ internal sealed partial class CliCommands
                 return false;
             }
 
-            if (plan is not null && !IsCsvInput(path))
+            if (plan is not null && !CliFileFormat.IsCsvInput(path))
             {
                 console.Error("CSV import plans support .csv and .tsv UTF-8 input only.");
                 return false;
@@ -177,7 +182,7 @@ internal sealed partial class CliCommands
             if (plan is not null)
             {
                 options = plan.ToValidationOptions();
-                var (sample, sampleLength) = ReadCsvSample(path);
+                var (sample, sampleLength) = CliFileFormat.ReadCsvSample(path);
                 DetectedBom bom = EncodingBomSniffer.Detect(sample.AsSpan(0, sampleLength));
                 if (bom.IsUtf32)
                 {
@@ -260,7 +265,7 @@ internal sealed partial class CliCommands
         {
             List<DynamicColumnStats> statsList;
             int totalRows;
-            if (IsExcelInput(path))
+            if (CliFileFormat.IsExcelInput(path))
             {
                 (_, statsList, totalRows, _) = ProfileExcel(path, sheet);
             }
@@ -358,7 +363,7 @@ internal sealed partial class CliCommands
         }
     }
 
-    private static (string[] Headers, List<DynamicColumnStats> Stats, int RowCount, List<string[]> SampleRows)
+    internal static (string[] Headers, List<DynamicColumnStats> Stats, int RowCount, List<string[]> SampleRows)
         ProfileExcel(string path, string? sheet)
     {
         using var reader = Excel.CreateDataReader(path,
@@ -387,11 +392,11 @@ internal sealed partial class CliCommands
         return (headers, profiler.Columns, rowCount, sampleRows);
     }
 
-    private static async Task<(string[] Headers, List<DynamicColumnStats> Stats, int RowCount)> ProfileCsvAsync(
+    internal static async Task<(string[] Headers, List<DynamicColumnStats> Stats, int RowCount)> ProfileCsvAsync(
         string path, char? delimiter)
     {
-        var (sample, sampleLength) = ReadCsvSample(path);
-        char detectedDelimiter = delimiter ?? DetectSchemaDelimiter(path, sample, sampleLength);
+        var (sample, sampleLength) = CliFileFormat.ReadCsvSample(path);
+        char detectedDelimiter = delimiter ?? CliFileFormat.DetectSchemaDelimiter(path, sample, sampleLength);
         await using var reader = Csv.Read()
             .WithDelimiter(detectedDelimiter)
             .WithMaxRows(int.MaxValue)

@@ -2,6 +2,7 @@
 
 [![Build and Test](https://github.com/KoalaFacts/HeroParser/actions/workflows/ci.yml/badge.svg)](https://github.com/KoalaFacts/HeroParser/actions/workflows/ci.yml)
 [![NuGet](https://img.shields.io/nuget/v/HeroParser.svg)](https://www.nuget.org/packages/HeroParser)
+[![npm](https://img.shields.io/npm/v/heroparser.svg)](https://www.npmjs.com/package/heroparser)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 **HeroParser** is a SIMD-accelerated, low-allocation parser and writer for **CSV, Fixed-Width, Excel (`.xlsx`), JSONL, and HTB** targeting .NET 8, 9, 10, and 11, with Native AOT compatibility and built-in AI/LLM pipeline helpers.
@@ -22,7 +23,7 @@ dotnet tool install --global HeroParser.Cli
 ```
 
 * **Native CLI binaries** (Homebrew, WinGet, Scoop, shell installer, GitHub Releases archives): see the [CLI Guide](docs/cli.md) or [GitHub Releases](https://github.com/KoalaFacts/HeroParser/releases).
-* **WebAssembly / JavaScript preview**: try the **[Interactive Browser Playground](https://KoalaFacts.github.io/HeroParser/demo/)** or see [the npm preview package](npm/packages/heroparser/README.md) (not yet published to npm).
+* **WebAssembly / JavaScript (`npm install heroparser`)**: install from [npm](https://www.npmjs.com/package/heroparser), try the **[Interactive Browser Playground](https://KoalaFacts.github.io/HeroParser/demo/)**, or see the [npm package README](npm/packages/heroparser/README.md).
 
 ---
 

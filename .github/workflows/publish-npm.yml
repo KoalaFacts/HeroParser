@@ -86,11 +86,6 @@ jobs:
       url: https://www.npmjs.com/package/heroparser/v/${{ needs.get-version.outputs.version }}
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || needs.get-version.outputs.tag }}
-
       - name: Record version in summary
         run: |
           echo "## Publishing npm package" >> "$GITHUB_STEP_SUMMARY"
@@ -108,16 +103,6 @@ jobs:
           npm install --global npm@12
           npm --version
 
-      - name: Verify npm package version matches release
-        run: |
-          EXPECTED="${{ needs.get-version.outputs.version }}"
-          ACTUAL=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("npm/packages/heroparser/package.json", "utf8")).version)')
-          if [ "$ACTUAL" != "$EXPECTED" ]; then
-            echo "Error: npm/packages/heroparser/package.json version ($ACTUAL) does not match release version ($EXPECTED)"
-            exit 1
-          fi
-          echo "Verified package.json version: $ACTUAL"
-
       - name: Check if version is already published on npm
         id: check-existing
         run: |
@@ -127,65 +112,51 @@ jobs:
             echo "heroparser@${VERSION} is already published on npm; skipping publish."
           else
             echo "already_published=false" >> "$GITHUB_OUTPUT"
-            echo "heroparser@${VERSION} is not yet on npm; proceeding with build and publish."
+            echo "heroparser@${VERSION} is not yet on npm; proceeding with publish."
           fi
 
-      - name: Setup build .NET SDK
-        if: steps.check-existing.outputs.already_published != 'true'
-        uses: ./.github/actions/setup-dotnet-build-sdk
-
-      - name: Setup .NET 10 SDK
-        if: steps.check-existing.outputs.already_published != 'true'
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: '10.0.x'
-
-      - name: Install WebAssembly tools for net10.0 under the .NET 11 SDK
-        if: steps.check-existing.outputs.already_published != 'true'
-        run: dotnet workload install wasm-tools-net10
-
-      - name: Publish WASM project
-        if: steps.check-existing.outputs.already_published != 'true'
-        run: dotnet publish src/HeroParser.Wasm/HeroParser.Wasm.csproj -c Release -p:IsWasmBuildJob=true
-
-      - name: Copy WASM assets to npm package
+      - name: Download npm tarball from GitHub Release
         if: steps.check-existing.outputs.already_published != 'true'
         run: |
-          rm -rf npm/packages/heroparser/_framework
-          mkdir -p npm/packages/heroparser/_framework
-          cp -r src/HeroParser.Wasm/bin/Release/net10.0/publish/wwwroot/_framework/* npm/packages/heroparser/_framework/
-          # Remove ICU databases and compressed duplicates to reduce package size
-          rm -f npm/packages/heroparser/_framework/*.dat
-          rm -f npm/packages/heroparser/_framework/*.br
-          rm -f npm/packages/heroparser/_framework/*.gz
-          if [ ! -f npm/packages/heroparser/_framework/dotnet.js ]; then
-            echo "Error: Expected npm/packages/heroparser/_framework/dotnet.js was not produced"
+          TAG="${{ needs.get-version.outputs.tag }}"
+          VERSION="${{ needs.get-version.outputs.version }}"
+
+          echo "Downloading npm tarball from release $TAG..."
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            echo "Error: Release $TAG not found"
+            echo "Please create the release first using the create-release workflow"
             exit 1
           fi
 
+          mkdir -p ./npm-package
+          gh release download "$TAG" \
+            --repo "${{ github.repository }}" \
+            --pattern "heroparser-${VERSION}.tgz" \
+            --dir ./npm-package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Verify npm tarball contents
         if: steps.check-existing.outputs.already_published != 'true'
-        working-directory: npm/packages/heroparser
         run: |
-          npm pack --dry-run --json > pack-dry-run.json
-          node -e '
-            const fs = require("fs");
-            const data = JSON.parse(fs.readFileSync("pack-dry-run.json", "utf8"));
-            const entry = Array.isArray(data) ? data[0] : (data.heroparser || Object.values(data)[0]);
-            const files = new Set(entry.files.map(f => f.path));
-            for (const required of ["index.js", "index.d.ts", "README.md", "_framework/dotnet.js"]) {
-              if (!files.has(required)) {
-                console.error("Missing required file in tarball:", required);
-                process.exit(1);
-              }
-            }
-            console.log(`Verified ${files.size} packaged files in tarball.`);
-          '
-          rm -f pack-dry-run.json
+          set -euo pipefail
+          VERSION="${{ needs.get-version.outputs.version }}"
+          TARBALL="./npm-package/heroparser-${VERSION}.tgz"
+          if [ ! -s "$TARBALL" ]; then
+            echo "::error::Missing or empty npm tarball $TARBALL"
+            exit 1
+          fi
+          TAR_LIST=$(tar -tzf "$TARBALL")
+          for required in package/index.js package/index.d.ts package/README.md package/_framework/dotnet.js; do
+            if ! grep -Fx "$required" <<< "$TAR_LIST" >/dev/null; then
+              echo "::error::Missing $required in $TARBALL"
+              exit 1
+            fi
+          done
+          echo "Verified npm tarball contents: $TARBALL"
 
       - name: Publish package to npm
         if: steps.check-existing.outputs.already_published != 'true'
-        working-directory: npm/packages/heroparser
         env:
           NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
@@ -199,7 +170,7 @@ jobs:
             echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > .npmrc
             trap 'rm -f .npmrc' EXIT
           fi
-          npm publish --provenance --access public $TAG_ARGS
+          npm publish "./npm-package/heroparser-${VERSION}.tgz" --provenance --access public $TAG_ARGS
 
       - name: Create publish summary
         if: success()

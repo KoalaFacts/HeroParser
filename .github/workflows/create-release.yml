@@ -144,10 +144,97 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  build-npm-package:
+    name: Build npm WASM package
+    needs: resolve-release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      - name: Upgrade npm
+        run: |
+          npm install --global npm@12
+          npm --version
+
+      - name: Verify npm package version matches release
+        run: |
+          EXPECTED="${{ needs.resolve-release.outputs.version }}"
+          ACTUAL=$(node -e 'console.log(JSON.parse(require("fs").readFileSync("npm/packages/heroparser/package.json", "utf8")).version)')
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "Error: npm/packages/heroparser/package.json version ($ACTUAL) does not match release version ($EXPECTED)"
+            exit 1
+          fi
+          echo "Verified package.json version: $ACTUAL"
+
+      - name: Setup build .NET SDK
+        uses: ./.github/actions/setup-dotnet-build-sdk
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install WebAssembly tools for net10.0 under the .NET 11 SDK
+        run: dotnet workload install wasm-tools-net10
+
+      - name: Publish WASM project
+        run: dotnet publish src/HeroParser.Wasm/HeroParser.Wasm.csproj -c Release -p:IsWasmBuildJob=true
+
+      - name: Copy WASM assets to npm package
+        run: |
+          rm -rf npm/packages/heroparser/_framework
+          mkdir -p npm/packages/heroparser/_framework
+          cp -r src/HeroParser.Wasm/bin/Release/net10.0/publish/wwwroot/_framework/* npm/packages/heroparser/_framework/
+          # Remove ICU databases and compressed duplicates to reduce package size
+          rm -f npm/packages/heroparser/_framework/*.dat
+          rm -f npm/packages/heroparser/_framework/*.br
+          rm -f npm/packages/heroparser/_framework/*.gz
+          if [ ! -f npm/packages/heroparser/_framework/dotnet.js ]; then
+            echo "Error: Expected npm/packages/heroparser/_framework/dotnet.js was not produced"
+            exit 1
+          fi
+
+      - name: Pack and verify npm tarball
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve-release.outputs.version }}"
+          mkdir -p "${GITHUB_WORKSPACE}/npm-package"
+          (
+            cd npm/packages/heroparser
+            npm pack --pack-destination "${GITHUB_WORKSPACE}/npm-package"
+          )
+          TARBALL="${GITHUB_WORKSPACE}/npm-package/heroparser-${VERSION}.tgz"
+          if [ ! -s "$TARBALL" ]; then
+            echo "::error::Missing or empty npm tarball $TARBALL"
+            exit 1
+          fi
+          TAR_LIST=$(tar -tzf "$TARBALL")
+          for required in package/index.js package/index.d.ts package/README.md package/_framework/dotnet.js; do
+            if ! grep -Fx "$required" <<< "$TAR_LIST" >/dev/null; then
+              echo "::error::Missing $required in $TARBALL"
+              exit 1
+            fi
+          done
+          echo "Verified npm tarball: $TARBALL ($(wc -c < "$TARBALL") bytes)"
+
+      - name: Upload npm package artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: npm-package/heroparser-${{ needs.resolve-release.outputs.version }}.tgz
+          if-no-files-found: error
+          retention-days: 1
+
   create-release:
     name: Create Release v${{ needs.resolve-release.outputs.version }}
     runs-on: ubuntu-latest
-    needs: [resolve-release, build-cli-binaries]
+    needs: [resolve-release, build-cli-binaries, build-npm-package]
 
     steps:
       - name: Checkout code
@@ -350,6 +437,31 @@ jobs:
           done
           echo "All four native CLI archives verified"
 
+      - name: Download npm package artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: ./npm-package
+
+      - name: Verify npm release asset
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve-release.outputs.version }}"
+          TARBALL="npm-package/heroparser-${VERSION}.tgz"
+          if [ ! -s "$TARBALL" ]; then
+            echo "::error::Missing or empty npm release asset $TARBALL"
+            exit 1
+          fi
+          TAR_LIST=$(tar -tzf "$TARBALL")
+          for required in package/index.js package/index.d.ts package/README.md package/_framework/dotnet.js; do
+            if ! grep -Fx "$required" <<< "$TAR_LIST" >/dev/null; then
+              echo "::error::Missing $required in $TARBALL"
+              exit 1
+            fi
+          done
+          echo "Verified npm release asset: $TARBALL"
+
       - name: Create release description footer
         id: release-notes
         run: |
@@ -399,7 +511,7 @@ jobs:
 
           # Prepare assets list
           # SBOMs are mandatory and verified by the preceding step.
-          ASSETS="packages/*.nupkg packages/*.snupkg cli-binaries/heroparser-v${VERSION}-*.zip cli-binaries/heroparser-v${VERSION}-*.tar.gz release-sboms/*.json"
+          ASSETS="packages/*.nupkg packages/*.snupkg cli-binaries/heroparser-v${VERSION}-*.zip cli-binaries/heroparser-v${VERSION}-*.tar.gz npm-package/heroparser-${VERSION}.tgz release-sboms/*.json"
 
           if [ "${{ github.event_name }}" == "release" ]; then
             echo "Uploading release assets to existing release $TAG..."
@@ -453,6 +565,9 @@ jobs:
           echo "- heroparser-v${{ needs.resolve-release.outputs.version }}-linux-x64.tar.gz" >> $GITHUB_STEP_SUMMARY
           echo "- heroparser-v${{ needs.resolve-release.outputs.version }}-osx-x64.tar.gz" >> $GITHUB_STEP_SUMMARY
           echo "- heroparser-v${{ needs.resolve-release.outputs.version }}-osx-arm64.tar.gz" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**npm Package:**" >> $GITHUB_STEP_SUMMARY
+          echo "- heroparser-${{ needs.resolve-release.outputs.version }}.tgz" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
           if [ -d "release-sboms" ] && [ "$(ls -A release-sboms)" ]; then

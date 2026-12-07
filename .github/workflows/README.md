@@ -83,8 +83,8 @@ This directory contains automated CI/CD workflows for HeroParser.
 
 **What it does:**
 1. Determines the target release version from the completed **Create Release** run (or manual input) and verifies the tag commit is on `main`
-2. Checks `npm/packages/heroparser/package.json` matches the release version and skips cleanly if that version is already published on npm
-3. Builds `src/HeroParser.Wasm` for `net10.0`, copies the `_framework` assets into `npm/packages/heroparser/_framework/`, and verifies the tarball contents with `npm pack --dry-run`
+2. Skips cleanly if that version of `heroparser` is already published on npm
+3. Downloads the pre-built `heroparser-<version>.tgz` tarball (containing `index.js`, `index.d.ts`, `README.md`, and the generated WASM `_framework` assets packed by **Create Release**) from the GitHub Release and verifies its contents
 4. Publishes `heroparser` to npm with `--provenance --access public`
 
 **Requirements:**

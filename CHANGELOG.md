@@ -4,7 +4,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [Unreleased]
 
-## [3.0.0] - 2026-12-04
+## [3.0.0] - 2026-12-07
 
 ### Breaking Changes
 - **Unified `leaveOpen = true` stream ownership defaults**: Changed `FromStream` / `FromStreamAsync` / `ToStream` / `ToStreamAsync` / `CreateDataReader(Stream)` defaults from `false` to `true` across `HtbRecordReaderBuilder<T>`, `HtbRecordWriterBuilder<T>`, and `CsvMultiSchemaReaderBuilder`, and added `bool leaveOpen = true` to `Excel.CreateDataReader(Stream, ...)`, `ExcelRecordReaderBuilder<T>.FromStream*`, `ExcelRowReaderBuilder.FromStream`, `ExcelAllSheetsBuilder<T>.FromStream`, and `ExcelMultiSheetBuilder.FromStream`.
@@ -28,6 +28,8 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ### Fixed
 - **`CsvAsyncStreamWriter` encoding preamble**: Emits `encoding.Preamble` (e.g., UTF-16 BOM) once on the first async flush without heap allocations, matching synchronous `StreamWriter` behavior when using `.WithEncoding(...)`.
+- **CSV dialect propagation in HTB schema inference & delimiter detection**: Propagated `Quote`, `EscapeCharacter`, and `AllowNewlinesInsideQuotes` from `CsvToHtbOptions` into `CsvSchemaInferenceOptions` and `CsvDelimiterDetector` so schema-less CSV-to-HTB conversion and delimiter auto-detection honor non-default CSV dialects (#245).
+- **Exact-width fixed-width header/field writing**: Fixed `FixedWidthRecordWriter` overflow check (`value.Length > width`) so headers and fields whose length equals the configured column width are no longer rejected when `OverflowBehavior.Throw` is set (#245).
 
 ## [2.10.0] - 2026-12-02
 

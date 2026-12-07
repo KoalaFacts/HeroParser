@@ -154,8 +154,7 @@ This directory contains automated CI/CD workflows for HeroParser.
 ### 🚀 [publish-snap.yml](./publish-snap.yml) - Publish to Snap
 
 **Triggers:**
-- When the "Create Release" workflow completes successfully (from either publishing a GitHub Release on `main` or manual dispatch)
-- Manual workflow dispatch (for retrying or submitting custom versions)
+- Manual workflow dispatch with an explicit version (requires `SNAPCRAFT_TOKEN`; not auto-triggered on release)
 
 **What it does:**
 1. Determines the target release version
@@ -267,7 +266,7 @@ Recommended settings for `main` branch:
 
 1. Merge release-preparation changes to `main`. Check that the version in `Directory.Build.props`, `npm/packages/heroparser/package.json`, package metadata, and changelog agree. Replace the `Unreleased` changelog date with the actual release date and wait for required CI checks.
 2. Either **publish a GitHub Release** (`v<version>`, targeting a commit on `main`) or dispatch **Create Release** from `main` using `<Version>` from `Directory.Build.props` (for example, `3.0.0` when `<Version>3.0.0</Version>`). Both paths validate that the target commit is on `main` and matches the configured `<Version>`, build CLI binaries across 4 RIDs, run Release tests, pack NuGet packages and SBOMs, upload/attach all assets to the `v<version>` GitHub Release, and automatically trigger downstream publishing.
-3. Check the downstream NuGet, npm, WinGet, Homebrew, Scoop, and Snap workflows; a successful GitHub Release does not guarantee each external distribution is live (for example, npm's first publish requires `NPM_TOKEN`, WinGet requires `WINGET_GITHUB_TOKEN`, and Snap requires `SNAPCRAFT_TOKEN`).
+3. Check the automatically triggered downstream workflows (NuGet, npm, WinGet, Homebrew, and Scoop); a successful GitHub Release does not guarantee each external distribution is live (WinGet requires `WINGET_GITHUB_TOKEN` with `public_repo` + `workflow` scopes). Snap publishing (`publish-snap.yml`) is manual-only via `workflow_dispatch` once `SNAPCRAFT_TOKEN` is configured.
 4. Announce the release only after the intended distribution channels have succeeded.
 
 A `workflow_dispatch` rerun refuses to replace an existing release or tag. For manual dispatches, release notes are generated from commits and a checked-in footer; review claims against the changelog before release.

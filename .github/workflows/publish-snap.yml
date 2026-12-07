@@ -1,15 +1,11 @@
 name: Publish to Snap
 
 on:
-  # Trigger when create-release workflow completes successfully (covers both release:published and workflow_dispatch)
-  workflow_run:
-    workflows: ["Create Release"]
-    types: [completed]
-  # Keep manual trigger for retrying or custom version submissions
+  # Manual trigger only (requires SNAPCRAFT_TOKEN and Snap Store registration)
   workflow_dispatch:
     inputs:
       version:
-        description: 'Package version (e.g., 2.5.1)'
+        description: 'Package version (e.g., 3.0.0)'
         required: true
         type: string
 
@@ -27,8 +23,6 @@ env:
 jobs:
   get-version:
     runs-on: ubuntu-latest
-    # Only run if create-release workflow succeeded (or if manually triggered)
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
     outputs:
       version: ${{ steps.version.outputs.VERSION }}
       tag: ${{ steps.version.outputs.TAG }}
@@ -36,43 +30,24 @@ jobs:
       - name: Determine version from release
         id: version
         run: |
-          if [ "${{ github.event_name }}" == "workflow_run" ]; then
-            if [[ ! "$RUN_TITLE" =~ ^Create[[:space:]]Release[[:space:]]v([0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+)?)$ ]]; then
-              echo "Error: Unexpected release workflow title: $RUN_TITLE"
-              exit 1
-            fi
-            VERSION="${BASH_REMATCH[1]}"
-            TAG="v${VERSION}"
-            TAG_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" --jq '.sha')
-            if [ "$TAG_SHA" != "$RELEASE_HEAD_SHA" ]; then
-              echo "Error: Tag $TAG commit ($TAG_SHA) does not match the completed workflow commit ($RELEASE_HEAD_SHA)"
-              exit 1
-            fi
-            MAIN_RELATION=$(gh api "repos/${GITHUB_REPOSITORY}/compare/main...${TAG_SHA}" --jq '.status')
-            if [ "$MAIN_RELATION" != "identical" ] && [ "$MAIN_RELATION" != "behind" ]; then
-              echo "Error: Tag $TAG commit ($TAG_SHA) is not on main (compare status: $MAIN_RELATION)"
-              exit 1
-            fi
-          elif [ -n "$REQUESTED_VERSION" ]; then
-            VERSION="$REQUESTED_VERSION"
-            TAG="v${VERSION}"
-          else
-            echo "Error: Manual publishing requires an explicit version"
-            exit 1
-          fi
+          VERSION="$REQUESTED_VERSION"
+          TAG="v${VERSION}"
 
           if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9]+)?$ ]]; then
             echo "Error: Invalid version: $VERSION"
             exit 1
           fi
 
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
-          echo "TAG=$TAG" >> $GITHUB_OUTPUT
+          if ! gh release view "$TAG" --repo "${{ github.repository }}" > /dev/null 2>&1; then
+            echo "Error: Release $TAG not found"
+            exit 1
+          fi
+
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "TAG=$TAG" >> "$GITHUB_OUTPUT"
           echo "Publishing version: $VERSION (tag: $TAG)"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RUN_TITLE: ${{ github.event.workflow_run.display_title }}
-          RELEASE_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           REQUESTED_VERSION: ${{ inputs.version }}
 
   publish:
@@ -81,8 +56,6 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
       - name: Record version in summary
         run: |
@@ -142,4 +115,4 @@ jobs:
           snap: ${{ steps.snapcraft.outputs.snap }}
           release: stable
 
-run-name: ${{ github.event_name == 'workflow_dispatch' && format('Publish Snap v{0}', inputs.version || 'latest') || 'Publish Snap' }}
+run-name: ${{ format('Publish Snap v{0}', inputs.version || 'unspecified') }}

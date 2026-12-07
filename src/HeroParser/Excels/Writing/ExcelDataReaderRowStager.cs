@@ -3,15 +3,51 @@ using System.Data.Common;
 using System.Globalization;
 using System.Numerics;
 using HeroParser.Excels.Core;
-using HeroParser.Excels.Writing;
 using HeroParser.Excels.Xlsx;
 using HeroParser.Internal;
 
-namespace HeroParser;
+namespace HeroParser.Excels.Writing;
 
-public static partial class Excel
+internal enum StagedExcelCellKind : byte
 {
-    private static bool TryStageDataReaderRow(
+    Empty,
+    LiteralString,
+    Number,
+    Boolean,
+    Date
+}
+
+internal readonly struct StagedExcelCell
+{
+    public static StagedExcelCell Empty => new(StagedExcelCellKind.Empty, null, 0d, false, default);
+    public static StagedExcelCell Literal(string text) => new(StagedExcelCellKind.LiteralString, text, 0d, false, default);
+    public static StagedExcelCell FromNumber(double number) => new(StagedExcelCellKind.Number, null, number, false, default);
+    public static StagedExcelCell FromBool(bool value) => new(StagedExcelCellKind.Boolean, null, 0d, value, default);
+    public static StagedExcelCell FromDate(DateTime date) => new(StagedExcelCellKind.Date, null, 0d, false, date);
+
+    private StagedExcelCell(StagedExcelCellKind kind, string? text, double number, bool boolValue, DateTime date)
+    {
+        Kind = kind;
+        Text = text;
+        Number = number;
+        Bool = boolValue;
+        Date = date;
+    }
+
+    public StagedExcelCellKind Kind { get; }
+    public string? Text { get; }
+    public double Number { get; }
+    public bool Bool { get; }
+    public DateTime Date { get; }
+}
+
+/// <summary>
+/// Stages rows from an <see cref="IDataRecord"/> or <see cref="DbDataReader"/> before committing to the worksheet
+/// so <see cref="ExcelSerializeErrorHandler"/> can skip failed rows atomically.
+/// </summary>
+internal readonly struct ExcelDataReaderRowStager
+{
+    internal bool TryStageRow(
         IDataRecord reader,
         XlsxWriter.SheetWriter sheetWriter,
         int fieldCount,
@@ -29,11 +65,11 @@ public static partial class Excel
             object? rawValue = null;
             try
             {
-                stagedRow[i] = ReadAndStageDataReaderCell(reader, sheetWriter, i, plan[i], options, out rawValue);
+                stagedRow[i] = ReadAndStageCell(reader, sheetWriter, i, plan[i], options, out rawValue);
             }
             catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
             {
-                if (!HandleDataReaderSerializeError(errorHandler, sourceRowNumber, i + 1, columnNames[i], columnTypes[i], rawValue, ex, sheetName))
+                if (!HandleSerializeError(errorHandler, sourceRowNumber, i + 1, columnNames[i], columnTypes[i], rawValue, ex, sheetName))
                     return false;
                 stagedRow[i] = StagedExcelCell.Empty;
             }
@@ -41,7 +77,7 @@ public static partial class Excel
         return true;
     }
 
-    private static async Task<bool> TryStageDataReaderRowAsync(
+    internal async Task<bool> TryStageRowAsync(
         DbDataReader reader,
         XlsxWriter.SheetWriter sheetWriter,
         int fieldCount,
@@ -93,7 +129,7 @@ public static partial class Excel
             }
             catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
             {
-                if (!HandleDataReaderSerializeError(errorHandler, sourceRowNumber, i + 1, columnNames[i], columnTypes[i], rawValue, ex, sheetName))
+                if (!HandleSerializeError(errorHandler, sourceRowNumber, i + 1, columnNames[i], columnTypes[i], rawValue, ex, sheetName))
                     return false;
                 stagedRow[i] = StagedExcelCell.Empty;
             }
@@ -101,7 +137,38 @@ public static partial class Excel
         return true;
     }
 
-    private static bool HandleDataReaderSerializeError(
+    internal void CommitRow(XlsxWriter.SheetWriter sheetWriter, int rowNumber, StagedExcelCell[] stagedRow)
+    {
+        sheetWriter.StartRow(rowNumber);
+        for (int i = 0; i < stagedRow.Length; i++)
+        {
+            int colIndex = i + 1;
+            StagedExcelCell cell = stagedRow[i];
+            switch (cell.Kind)
+            {
+                case StagedExcelCellKind.Empty:
+                    sheetWriter.WriteCellEmpty(colIndex);
+                    break;
+                case StagedExcelCellKind.LiteralString:
+                    sheetWriter.WriteCellLiteralString(colIndex, cell.Text!);
+                    break;
+                case StagedExcelCellKind.Number:
+                    sheetWriter.WriteCellNumber(colIndex, cell.Number);
+                    break;
+                case StagedExcelCellKind.Boolean:
+                    sheetWriter.WriteCellBoolean(colIndex, cell.Bool);
+                    break;
+                case StagedExcelCellKind.Date:
+                    sheetWriter.WriteCellDate(colIndex, cell.Date);
+                    break;
+                default:
+                    break;
+            }
+        }
+        sheetWriter.EndRow();
+    }
+
+    private static bool HandleSerializeError(
         ExcelSerializeErrorHandler errorHandler,
         int row,
         int column,
@@ -131,7 +198,7 @@ public static partial class Excel
         };
     }
 
-    private static StagedExcelCell ReadAndStageDataReaderCell(
+    private static StagedExcelCell ReadAndStageCell(
         IDataRecord reader,
         XlsxWriter.SheetWriter sheetWriter,
         int ordinal,
@@ -255,7 +322,7 @@ public static partial class Excel
     {
         if (options.NumberFormat is not null)
             return StageSpanFormattable(sheetWriter, value, options.NumberFormat, options.Culture);
-        if (IsExcelNumericDouble(value))
+        if (ExcelCellValueWriter.IsExcelNumericDouble(value))
             return StagedExcelCell.FromNumber(value);
         return StageSpanFormattable(sheetWriter, value, format: null, options.Culture);
     }
@@ -264,7 +331,7 @@ public static partial class Excel
     {
         if (options.NumberFormat is not null)
             return StageSpanFormattable(sheetWriter, value, options.NumberFormat, options.Culture);
-        if (IsExcelNumericDouble(value))
+        if (ExcelCellValueWriter.IsExcelNumericDouble(value))
             return StagedExcelCell.FromNumber(value);
         return StageSpanFormattable(sheetWriter, value, format: null, options.Culture);
     }
@@ -273,7 +340,7 @@ public static partial class Excel
     {
         if (options.DateTimeFormat is not null)
             return StageSpanFormattable(sheetWriter, value, options.DateTimeFormat, options.Culture);
-        if (RequiresTextDateTimeFallback(value))
+        if (ExcelCellValueWriter.RequiresTextDateTimeFallback(value))
             return StageSpanFormattable(sheetWriter, value, "yyyy-MM-ddTHH:mm:ss.fffffff", CultureInfo.InvariantCulture);
         _ = value.ToOADate();
         return StagedExcelCell.FromDate(value);
@@ -318,7 +385,7 @@ public static partial class Excel
             case DateOnly d:
                 if (options.DateOnlyFormat is not null)
                     return StageSpanFormattable(sheetWriter, d, options.DateOnlyFormat, options.Culture);
-                if (d < excelFirstExactSerialDateOnly)
+                if (d < ExcelCellValueWriter.ExcelFirstExactSerialDateOnly)
                     return StageSpanFormattable(sheetWriter, d, "yyyy-MM-dd", CultureInfo.InvariantCulture);
                 DateTime dateDt = d.ToDateTime(TimeOnly.MinValue);
                 _ = dateDt.ToOADate();
@@ -377,7 +444,7 @@ public static partial class Excel
                 if (options.NumberFormat is not null && value is IFormattable numFormattable)
                     return StagedExcelCell.Literal(sheetWriter.PrepareStringCell(numFormattable.ToString(options.NumberFormat, options.Culture), applyInjectionProtection: true));
                 double num = Convert.ToDouble(value, CultureInfo.InvariantCulture);
-                return IsExcelNumericDouble(num)
+                return ExcelCellValueWriter.IsExcelNumericDouble(num)
                     ? StagedExcelCell.FromNumber(num)
                     : StageSpanFormattable(sheetWriter, num, format: null, options.Culture);
 
@@ -390,69 +457,5 @@ public static partial class Excel
             default:
                 return StagedExcelCell.Literal(sheetWriter.PrepareStringCell(value.ToString() ?? string.Empty, applyInjectionProtection: true));
         }
-    }
-
-    private static void CommitStagedRow(XlsxWriter.SheetWriter sheetWriter, int rowNumber, StagedExcelCell[] stagedRow)
-    {
-        sheetWriter.StartRow(rowNumber);
-        for (int i = 0; i < stagedRow.Length; i++)
-        {
-            int colIndex = i + 1;
-            StagedExcelCell cell = stagedRow[i];
-            switch (cell.Kind)
-            {
-                case StagedExcelCellKind.Empty:
-                    sheetWriter.WriteCellEmpty(colIndex);
-                    break;
-                case StagedExcelCellKind.LiteralString:
-                    sheetWriter.WriteCellLiteralString(colIndex, cell.Text!);
-                    break;
-                case StagedExcelCellKind.Number:
-                    sheetWriter.WriteCellNumber(colIndex, cell.Number);
-                    break;
-                case StagedExcelCellKind.Boolean:
-                    sheetWriter.WriteCellBoolean(colIndex, cell.Bool);
-                    break;
-                case StagedExcelCellKind.Date:
-                    sheetWriter.WriteCellDate(colIndex, cell.Date);
-                    break;
-                default:
-                    break;
-            }
-        }
-        sheetWriter.EndRow();
-    }
-
-    private enum StagedExcelCellKind : byte
-    {
-        Empty,
-        LiteralString,
-        Number,
-        Boolean,
-        Date
-    }
-
-    private readonly struct StagedExcelCell
-    {
-        public static StagedExcelCell Empty => new(StagedExcelCellKind.Empty, null, 0d, false, default);
-        public static StagedExcelCell Literal(string text) => new(StagedExcelCellKind.LiteralString, text, 0d, false, default);
-        public static StagedExcelCell FromNumber(double number) => new(StagedExcelCellKind.Number, null, number, false, default);
-        public static StagedExcelCell FromBool(bool value) => new(StagedExcelCellKind.Boolean, null, 0d, value, default);
-        public static StagedExcelCell FromDate(DateTime date) => new(StagedExcelCellKind.Date, null, 0d, false, date);
-
-        private StagedExcelCell(StagedExcelCellKind kind, string? text, double number, bool boolValue, DateTime date)
-        {
-            Kind = kind;
-            Text = text;
-            Number = number;
-            Bool = boolValue;
-            Date = date;
-        }
-
-        public StagedExcelCellKind Kind { get; }
-        public string? Text { get; }
-        public double Number { get; }
-        public bool Bool { get; }
-        public DateTime Date { get; }
     }
 }

@@ -55,12 +55,7 @@ const openHtbPicker = () => htbFileInput.value?.click();
         </div>
         <div class="flex-column-gap" style="justify-content: flex-end">
           <div class="flex-center-gap">
-            <input
-              type="checkbox"
-              id="htb-header"
-              v-model="htbHasHeader"
-              class="checkbox-custom"
-            />
+            <input type="checkbox" id="htb-header" v-model="htbHasHeader" class="checkbox-custom" />
             <label for="htb-header" class="cursor-pointer">Has Header Row</label>
           </div>
           <div class="flex-center-gap">
@@ -83,9 +78,7 @@ const openHtbPicker = () => htbFileInput.value?.click();
         @drop.prevent="handleHtbDrop"
       >
         <span class="dropzone-icon">📦</span>
-        <span class="dropzone-text"
-          >Or upload an existing .htb binary file to inspect/decode</span
-        >
+        <span class="dropzone-text">Or upload an existing .htb binary file to inspect/decode</span>
         <span
           v-if="htbFileInfo"
           id="htb-file-info"
@@ -104,9 +97,7 @@ const openHtbPicker = () => htbFileInput.value?.click();
       </div>
 
       <div class="options-grid">
-        <button id="btn-htb-encode" class="btn" @click="runCsvToHtb">
-          Encode CSV &rarr; HTB
-        </button>
+        <button id="btn-htb-encode" class="btn" @click="runCsvToHtb">Encode CSV &rarr; HTB</button>
         <button
           id="btn-htb-to-csv"
           class="btn btn-secondary"

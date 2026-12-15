@@ -36,9 +36,7 @@ const {
         <div class="preset-bar">
           <label for="csv-input">CSV Text or JSON Array Input</label>
           <div class="preset-actions">
-            <button class="btn-ghost" type="button" @click="loadCsvSample">
-              Load Sample CSV
-            </button>
+            <button class="btn-ghost" type="button" @click="loadCsvSample">Load Sample CSV</button>
             <button class="btn-ghost" type="button" @click="loadLlmSample">
               Load Messy LLM CSV
             </button>
@@ -53,12 +51,7 @@ const {
         </div>
         <div class="flex-column-gap" style="justify-content: flex-end">
           <div class="flex-center-gap">
-            <input
-              type="checkbox"
-              id="csv-header"
-              v-model="csvHasHeader"
-              class="checkbox-custom"
-            />
+            <input type="checkbox" id="csv-header" v-model="csvHasHeader" class="checkbox-custom" />
             <label for="csv-header" class="cursor-pointer">Has Header Row</label>
           </div>
           <div class="flex-center-gap">

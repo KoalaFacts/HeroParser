@@ -82,9 +82,7 @@ const {
         <pre id="jsonl-output" class="output-pre">{{ jsonlOutput }}</pre>
       </div>
       <div class="metrics-bar">
-        <div>
-          Elapsed: <span id="jsonl-metric-time" class="metric-value">{{ jsonlTime }}</span>
-        </div>
+        <div>Elapsed: <span id="jsonl-metric-time" class="metric-value">{{ jsonlTime }}</span></div>
         <div>
           Records: <span id="jsonl-metric-count" class="metric-value">{{ jsonlCount }}</span>
         </div>

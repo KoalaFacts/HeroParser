@@ -107,12 +107,7 @@ const openExcelPicker = () => excelFileInput.value?.click();
       </div>
 
       <div class="options-grid">
-        <button
-          class="btn"
-          id="btn-parse-excel"
-          @click="runExcelParse"
-          :disabled="!excelFileInfo"
-        >
+        <button class="btn" id="btn-parse-excel" @click="runExcelParse" :disabled="!excelFileInfo">
           Parse Excel Sheet
         </button>
         <button class="btn btn-secondary" id="btn-excel-build" @click="buildExcelFromJson">
@@ -161,9 +156,7 @@ const openExcelPicker = () => excelFileInput.value?.click();
         <pre id="excel-output" class="output-pre">{{ excelOutput }}</pre>
       </div>
       <div class="metrics-bar">
-        <div>
-          Elapsed: <span id="excel-metric-time" class="metric-value">{{ excelTime }}</span>
-        </div>
+        <div>Elapsed: <span id="excel-metric-time" class="metric-value">{{ excelTime }}</span></div>
         <div>
           Records: <span id="excel-metric-count" class="metric-value">{{ excelCount }}</span>
         </div>

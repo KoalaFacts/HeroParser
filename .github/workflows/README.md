@@ -42,6 +42,18 @@ This directory contains automated CI/CD workflows for HeroParser.
 
 ---
 
+### 🌐 [deploy-browser-demo.yml](./deploy-browser-demo.yml) - Browser Demo Build and Deploy
+
+**Triggers:**
+- Pull requests and `main` pushes touching `npm/**`, `src/HeroParser.Wasm/**`, `src/HeroParser/**`, `src/HeroParser.Generators/**`, the workflow, `global.json`, `Directory.Build.props` or the build-SDK setup action
+- Manual `workflow_dispatch`
+
+**What it does:**
+- **Pull requests** (`Validate browser demo (no deployment)`): publishes the net10.0 WebAssembly build, installs the npm workspace with `npm ci`, builds the browser demo (includes `vue-tsc -b`), checks `vp fmt --check` and runs `node npm/tests/test-wasm.js`; installs Playwright Chromium and runs the headless smoke test of the built demo (`npm/examples/browser-demo/`) served under `/HeroParser/demo/`. It does not write to GitHub Pages.
+- **`main` / manual** (`Build and Deploy Demo`): repeats the build and deploys the built demo to the `gh-pages` branch.
+
+---
+
 ### 📦 [publish-nuget.yml](./publish-nuget.yml) - Publish to NuGet
 
 **Triggers:**

@@ -65,7 +65,7 @@ Every row was run once against `main` at the commit in "Last verified" (net10.0 
 | Library across formats under AOT | `tests/HeroParser.AotTests/` (CSV, Fixed-Width, Excel, JSONL, HTB, Console) | `dotnet run --project tests/HeroParser.AotTests -c Release -f net11.0`, then `dotnet publish tests/HeroParser.AotTests -c Release -f net11.0 -r linux-x64 -o "$SCRATCH/aot-tests"` and run the native binary | Summary line with all passed, exit 0; `grep -E "IL[0-9]{4}\|warning" publish.log` empty | generators (reflection-free binders), trimming annotations |
 | CLI as Native AOT | `src/HeroParser.Cli` (`PublishAot`) | publish as in Setup, rerun the inspect / validate / convert rows with the native binary | Same output as the framework-dependent run; no IL/trim warnings in the publish log | everything the CLI calls |
 | Wasm npm package | `src/HeroParser.Wasm/`, `npm/packages/heroparser/` | `dotnet publish src/HeroParser.Wasm/HeroParser.Wasm.csproj -c Release`; `npm ci --prefix npm --legacy-peer-deps`; `(cd npm/tests && node test-wasm.js)` | test-wasm output with every check passing, exit 0 | browser demo |
-| Browser demo | `npm/examples/browser-demo/` (Vue, `base: "./"`, deployed under `/HeroParser/demo/` by `deploy-browser-demo.yml`) | `npm run build --prefix npm --workspace=browser-demo --legacy-peer-deps`; serve `dist/` under `/HeroParser/demo/` and load it in headless Chromium (Playwright is preinstalled in cloud sessions) | Page title "HeroParser WASM", clicking **Parse CSV** on the built-in sample shows a "JSON Output" array and "Records: 2", no console or page errors; screenshot path | Wasm package |
+| Browser demo | `npm/examples/browser-demo/` (Vue, `base: "./"`, deployed under `/HeroParser/demo/` by `deploy-browser-demo.yml`) | `npm run build --prefix npm --workspace=browser-demo --legacy-peer-deps`; `npm run smoke --prefix npm --workspace=browser-demo --legacy-peer-deps` serves `dist/` under `/HeroParser/demo/` and drives headless Chromium (set `PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to reuse a local Chrome if Playwright's browser is not installed) | Page title "HeroParser WASM", clicking **Parse CSV** on the built-in sample shows a "JSON Output" array and "Records: 3", no console or page errors; screenshot path | Wasm package |
 
 ## Gate
 
@@ -82,7 +82,7 @@ dotnet run --project tests/HeroParser.AotTests -c Release -f net11.0
 dotnet publish tests/HeroParser.AotTests -c Release -f net11.0 -r linux-x64   # then run the native binary
 ```
 
-When `npm/` or `src/HeroParser.Wasm/` change, add the Wasm npm package and browser demo rows above, plus `vue-tsc -b` and `vp fmt --check` in the demo workspace.
+When `npm/` or `src/HeroParser.Wasm/` change, add the Wasm npm package and browser demo rows above, plus `vue-tsc -b`, `vp fmt --check` in the demo workspace and `npm run smoke --prefix npm --workspace=browser-demo --legacy-peer-deps`. The `deploy-browser-demo.yml` PR validation job runs these checks.
 
 ## Traps
 
@@ -92,18 +92,18 @@ When `npm/` or `src/HeroParser.Wasm/` change, add the Wasm npm package and brows
 - `dotnet test --filter` is VSTest syntax and is ignored or rejected under Microsoft.Testing.Platform; use `-- --filter-trait`.
 - A green build without `wasm-tools-net10` is impossible; if the solution builds but `HeroParser.Wasm` was skipped (building single projects), the npm rows were not verified.
 - CSV → JSONL output keeps every value as a JSON string (`"Id":"1"`); that is current behaviour, not a typing bug introduced by a change.
-- Not every documented conversion direction exists: fixed-width → CSV and CSV → `.xlsx` return "requires column widths" / "Unsupported conversion direction" with exit 1 (see "Known gaps").
+- Not every documented conversion direction exists: fixed-width → CSV exits 1 with "Conversion from Fixed-Width requires column widths..." (see "Known gaps"); CSV → `.xlsx` is supported.
 - The CLI must not set `UseSystemResourceKeys` (it would print .NET errors as resource keys such as `IO_FileExists_Name`); `CliRuntimeConfigTests` checks the built `HeroParser.Cli.runtimeconfig.json`, but the AOT binary is only checked by running it: `inspect data.csv --save-plan <existing file>` must print `The file '<path>' already exists.`
 - Performance claims need CLAUDE.md's same-runner A/B; a local benchmark run proves nothing under ~20%.
 - A green `Run Performance Benchmarks` CI check is not verification: before recommending or merging any PR that triggers benchmarks, read every table in the PR benchmark comment (`Throughput`, `Sep`, `Sep AVX2`, `Streaming`, `PipeReader`, `Fixed-Width PipeReader`, `JSONL PipeReader`) and audit `Mean`, `Allocated`, `Gen0–Gen2`, and any diagnoser anomalies (`-` / `0 B` / truncated bytes).
 
 ## Known gaps found while writing this skill
 
-Observed on `main` at the "Last verified" commit; each is a separate ledger item, not fixed here.
+Spot-checked on 2026-12-16 at `main` `24ca2d9` (not a full map re-run):
 
-- `profile` and CSV → fixed-width use the raw quoted field text: `"Gadget, large"` shows as `""Gadget, large""` in the profile categories and as `"Gadget, large"` (with quotes) in the fixed-width output, while CSV → JSONL unquotes it correctly.
-- `docs/cli.md` says `convert` works "between CSV, JSONL, Fixed-Width, and Excel"; fixed-width → CSV and CSV → Excel are rejected by the CLI.
+- Fixed since the original list: `profile` and CSV → fixed-width now decode quoted fields (`Gadget, large` is unquoted in both), and CSV → `.xlsx` conversion succeeds.
+- Remaining: `heroparser convert` from a fixed-width file still exits 1 with "Conversion from Fixed-Width requires column widths. This CLI uses CSV/Excel as first class." until explicit widths are supported.
 
 ## Last verified
 
-2026-11-06, `main` at `2309336`, SDK 11.0.100-rc.3.26522.148 and 10.0.403, linux-x64.
+2026-11-06, `main` at `2309336`, SDK 11.0.100-rc.3.26522.148 and 10.0.403, linux-x64. (Targeted spot-check of the Known gaps and browser-demo count: 2026-12-16, `main` at `24ca2d9`.)

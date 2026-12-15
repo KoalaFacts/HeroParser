@@ -4,6 +4,9 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [Unreleased]
 
+### Dependencies
+- Pin `System.Text.Json` 10.0.16 in the benchmark projects (transitively required by BenchmarkDotNet 0.16.0-preview.2) so restore no longer resolves the vulnerable 10.0.11.
+
 ## [3.0.0] - 2026-12-07
 
 ### Breaking Changes

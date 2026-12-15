@@ -203,7 +203,7 @@ dotnet run -c Release --project benchmarks/HeroParser.Benchmarks # Run benchmark
 ## Support & Related Projects
 
 * **Integration / Commercial Support**: [Open a GitHub issue](https://github.com/KoalaFacts/HeroParser/issues/new) with a minimal synthetic or redacted sample, format/TFM details, and expected output (no confidential data).
-* **PDF Reports**: Need HTML/CSS report layouts? [FactsPDF](https://github.com/KoalaFacts/FactsPDF) is a separate experimental .NET renderer (90-day evaluation under the [PolyForm Free Trial licence](https://github.com/KoalaFacts/FactsPDF/blob/main/README.md#licensing); see [template fit](https://github.com/KoalaFacts/FactsPDF/blob/main/docs/evaluation.md#check-template-fit-before-integration)).
+* **PDF Reports**: Need HTML/CSS report layouts? [FactsPDF](https://github.com/KoalaFacts/FactsPDF) is a separate experimental .NET renderer, free for any use (including commercial) under the [Apache License 2.0](https://github.com/KoalaFacts/FactsPDF/blob/main/LICENSE.md); see [template fit](https://github.com/KoalaFacts/FactsPDF/blob/main/docs/evaluation.md#check-template-fit-before-integration).
 
 ---
 

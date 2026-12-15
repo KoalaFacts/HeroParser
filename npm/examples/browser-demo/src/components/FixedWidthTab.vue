@@ -71,9 +71,7 @@ const {
         </div>
       </div>
       <div class="options-grid">
-        <button id="btn-fw-parse" class="btn" @click="runFixedWidthParse">
-          Parse Fixed-Width
-        </button>
+        <button id="btn-fw-parse" class="btn" @click="runFixedWidthParse">Parse Fixed-Width</button>
         <button id="btn-fw-write" class="btn btn-secondary" @click="runFixedWidthWrite">
           Write Fixed-Width
         </button>

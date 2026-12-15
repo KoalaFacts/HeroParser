@@ -219,7 +219,9 @@ export function useExcel() {
         : "CSV Output";
       excelOutput.value = csv;
       excelTime.value = `${(t1 - t0).toFixed(2)} ms`;
-      excelCount.value = (excelHasHeader.value ? Math.max(0, rows.length - 1) : rows.length).toString();
+      excelCount.value = (
+        excelHasHeader.value ? Math.max(0, rows.length - 1) : rows.length
+      ).toString();
     } catch (err: any) {
       excelError.value = `CSV Export Error: ${err.message}`;
     }

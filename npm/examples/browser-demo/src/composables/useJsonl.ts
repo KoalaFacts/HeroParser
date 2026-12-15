@@ -1,5 +1,11 @@
 import { ref } from "vue";
-import { readJsonl, readJsonlAsJson, writeJsonl, convertJsonlToCsv, type JsonlInputFormat } from "heroparser";
+import {
+  readJsonl,
+  readJsonlAsJson,
+  writeJsonl,
+  convertJsonlToCsv,
+  type JsonlInputFormat,
+} from "heroparser";
 import { downloadText } from "../utils/download";
 
 const SAMPLE_JSONL = [

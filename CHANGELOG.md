@@ -6,6 +6,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ### Dependencies
 - Pin `System.Text.Json` 10.0.16 in the benchmark projects (transitively required by BenchmarkDotNet 0.16.0-preview.2) so restore no longer resolves the vulnerable 10.0.11.
+- Updated `Microsoft.SourceLink.GitHub` to 10.0.405 and `System.IO.Pipelines` to 10.0.16 on net8.0–net10.0 (11.0.1 on net11.0), staying on the servicing lines that still target the older frameworks. Also corrected the current Sep version in `docs/benchmarks.md` to 0.19.0.
 
 ## [3.0.0] - 2026-12-07
 

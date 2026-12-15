@@ -87,6 +87,19 @@ jobs:
       - name: Build browser demo
         run: npm run build --prefix npm --workspace=browser-demo --legacy-peer-deps
 
+      - name: Check demo formatting
+        run: npm run fmt:check --prefix npm --workspace=browser-demo --legacy-peer-deps
+
+      - name: Run WASM package integration tests
+        run: node npm/tests/test-wasm.js
+
+      - name: Install Playwright Chromium
+        working-directory: npm
+        run: npx playwright install --with-deps chromium
+
+      - name: Smoke-test the browser demo
+        run: npm run smoke --prefix npm --workspace=browser-demo --legacy-peer-deps
+
   build-and-deploy:
     # PRs build without GitHub Pages writes; only trusted main pushes/manual runs deploy.
     if: github.event_name != 'pull_request'

@@ -57,6 +57,7 @@ internal sealed class Program
         char? delimiter = null;
         string? sheet = null;
         string? shape = null;
+        int[]? widths = null;
         string? provider = null;
         string? key = null;
         string? model = null;
@@ -105,6 +106,20 @@ internal sealed class Program
                     console.Error("Missing value for option: " + arg);
                     return 1;
                 }
+            }
+            else if (arg == "--widths")
+            {
+                if (i + 1 >= args.Length)
+                {
+                    console.Error("Missing value for option: " + arg);
+                    return 1;
+                }
+                if (!CliConvertCommand.TryParseWidths(args[++i], out var parsedWidths))
+                {
+                    console.Error("--widths must be a comma-separated list of positive integers (e.g. 6,12,4)");
+                    return 1;
+                }
+                widths = parsedWidths;
             }
             else if (arg == "-p" || arg == "--ai-provider")
             {
@@ -223,6 +238,11 @@ internal sealed class Program
                 console.Error("--report is only supported by validate");
                 return 1;
             }
+            if (widths is not null && command != "convert")
+            {
+                console.Error("--widths is only supported by convert");
+                return 1;
+            }
             if (planPath is not null && delimiter.HasValue)
             {
                 console.Error("--plan and --delimiter cannot be combined; edit the plan delimiter instead");
@@ -286,7 +306,7 @@ internal sealed class Program
                         console.Error("Conversion output path must differ from the import plan path.");
                         return 1;
                     }
-                    if (!commands.Convert(positionalArgs[0], outPath, delimiter, shape, sheet, plan)) return 1;
+                    if (!commands.Convert(positionalArgs[0], outPath, delimiter, shape, sheet, plan, widths)) return 1;
                     break;
 
                 case "repair":
@@ -425,6 +445,7 @@ internal sealed class Program
         SysConsole.WriteLine("  --sample-rows <1-10000>      Data rows to inspect (inspect only; default: 1000)");
         SysConsole.WriteLine("  --save-plan <path>           Save sampled CSV settings (inspect only)");
         SysConsole.WriteLine("  --plan <path>                Re-use CSV settings (validate, convert, or schema)");
+        SysConsole.WriteLine("  --widths <w1,w2,...>         Column widths for fixed-width input (convert only)");
         SysConsole.WriteLine("  --report <path>              Save bounded validation errors as JSON (validate only)");
         SysConsole.WriteLine("  -s, --sheet <name>           Sheet name to process for Excel files");
         SysConsole.WriteLine("  -o, --output <path>          Path to output file (required for convert/repair/translate)");
@@ -466,7 +487,8 @@ internal sealed class Program
                 break;
             case "convert":
                 SysConsole.WriteLine("Converts files between CSV, JSONL, Fixed-Width, and Excel (.xlsx) formats.");
-                SysConsole.WriteLine("Usage: heroparser convert <input> <output> [--shape <openai|anthropic>] [--delimiter <char> | --plan <file>] [--sheet <name>]");
+                SysConsole.WriteLine("Fixed-width (.txt) input needs explicit widths; the first row supplies column names.");
+                SysConsole.WriteLine("Usage: heroparser convert <input> <output> [--widths <w1,w2,...>] [--shape <openai|anthropic>] [--delimiter <char> | --plan <file>] [--sheet <name>]");
                 break;
             case "repair":
                 SysConsole.WriteLine("Cleans up truncated, unclosed quotes, and markdown tags from LLM-generated files.");

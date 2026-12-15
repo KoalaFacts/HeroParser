@@ -58,6 +58,7 @@ Every row was run once against `main` at the commit in "Last verified" (net10.0 
 | Profile | `DynamicProfiler.cs`, `Utf8ProfileCache.cs`, `CsvRowBatchSource.cs` | `$CLI profile data.csv` | Types Integer/String/Decimal/String, ranges `[1.00 to 3.00]`, category counts, exit 0 | query/ask (uses the same profile), schema |
 | Schema → C# record | `CliCommands.cs` (`SchemaAsync`), `Csv.InferSchema` | `$CLI schema data.csv` | `[GenerateBinder] public sealed class Data` with `int Id`, `double Price`, exit 0; compile the class against `src/HeroParser` when the change touches generation | source generators, `[TabularMap]`/`[Validate]` attributes |
 | Convert CSV ↔ JSONL | `CliCommands.cs` (`Convert`), `JsonlToCsvConverter` | `$CLI convert data.csv o.jsonl` then `$CLI convert o.jsonl o2.csv` | JSONL objects with string values; `"Gadget, large"` unquoted in JSON and re-quoted in CSV; round trip identical to `data.csv` except that the CSV writer emits CRLF line endings | `--shape openai/anthropic`, `--plan` |
+| Convert fixed-width → CSV/JSONL/Excel | `CliConvertCommand.ConvertFixedWidth`, `FixedWidthAsyncStreamReader`, `Csv.CreateStreamWriter` | `heroparser convert fixed.txt out.csv --widths 6,12,4` | Header from the first row (`Name,Age` then `Alice,30`); `.jsonl` keys match the headers; `.xlsx` has the header row and data | CSV/TSV, JSONL, XLSX; compressed `.txt.gz`; short rows yield empty trailing fields |
 | Convert CSV → fixed-width | `CliCommands.cs`, `CsvToFixedWidthConverter` | `$CLI convert data.csv o.txt` | Padded columns sized max length + 2 (min 5), header included | fixed-width readers, `FixedWidthToCsvConverter` |
 | Convert Excel → CSV/JSONL | `CliCommands.cs` (`inExt == ".xlsx"`), `src/HeroParser/Excels/` | needs a real `.xlsx`: the repo has no checked-in workbook, so write one with `Excel.WriteToFile(path, records)` from a scratch net11.0 console project that references `src/HeroParser/HeroParser.csproj`; then `$CLI convert in.xlsx o.csv` | Rows match the records written (output starts with a UTF-8 BOM); `-s Nope` reports "Sheet 'Nope' not found in workbook.", exit 1 | `ExcelRowBatchSource`, profile/query on `.xlsx` |
 | Repair LLM output | `CliCommands.cs` (`Repair`) | `$CLI repair llm.txt fixed.csv` | Fence stripped, unclosed quote closed: `Id,Name` / `1,"Bob"`, exit 0 | — |
@@ -92,18 +93,18 @@ When `npm/` or `src/HeroParser.Wasm/` change, add the Wasm npm package and brows
 - `dotnet test --filter` is VSTest syntax and is ignored or rejected under Microsoft.Testing.Platform; use `-- --filter-trait`.
 - A green build without `wasm-tools-net10` is impossible; if the solution builds but `HeroParser.Wasm` was skipped (building single projects), the npm rows were not verified.
 - CSV → JSONL output keeps every value as a JSON string (`"Id":"1"`); that is current behaviour, not a typing bug introduced by a change.
-- Not every documented conversion direction exists: fixed-width → CSV exits 1 with "Conversion from Fixed-Width requires column widths..." (see "Known gaps"); CSV → `.xlsx` is supported.
+- Fixed-width input needs explicit widths: `heroparser convert fixed.txt out.csv --widths 6,12,4`. Without `--widths` the CLI exits 1 with "Conversion from Fixed-Width requires column widths..."; `--widths` on a non-`.txt` input is rejected. CSV → `.xlsx` is supported.
 - The CLI must not set `UseSystemResourceKeys` (it would print .NET errors as resource keys such as `IO_FileExists_Name`); `CliRuntimeConfigTests` checks the built `HeroParser.Cli.runtimeconfig.json`, but the AOT binary is only checked by running it: `inspect data.csv --save-plan <existing file>` must print `The file '<path>' already exists.`
 - Performance claims need CLAUDE.md's same-runner A/B; a local benchmark run proves nothing under ~20%.
 - A green `Run Performance Benchmarks` CI check is not verification: before recommending or merging any PR that triggers benchmarks, read every table in the PR benchmark comment (`Throughput`, `Sep`, `Sep AVX2`, `Streaming`, `PipeReader`, `Fixed-Width PipeReader`, `JSONL PipeReader`) and audit `Mean`, `Allocated`, `Gen0–Gen2`, and any diagnoser anomalies (`-` / `0 B` / truncated bytes).
 
 ## Known gaps found while writing this skill
 
-Spot-checked on 2026-12-16 at `main` `24ca2d9` (not a full map re-run):
+Spot-checked on 2026-12-16 (not a full map re-run):
 
 - Fixed since the original list: `profile` and CSV → fixed-width now decode quoted fields (`Gadget, large` is unquoted in both), and CSV → `.xlsx` conversion succeeds.
-- Remaining: `heroparser convert` from a fixed-width file still exits 1 with "Conversion from Fixed-Width requires column widths. This CLI uses CSV/Excel as first class." until explicit widths are supported.
+- Fixed-width `.txt` input now converts to CSV/TSV, JSONL, or Excel with explicit `--widths` (the first row supplies column names).
 
 ## Last verified
 
-2026-11-06, `main` at `2309336`, SDK 11.0.100-rc.3.26522.148 and 10.0.403, linux-x64. (Targeted spot-check of the Known gaps and browser-demo count: 2026-12-16, `main` at `24ca2d9`.)
+2026-11-06, `main` at `2309336`, SDK 11.0.100-rc.3.26522.148 and 10.0.403, linux-x64. (Targeted spot-checks of the Known gaps, fixed-width convert row and browser-demo count: 2026-12-16.)

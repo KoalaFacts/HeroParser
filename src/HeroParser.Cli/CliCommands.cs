@@ -41,8 +41,8 @@ internal sealed class CliCommands
     public Task<bool> InspectAsync(string path, char? delimiter, int sampleRows, string? savePlanPath = null)
         => inspectCommand.InspectAsync(path, delimiter, sampleRows, savePlanPath);
 
-    public bool Convert(string inputPath, string outputPath, char? delimiter, string? shapeName, string? sheet, CsvImportPlan? plan = null)
-        => convertCommand.Convert(inputPath, outputPath, delimiter, shapeName, sheet, plan);
+    public bool Convert(string inputPath, string outputPath, char? delimiter, string? shapeName, string? sheet, CsvImportPlan? plan = null, int[]? widths = null)
+        => convertCommand.Convert(inputPath, outputPath, delimiter, shapeName, sheet, plan, widths);
 
     public Task<bool> SchemaAsync(string path, char? delimiter, bool useAi, string? providerName, string? apiKey, string? model,
         LlmClient? aiClientOverride = null, CsvImportPlan? plan = null)

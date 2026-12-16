@@ -1,4 +1,5 @@
 using System;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -6,6 +7,7 @@ using System.Text.Json;
 using HeroParser.Conversion;
 using HeroParser.Excels.Xlsx;
 using HeroParser.FixedWidths;
+using HeroParser.FixedWidths.Streaming;
 using HeroParser.FixedWidths.Writing;
 using HeroParser.Htbs.Records;
 using HeroParser.SeparatedValues.Detection;
@@ -19,7 +21,31 @@ internal sealed class CliConvertCommand(CliConsole console)
     private static readonly UTF8Encoding utf8NoBom = new(encoderShouldEmitUTF8Identifier: false);
     private readonly CliJsonlToExcelConverter jsonlToExcelConverter = new();
 
-    public bool Convert(string inputPath, string outputPath, char? delimiter, string? shapeName, string? sheet, CsvImportPlan? plan = null)
+    internal static bool TryParseWidths(string value, out int[] widths)
+    {
+        widths = [];
+        string[] parts = value.Split(',');
+        if (parts.Length == 0 || parts.Length > CliFileFormat.EXCEL_MAX_COLUMNS)
+            return false;
+
+        var parsed = new int[parts.Length];
+        long total = 0;
+        for (int i = 0; i < parts.Length; i++)
+        {
+            string part = parts[i].Trim();
+            if (!int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out int width) || width <= 0)
+                return false;
+            total += width;
+            if (total > int.MaxValue)
+                return false;
+            parsed[i] = width;
+        }
+
+        widths = parsed;
+        return true;
+    }
+
+    public bool Convert(string inputPath, string outputPath, char? delimiter, string? shapeName, string? sheet, CsvImportPlan? plan = null, int[]? widths = null)
     {
         if (!File.Exists(inputPath))
         {
@@ -33,6 +59,11 @@ internal sealed class CliConvertCommand(CliConsole console)
         {
             var inExt = CliFileFormat.GetFormatExtension(inputPath);
             var outExt = CliFileFormat.GetFormatExtension(outputPath);
+            if (widths is not null && inExt != ".txt")
+            {
+                console.Error("--widths is only valid for fixed-width (.txt) input.");
+                return false;
+            }
             if ((inExt == ".xlsx" && CliFileFormat.DetectCompression(inputPath) != CliCompressionFormat.None)
                 || (outExt == ".xlsx" && CliFileFormat.DetectCompression(outputPath) != CliCompressionFormat.None))
             {
@@ -70,6 +101,16 @@ internal sealed class CliConvertCommand(CliConsole console)
             }
 
             char inputDelimiter = delimiter ?? (inExt == ".tsv" ? '\t' : ',');
+
+            if (inExt == ".txt")
+            {
+                if (widths is null)
+                {
+                    console.Error("Conversion from Fixed-Width requires column widths. Pass --widths <w1,w2,...> (for example --widths 6,12,4).");
+                    return false;
+                }
+                return ConvertFixedWidth(inputPath, outputPath, widths, outExt, delimiter, sheet ?? "Sheet1");
+            }
 
             if (CliFileFormat.IsCsvInput(inputPath) && outExt == ".jsonl")
             {
@@ -130,11 +171,6 @@ internal sealed class CliConvertCommand(CliConsole console)
             {
                 ConvertCsvToFixedWidth(inputPath, outputPath, inputDelimiter);
                 console.Success($"Converted CSV to Fixed-Width successfully.");
-            }
-            else if (inExt == ".txt" && outExt == ".csv") // FixedWidth -> CSV
-            {
-                console.Error("Conversion from Fixed-Width requires column widths. This CLI uses CSV/Excel as first class. Use the core API directly for manual layouts.");
-                return false;
             }
             else if (inExt == ".xlsx") // Excel -> CSV or JSONL
             {
@@ -385,6 +421,153 @@ internal sealed class CliConvertCommand(CliConsole console)
             using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
             using var writer = new StreamWriter(outStream, utf8NoBom);
             HtbToCsvConverter.Convert(inStream, writer, options);
+        });
+    }
+
+    private bool ConvertFixedWidth(string inputPath, string outputPath, int[] widths, string outExt, char? delimiter, string sheetName)
+    {
+        if (widths.Length == 0 || widths.Any(w => w <= 0))
+        {
+            console.Error("--widths must be a comma-separated list of positive integers (for example 6,12,4).");
+            return false;
+        }
+
+        switch (outExt)
+        {
+            case ".csv":
+            case ".tsv":
+                ConvertFixedWidthToCsv(inputPath, outputPath, widths, delimiter ?? (outExt == ".tsv" ? '\t' : ','));
+                console.Success("Converted Fixed-Width to CSV successfully.");
+                return true;
+            case ".jsonl":
+                ConvertFixedWidthToJsonl(inputPath, outputPath, widths);
+                console.Success("Converted Fixed-Width to JSONL successfully.");
+                return true;
+            case ".xlsx":
+                ConvertFixedWidthToExcel(inputPath, outputPath, widths, sheetName);
+                console.Success("Converted Fixed-Width to Excel successfully.");
+                return true;
+            default:
+                console.Error($"Unsupported conversion direction from Fixed-Width to {outExt}; use .csv, .tsv, .jsonl, or .xlsx.");
+                return false;
+        }
+    }
+
+    private static FixedWidthAsyncStreamReader OpenFixedWidthReader(string inputPath)
+        => FixedWidth.Read()
+            .WithMaxRows(int.MaxValue)
+            .WithMaxInputSize(null)
+            .AllowShortRows()
+            .FromFileAsync(inputPath);
+
+    private static string[] ReadFixedWidthFields(FixedWidthCharSpanRow row, int[] widths)
+    {
+        var fields = new string[widths.Length];
+        int start = 0;
+        for (int i = 0; i < widths.Length; i++)
+        {
+            fields[i] = row.GetField(start, widths[i]).ToString();
+            start += widths[i];
+        }
+        return fields;
+    }
+
+    private static void ConvertFixedWidthToCsv(string inputPath, string outputPath, int[] widths, char delimiter)
+    {
+        CliCompressionFormat outputFormat = CliFileFormat.DetectCompression(outputPath);
+        AtomicFileWriter.Write(outputPath, stagingPath =>
+        {
+            using var outputStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
+            using var writer = Csv.CreateStreamWriter(outputStream, new CsvWriteOptions { Delimiter = delimiter }, utf8NoBom, leaveOpen: true);
+            var reader = OpenFixedWidthReader(inputPath);
+            try
+            {
+                while (reader.MoveNextAsync().AsTask().ConfigureAwait(false).GetAwaiter().GetResult())
+                {
+                    writer.WriteRow(ReadFixedWidthFields(reader.Current, widths));
+                }
+                writer.Flush();
+            }
+            finally
+            {
+                reader.DisposeAsync().AsTask().ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    private static void ConvertFixedWidthToJsonl(string inputPath, string outputPath, int[] widths)
+    {
+        CliCompressionFormat outputFormat = CliFileFormat.DetectCompression(outputPath);
+        AtomicFileWriter.Write(outputPath, stagingPath =>
+        {
+            using var outputStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
+            var reader = OpenFixedWidthReader(inputPath);
+            try
+            {
+                if (!reader.MoveNextAsync().AsTask().ConfigureAwait(false).GetAwaiter().GetResult())
+                    return;
+
+                string[] headers = ReadFixedWidthFields(reader.Current, widths);
+                using var writer = new Utf8JsonWriter(outputStream);
+                while (reader.MoveNextAsync().AsTask().ConfigureAwait(false).GetAwaiter().GetResult())
+                {
+                    string[] values = ReadFixedWidthFields(reader.Current, widths);
+                    writer.WriteStartObject();
+                    for (int i = 0; i < headers.Length; i++)
+                    {
+                        writer.WriteString(headers[i], i < values.Length ? values[i] : "");
+                    }
+                    writer.WriteEndObject();
+                    writer.Flush();
+                    writer.Reset();
+                    outputStream.WriteByte((byte)'\n');
+                }
+                writer.Flush();
+            }
+            finally
+            {
+                reader.DisposeAsync().AsTask().ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+        });
+    }
+
+    private static void ConvertFixedWidthToExcel(string inputPath, string outputPath, int[] widths, string sheetName)
+    {
+        AtomicFileWriter.Write(outputPath, stagingPath =>
+        {
+            using var outStream = new FileStream(stagingPath, FileMode.Create, FileAccess.Write, FileShare.None);
+            using var xlsxWriter = XlsxWriter.CreateStreaming(outStream, leaveOpen: false);
+            using var sheetWriter = xlsxWriter.StartSheet(sheetName);
+
+            var reader = OpenFixedWidthReader(inputPath);
+            try
+            {
+                int rowNum = 0;
+                while (reader.MoveNextAsync().AsTask().ConfigureAwait(false).GetAwaiter().GetResult())
+                {
+                    string[] values = ReadFixedWidthFields(reader.Current, widths);
+                    rowNum++;
+                    if (rowNum == 1)
+                    {
+                        sheetWriter.WriteHeaderRow(values);
+                    }
+                    else
+                    {
+                        sheetWriter.StartRow(rowNum);
+                        for (int i = 0; i < values.Length; i++)
+                        {
+                            sheetWriter.WriteCellString(i + 1, values[i]);
+                        }
+                        sheetWriter.EndRow();
+                    }
+                }
+            }
+            finally
+            {
+                reader.DisposeAsync().AsTask().ConfigureAwait(false).GetAwaiter().GetResult();
+            }
+
+            sheetWriter.Close();
         });
     }
 

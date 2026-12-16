@@ -4,6 +4,9 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [Unreleased]
 
+### Added
+- `heroparser convert` now accepts fixed-width `.txt` input with explicit `--widths <w1,w2,...>` (for example `--widths 6,12,4`). The first row supplies column names and the command writes CSV/TSV, JSONL, or Excel (`.xlsx`, with `--sheet`); compressed fixed-width inputs work as well.
+
 ### Changed
 - Split the six largest core source files into focused `partial` files with no behavior change: `HtbDataReader` (core / typed getters / row reading), `HtbStreamWriter` (core / primitives / extended types / I/O), `CsvColumn` (core / parse / date-time / extended types), `Utf8SpanParser` (core / numbers / primitives / extended / helpers), `PipePendingRead` (core / drain / fallback / completion), and `FixedWidthAsyncStreamReader.SteadyStateRefillSource` (core / registration / drain / completion). The largest remaining `src/**/*.cs` file is 739 lines (`CsvRowBatchScanner.cs`).
 
@@ -11,10 +14,11 @@ All notable changes to HeroParser are documented in this file. This project foll
 - Pin `System.Text.Json` 10.0.16 in the benchmark projects (transitively required by BenchmarkDotNet 0.16.0-preview.2) so restore no longer resolves the vulnerable 10.0.11.
 - Updated `Microsoft.SourceLink.GitHub` to 10.0.405 and `System.IO.Pipelines` to 10.0.16 on net8.0–net10.0 (11.0.1 on net11.0), staying on the servicing lines that still target the older frameworks. Also corrected the current Sep version in `docs/benchmarks.md` to 0.19.0.
 - Refreshed the npm workspace toolchain: `vite-plus` 1.10.0 (with the aligned `@voidzero-dev/vite-plus-core` 8.4.2000 override), `vue` 3.6.0-rc.19, `vue-tsc` 3.4.1, `@vitejs/plugin-vue` 6.1.1, `@types/node` 26.6.12, and `playwright` 1.66.0; applied the new `vp fmt` formatting to 7 browser-demo source files. Held: `onnxruntime-web` 1.20.1; TypeScript `~6.0.3` (vue-tsc 3.4.1 cannot resolve TypeScript 7's exports).
+- Updated the transitive `semver` lockfile entry 7.8.5 → 7.8.6 (via `sharp`/`global-agent`) to clear GHSA-rfgr-cjwv-66j6 (moderate ReDoS advisory).
 
 ### Build and CI
 - PR browser-demo validation now also checks demo formatting, runs the WASM npm integration tests and a committed Playwright smoke test of the demo under `/HeroParser/demo/`; the deploy workflow is documented in `.github/workflows/README.md`.
-- Refreshed the `verify-heroparser` guidance (both skill copies): quoted values are now decoded by `profile` and CSV → fixed-width, CSV → Excel conversion works, the browser-demo sample reports 3 records, and fixed-width → CSV remains the only conversion gap.
+- Refreshed the `verify-heroparser` guidance (both skill copies): quoted values are now decoded by `profile` and CSV → fixed-width, CSV → Excel conversion works, and the browser-demo sample reports 3 records.
 
 ## [3.0.0] - 2026-12-07
 

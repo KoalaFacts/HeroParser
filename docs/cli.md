@@ -154,12 +154,13 @@ Options:
 
 ### 3.5 `convert`
 
-Stream-convert records between CSV/TSV, JSONL, `.htb` (Hero Table Binary), and Excel (`.xlsx`) formats. CSV/TSV, JSONL, and `.htb` inputs and outputs ending in `.gz` (GZip), `.br` (Brotli), or `.zst`/`.zstd` (Zstandard on .NET 11+) are decompressed or compressed transparently.
+Stream-convert records between CSV/TSV, JSONL, `.htb` (Hero Table Binary), and Excel (`.xlsx`) formats. Fixed-width `.txt` input is accepted with explicit `--widths` and can be written to CSV/TSV, JSONL, or Excel. CSV/TSV, JSONL, and `.htb` inputs and outputs ending in `.gz` (GZip), `.br` (Brotli), or `.zst`/`.zstd` (Zstandard on .NET 11+) are decompressed or compressed transparently.
 
 ```bash
 heroparser convert input.csv output.jsonl
 heroparser convert input.csv.gz output.xlsx --sheet Data
 heroparser convert input.csv output.htb
+heroparser convert fixed.txt output.csv --widths 6,12,4
 ```
 
 Options:
@@ -170,6 +171,7 @@ Options:
 - `-d, --delimiter <char>`: Delimiter for input/output CSV.
 - `--plan <path>`: Validate a UTF-8 CSV/TSV input against a saved plan before CSV/TSV-to-JSONL conversion. No output is created when validation fails.
 - `-s, --sheet <name>`: Sheet name if input or output is an Excel file.
+- `--widths <w1,w2,...>`: Required for fixed-width (`.txt`) input. Comma-separated positive field widths; the first row supplies the header names. Fields are trimmed at the end for the default left alignment; characters past the sum of the widths are ignored. Supported outputs are `.csv`/`.tsv`, `.jsonl`, and `.xlsx`.
 
 ### 3.6 `repair`
 

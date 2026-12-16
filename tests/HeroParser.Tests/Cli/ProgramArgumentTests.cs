@@ -37,6 +37,14 @@ public sealed class ProgramArgumentTests : IDisposable
         return path;
     }
 
+    private string FixedWidth(string contents = "Name  Age\nAlice 30 \n")
+    {
+        string path = Path.Join(Path.GetTempPath(), Path.GetRandomFileName() + ".txt");
+        File.WriteAllText(path, contents);
+        tempFiles.Add(path);
+        return path;
+    }
+
     private string OutputPath(string extension = ".jsonl")
     {
         string path = Path.Join(Path.GetTempPath(), Path.GetRandomFileName() + extension);
@@ -115,6 +123,32 @@ public sealed class ProgramArgumentTests : IDisposable
     [Fact]
     public async Task Delimiter_EmptyValue_IsIgnored()
         => Assert.Equal(0, await Program.Main(["validate", Csv(), "-d", ""]));
+
+    [Fact]
+    public async Task Widths_ParsesFixedWidthConvert()
+    {
+        string input = FixedWidth();
+        string output = OutputPath(".csv");
+
+        Assert.Equal(0, await Program.Main(["convert", input, output, "--widths", "6,3"]));
+        Assert.Contains("Alice,30", File.ReadAllText(output), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("-1")]
+    [InlineData("6,x")]
+    [InlineData("6,")]
+    public async Task Widths_RejectsInvalidValues(string widths)
+        => Assert.Equal(1, await Program.Main(["convert", FixedWidth(), OutputPath(".csv"), "--widths", widths]));
+
+    [Fact]
+    public async Task Widths_WithoutValue_Fails()
+        => Assert.Equal(1, await Program.Main(["convert", FixedWidth(), OutputPath(".csv"), "--widths"]));
+
+    [Fact]
+    public async Task Widths_OnNonConvertCommand_Fails()
+        => Assert.Equal(1, await Program.Main(["validate", Csv(), "--widths", "6,3"]));
 
     [Theory]
     [InlineData("0")]

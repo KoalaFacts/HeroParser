@@ -374,6 +374,67 @@ public sealed class CliCommandCoverageTests : IDisposable
     }
 
     [Fact]
+    public void Convert_FixedWidthToCsv_WithWidths_WritesHeaderAndTrimmedFields()
+    {
+        string input = TempFile("Name  Age\nAlice 30 \nBob   25 \n", ".txt");
+        string outputPath = TempPath(".csv");
+
+        Assert.True(cliCommands.Convert(input, outputPath, null, null, null, widths: [6, 3]));
+
+        string written = File.ReadAllText(outputPath);
+        Assert.Contains("Name,Age", written, StringComparison.Ordinal);
+        Assert.Contains("Alice,30", written, StringComparison.Ordinal);
+        Assert.Contains("Bob,25", written, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Convert_FixedWidthToJsonl_WithWidths_UsesTheFirstRowAsKeys()
+    {
+        string input = TempFile("Name  Age\nAlice 30 \n", ".txt");
+        string outputPath = TempPath(".jsonl");
+
+        Assert.True(cliCommands.Convert(input, outputPath, null, null, null, widths: [6, 3]));
+
+        string written = File.ReadAllText(outputPath);
+        Assert.Contains("\"Name\":\"Alice\"", written, StringComparison.Ordinal);
+        Assert.Contains("\"Age\":\"30\"", written, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Convert_FixedWidthToExcel_WithWidths_WritesHeaderAndRows()
+    {
+        string input = TempFile("Name  Age\nAlice 30 \nBob   25 \n", ".txt");
+        string outputPath = TempPath(".xlsx");
+
+        Assert.True(cliCommands.Convert(input, outputPath, null, null, "Data", widths: [6, 3]));
+
+        var rows = HeroParser.Excel.Read().WithoutHeader().FromSheet("Data").FromFile(outputPath);
+        Assert.Equal(3, rows.Count);
+        Assert.Equal("Name", rows[0][0]);
+        Assert.Equal("Age", rows[0][1]);
+        Assert.Equal("Alice", rows[1][0]);
+        Assert.Equal("30", rows[1][1]);
+        Assert.Equal("Bob", rows[2][0]);
+        Assert.Equal("25", rows[2][1]);
+    }
+
+    [Fact]
+    public void Convert_WidthsWithNonFixedWidthInput_IsRejected()
+    {
+        cliCommands.Convert(TempFile("Name,Age\nAlice,30\n"), TempPath(".jsonl"), null, null, null, widths: [6, 3]);
+
+        Assert.Contains("--widths is only valid for fixed-width", Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Convert_FixedWidthToUnsupportedOutput_IsReported()
+    {
+        Assert.False(cliCommands.Convert(TempFile("Alice 30\n", ".txt"), TempPath(".htb"), null, null, null, widths: [6, 3]));
+
+        Assert.Contains("Unsupported conversion direction from Fixed-Width", Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Convert_UnsupportedDirection_IsReported()
     {
         cliCommands.Convert(TempFile("a,b\n", ".csv"), TempPath(".xyz"), null, null, null);

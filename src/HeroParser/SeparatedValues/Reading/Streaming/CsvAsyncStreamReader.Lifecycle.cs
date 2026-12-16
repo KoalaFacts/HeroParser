@@ -39,11 +39,22 @@ public sealed partial class CsvAsyncStreamReader
             if ((state & LEASE_DISPOSED_BIT) != 0)
                 throw new ObjectDisposedException(nameof(CsvAsyncStreamReader));
 
+            if (Volatile.Read(ref fastReaders) != 0)
+                throw new InvalidOperationException("Concurrent reads on CsvAsyncStreamReader are not supported.");
+
             if ((state & (LEASE_ACTIVE_MASK | LEASE_AWAITING_GET_RESULT_BIT)) != 0)
                 throw new InvalidOperationException("Concurrent reads on CsvAsyncStreamReader are not supported.");
 
             if (Interlocked.CompareExchange(ref leaseState, state + 1, state) == state)
+            {
+                if (Volatile.Read(ref fastReaders) != 0)
+                {
+                    ExitActiveOperation();
+                    throw new InvalidOperationException("Concurrent reads on CsvAsyncStreamReader are not supported.");
+                }
+
                 return;
+            }
         }
     }
 
@@ -111,8 +122,20 @@ public sealed partial class CsvAsyncStreamReader
         }
     }
 
+    private void WaitForFastReadersToExit()
+    {
+        SpinWait spinner = default;
+        while (Volatile.Read(ref fastReaders) != 0)
+            spinner.SpinOnce();
+    }
+
     private void ReturnOwnedBuffers()
     {
+        // A fast batch-row operation is not counted in leaseState, so every cleanup path
+        // (dispose, slow-path exit, awaiting-get-result completion) must wait for it before
+        // returning the pooled buffers it may still be reading.
+        WaitForFastReadersToExit();
+
         if (cursor is null && Interlocked.Exchange(ref columnEndsBuffer!, null!) is { } rentedEnds)
         {
             ArrayPool<int>.Shared.Return(rentedEnds, clearArray: false);

@@ -41,6 +41,7 @@ public sealed partial class CsvAsyncStreamReader : IAsyncDisposable
     private int remainingSkipRows;
     private int sourceLineNumber;
     private int leaseState;
+    private int fastReaders;
 
     private int currentRowStart;
     private int currentRowLength;
@@ -197,110 +198,75 @@ public sealed partial class CsvAsyncStreamReader : IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ValueTask<bool> MoveNextAsync(CancellationToken cancellationToken = default)
     {
-        if (Interlocked.CompareExchange(ref leaseState, 1, 0) != 0)
-            return MoveNextSlow(cancellationToken, leaseAcquired: false);
-
-        // Current borrows pooled buffers; it expires on every advance attempt,
-        // including a pre-canceled read that leaves buffered rows available to retry.
-        HasCurrent = false;
-
-        if (cancellationToken.IsCancellationRequested || (options.MaxInputSize is not null && BytesRead > options.MaxInputSize.Value))
-            return MoveNextFastCanceledOrSized(cancellationToken);
-
-        if (cursor is not null)
+        if (cursor is not null
+            && !cancellationToken.IsCancellationRequested
+            && (options.MaxInputSize is null || BytesRead <= options.MaxInputSize.Value)
+            && Interlocked.Exchange(ref fastReaders, 1) == 0)
         {
-            while (cursor.TryTake(out var pendingRow))
+            if (Volatile.Read(ref leaseState) != 0)
             {
-                if (pendingRow.Length > maxRowSize || rowCount >= options.MaxRowCount)
-                    return MoveNextFastBatchLimitExceeded(pendingRow);
-
-                rowCount++;
-                if (remainingSkipRows > 0)
-                {
-                    remainingSkipRows--;
-                    continue;
-                }
-
-                CurrentFromBatch = true;
-                currentBatchRow = pendingRow;
-                currentRowNumber = rowCount;
-                currentSourceLineNumber = TrackLineNumbers ? pendingRow.SourceLine : rowCount;
-                byte[]? currentBuffer = buffer;
-                if (currentBuffer is null || (Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
-                    return MoveNextFastDisposed();
-
-                int rowEnd = cursor.WindowBase + pendingRow.RowEnd;
-                CurrentHadLineEnding = rowEnd < length && currentBuffer[rowEnd] is ((byte)'\r' or (byte)'\n');
-                HasCurrent = true;
-
-                if (Interlocked.CompareExchange(ref leaseState, 0, 1) != 1)
-                    return MoveNextFastCompleteConcurrentDispose();
-
-                return ValueTask.FromResult(true);
+                Volatile.Write(ref fastReaders, 0);
+                return MoveNextSlow(cancellationToken, leaseAcquired: false);
             }
-        }
 
-        return MoveNextSlow(cancellationToken, leaseAcquired: true);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private ValueTask<bool> MoveNextFastCanceledOrSized(CancellationToken cancellationToken)
-    {
-        try
-        {
-            if (cancellationToken.IsCancellationRequested)
-                return ValueTask.FromCanceled<bool>(cancellationToken);
-
-            options.ValidateInputSize(BytesRead);
-            return ValueTask.FromResult(false);
-        }
-        catch (CsvException ex)
-        {
-            return ValueTask.FromException<bool>(ex);
-        }
-        finally
-        {
-            ExitActiveOperation();
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private ValueTask<bool> MoveNextFastBatchLimitExceeded(CsvBatchRow pendingRow)
-    {
-        try
-        {
-            _ = EmitBatchRow(pendingRow);
-            return ValueTask.FromResult(false);
-        }
-        catch (Exception ex) when (ex is CsvException or ObjectDisposedException)
-        {
-            return ValueTask.FromException<bool>(ex);
-        }
-        finally
-        {
-            ExitActiveOperation();
-        }
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private ValueTask<bool> MoveNextFastDisposed()
-    {
-        HasCurrent = false;
-        ExitActiveOperation();
-        return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(CsvAsyncStreamReader)));
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private ValueTask<bool> MoveNextFastCompleteConcurrentDispose()
-    {
-        ExitActiveOperation();
-        if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
-        {
+            // Current borrows pooled buffers; it expires on every advance attempt,
+            // including a pre-canceled read that leaves buffered rows available to retry.
             HasCurrent = false;
-            return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(CsvAsyncStreamReader)));
+            try
+            {
+                while (cursor.TryTake(out var pendingRow))
+                {
+                    if (pendingRow.Length > maxRowSize || rowCount >= options.MaxRowCount)
+                    {
+                        // EmitBatchRow throws the same limit exception the slow path uses.
+                        _ = EmitBatchRow(pendingRow);
+                        return ValueTask.FromResult(false);
+                    }
+
+                    rowCount++;
+                    if (remainingSkipRows > 0)
+                    {
+                        remainingSkipRows--;
+                        continue;
+                    }
+
+                    CurrentFromBatch = true;
+                    currentBatchRow = pendingRow;
+                    currentRowNumber = rowCount;
+                    currentSourceLineNumber = TrackLineNumbers ? pendingRow.SourceLine : rowCount;
+                    byte[]? currentBuffer = buffer;
+                    if (currentBuffer is null)
+                    {
+                        HasCurrent = false;
+                        return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(CsvAsyncStreamReader)));
+                    }
+
+                    int rowEnd = cursor.WindowBase + pendingRow.RowEnd;
+                    CurrentHadLineEnding = rowEnd < length && currentBuffer[rowEnd] is ((byte)'\r' or (byte)'\n');
+                    HasCurrent = true;
+
+                    if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
+                    {
+                        HasCurrent = false;
+                        return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(CsvAsyncStreamReader)));
+                    }
+
+                    return ValueTask.FromResult(true);
+                }
+            }
+            catch (Exception ex) when (ex is CsvException or ObjectDisposedException)
+            {
+                return ValueTask.FromException<bool>(ex);
+            }
+            finally
+            {
+                Volatile.Write(ref fastReaders, 0);
+            }
+
+            return MoveNextSlow(cancellationToken, leaseAcquired: false);
         }
 
-        return ValueTask.FromResult(true);
+        return MoveNextSlow(cancellationToken, leaseAcquired: false);
     }
 
     private ValueTask<bool> MoveNextSlow(CancellationToken cancellationToken, bool leaseAcquired)

@@ -42,6 +42,7 @@ public sealed partial class ExcelWriterBuilder<T> where T : new()
 
     internal ExcelWriterBuilder() { }
 
+    /// <summary>Gets the current options, building them if not already cached.</summary>
     internal ExcelWriteOptions GetOptions()
     {
         return cachedOptions ??= new ExcelWriteOptions

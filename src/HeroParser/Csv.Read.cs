@@ -13,6 +13,7 @@ public static partial class Csv
 {
     internal const int DEFAULT_MAX_BUFFERED_STREAM_BYTES = 128 * 1024 * 1024;
     private const int DEFAULT_STREAM_COPY_BUFFER_SIZE = 16 * 1024;
+    private const int DEFAULT_ASYNC_STREAM_BUFFER_SIZE = 128 * 1024;
 
     /// <summary>
     /// Creates a fluent builder for reading and deserializing CSV records of type <typeparamref name="T"/>.
@@ -337,12 +338,12 @@ public static partial class Csv
     /// </summary>
     /// <param name="path">Filesystem path to the CSV file.</param>
     /// <param name="options">Parser configuration; defaults to <see cref="CsvReadOptions.Default"/>.</param>
-    /// <param name="bufferSize">Initial pooled buffer size in bytes.</param>
+    /// <param name="bufferSize">Initial pooled buffer size in bytes; defaults to 128 KiB.</param>
     /// <returns>A <see cref="CsvAsyncStreamReader"/> for asynchronous streaming.</returns>
     public static CsvAsyncStreamReader CreateAsyncStreamReader(
         string path,
         CsvReadOptions? options = null,
-        int bufferSize = 16 * 1024)
+        int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         options ??= CsvReadOptions.Default;
@@ -367,13 +368,13 @@ public static partial class Csv
     /// <param name="stream">Readable stream containing UTF-8 CSV data.</param>
     /// <param name="options">Parser configuration; defaults to <see cref="CsvReadOptions.Default"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, the provided <paramref name="stream"/> remains open after parsing.</param>
-    /// <param name="bufferSize">Initial pooled buffer size in bytes.</param>
+    /// <param name="bufferSize">Initial pooled buffer size in bytes; defaults to 128 KiB.</param>
     /// <returns>A <see cref="CsvAsyncStreamReader"/> for asynchronous streaming.</returns>
     public static CsvAsyncStreamReader CreateAsyncStreamReader(
         Stream stream,
         CsvReadOptions? options = null,
         bool leaveOpen = true,
-        int bufferSize = 16 * 1024)
+        int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
     {
         ArgumentNullException.ThrowIfNull(stream);
         options ??= CsvReadOptions.Default;
@@ -382,4 +383,3 @@ public static partial class Csv
         return new CsvAsyncStreamReader(stream, options, leaveOpen, bufferSize);
     }
 }
-

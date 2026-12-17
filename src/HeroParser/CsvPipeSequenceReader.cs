@@ -235,7 +235,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
                 // Batch rows point into the cursor's ends buffer; slice lazily only when Current is accessed.
                 var row = currentBatchRow;
                 return new CsvPipeSequenceRow(
-                    new ReadOnlySequence<byte>(bufferedFirstMemory.Slice(cursor!.WindowBase + row.RowStart, row.Length)),
+                    bufferedData.Slice(cursor!.WindowBase + row.RowStart, row.Length),
                     cursor!.EndsOf(row),
                     row.ColumnCount,
                     currentRowNumber,

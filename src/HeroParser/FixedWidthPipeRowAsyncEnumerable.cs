@@ -99,6 +99,55 @@ internal sealed partial class FixedWidthPipeRowAsyncEnumerable(
                 return ValueTask.FromResult(false);
             }
 
+            if (!pendingCurrentMaterialization
+                && !cancellationToken.IsCancellationRequested
+                && sequenceReader is { } fastReader)
+            {
+                if (fastReader.TryMoveNextBorrowedRowFast(
+                        cancellationToken,
+                        ref rentedRowBuffer,
+                        out FixedWidthPipeRow fastRow,
+                        out Exception? fastError,
+                        out bool advanced))
+                {
+                    Current = fastRow;
+                    Volatile.Write(ref lifecycleState, STATE_IDLE);
+                    return ValueTask.FromResult(true);
+                }
+
+                if (advanced)
+                {
+                    // Mirror MoveNextActive: the row was consumed before materialization, so a
+                    // non-terminal failure must retry materialization instead of advancing again.
+                    pendingCurrentMaterialization = true;
+                    if (fastError is null)
+                        return CompleteReaderInIsolatedScope(cancellationToken);
+
+                    if (fastError is FixedWidthException or IOException ||
+                        (fastError is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                    {
+                        Volatile.Write(ref lifecycleState, STATE_TERMINAL_IN_FLIGHT);
+                        return DisposeAndRethrowAsync(fastError);
+                    }
+
+                    Volatile.Write(ref lifecycleState, STATE_IDLE);
+                    return ValueTask.FromException<bool>(fastError);
+                }
+
+                if (fastError is not null)
+                {
+                    if (fastError is FixedWidthException ||
+                        (fastError is OperationCanceledException && cancellationToken.IsCancellationRequested))
+                    {
+                        Volatile.Write(ref lifecycleState, STATE_TERMINAL_IN_FLIGHT);
+                        return DisposeAndRethrowAsync(fastError);
+                    }
+
+                    Volatile.Write(ref lifecycleState, STATE_IDLE);
+                    return ValueTask.FromException<bool>(fastError);
+                }
+            }
+
             return MoveNextActive();
         }
 

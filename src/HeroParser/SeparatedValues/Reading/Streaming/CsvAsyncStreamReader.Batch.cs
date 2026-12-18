@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using HeroParser.SeparatedValues.Reading.Shared;
 
 namespace HeroParser.SeparatedValues.Reading.Streaming;
 
@@ -54,13 +55,42 @@ public sealed partial class CsvAsyncStreamReader
         if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)
             throw new ObjectDisposedException(nameof(CsvAsyncStreamReader));
 
-        while (cursor.TryTake(out var pendingRow))
+        if (!cursor.TryTake(out var pendingRow))
+            return false;
+
+        if (pendingRow.Length > maxRowSize || rowCount >= options.MaxRowCount)
+        {
+            _ = HandlePendingBatchRowLimit(pendingRow);
+            return false;
+        }
+
+        rowCount++;
+        if (remainingSkipRows > 0)
+        {
+            remainingSkipRows--;
+            return TakePendingBatchRowSlow();
+        }
+
+        byte[] currentBuffer = buffer ?? throw new ObjectDisposedException(nameof(CsvAsyncStreamReader));
+
+        CurrentFromBatch = true;
+        currentBatchRow = pendingRow;
+        currentRowNumber = rowCount;
+        currentSourceLineNumber = TrackLineNumbers ? pendingRow.SourceLine : rowCount;
+        int rowEnd = cursor.WindowBase + pendingRow.RowEnd;
+        CurrentHadLineEnding = rowEnd < length && currentBuffer[rowEnd] is ((byte)'\r' or (byte)'\n');
+        HasCurrent = true;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TakePendingBatchRowSlow()
+    {
+        while (cursor!.TryTake(out var pendingRow))
         {
             if (pendingRow.Length > maxRowSize || rowCount >= options.MaxRowCount)
             {
-                HasCurrent = false;
-                // EmitBatchRow throws the same limit exception as the per-row path.
-                _ = EmitBatchRow(pendingRow);
+                _ = HandlePendingBatchRowLimit(pendingRow);
                 return false;
             }
 
@@ -84,5 +114,13 @@ public sealed partial class CsvAsyncStreamReader
         }
 
         return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool HandlePendingBatchRowLimit(CsvBatchRow pendingRow)
+    {
+        HasCurrent = false;
+        // EmitBatchRow throws the same limit exception as the per-row path.
+        return EmitBatchRow(pendingRow);
     }
 }

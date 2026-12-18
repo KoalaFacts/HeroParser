@@ -54,7 +54,35 @@ public sealed partial class CsvPipeSequenceReader
         if (cursor is null || !CurrentFromBatch)
             return false;
 
-        while (cursor.TryTake(out var batchRow))
+        if (!cursor.TryTake(out var batchRow))
+            return false;
+
+        if ((options.MaxRowSize is { } maxRowSize && batchRow.Length > maxRowSize) ||
+            rowNumber >= options.MaxRowCount)
+        {
+            _ = HandleBatchRowLimit(batchRow);
+            return false;
+        }
+
+        rowNumber++;
+        if (remainingSkipRows > 0)
+        {
+            remainingSkipRows--;
+            return TakePendingBatchRowSlow();
+        }
+
+        CurrentFromBatch = true;
+        currentBatchRow = batchRow;
+        currentRowNumber = rowNumber;
+        currentSourceLineNumber = TrackLineNumbers ? batchRow.SourceLine : rowNumber;
+        HasCurrent = true;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TakePendingBatchRowSlow()
+    {
+        while (cursor!.TryTake(out var batchRow))
         {
             if ((options.MaxRowSize is { } maxRowSize && batchRow.Length > maxRowSize) ||
                 rowNumber >= options.MaxRowCount)

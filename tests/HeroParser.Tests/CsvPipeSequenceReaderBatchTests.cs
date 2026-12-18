@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Pipelines;
 using System.Text;
 using HeroParser.SeparatedValues.Core;
@@ -161,6 +162,35 @@ public class CsvPipeSequenceReaderBatchTests
         Assert.False(await reader.MoveNextAsync(cancellationToken));
     }
 
+    [Theory(Timeout = 15_000)]
+    [InlineData(7, 64, false)]
+    [InlineData(17, 4096, true)]
+    [InlineData(4093, 4096, false)]
+    public async Task CurrentBatch_RawRecordAndColumnsMatchAcrossWindows(
+        int chunk,
+        int segment,
+        bool trimFields)
+    {
+        const string csv = "id,text,note\r\n1,\"a,b\",x\r\n2,plain,y\r\n3,\"quoted\",z\r\n";
+        var utf8 = Encoding.UTF8.GetBytes(csv);
+        var options = new CsvReadOptions
+        {
+            MaxColumnCount = 8,
+            TrimFields = trimFields,
+        };
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        var expected = await ReadRawAsync(utf8, options, useBatch: false, cancellationToken, chunk, segment);
+        var actual = await ReadRawAsync(utf8, options, useBatch: true, cancellationToken, chunk, segment);
+
+        Assert.Equal(expected, actual);
+        Assert.Equal(4, actual.Count);
+        Assert.StartsWith("id,text,note::", actual[0]);
+        Assert.Contains("1,\"a,b\",x::", actual[1]);
+        Assert.Contains("2,plain,y::", actual[2]);
+        Assert.Contains("3,\"quoted\",z::", actual[3]);
+    }
+
     private static async Task<List<string>> ReadAsync(
         byte[] utf8,
         CsvReadOptions options,
@@ -203,6 +233,41 @@ public class CsvPipeSequenceReaderBatchTests
             cells[i] = row[i].ToString();
         return $"{row.RowNumber}:{row.SourceLineNumber}:{string.Join('|', cells)}";
     }
+
+    private static async Task<List<string>> ReadRawAsync(
+        byte[] utf8,
+        CsvReadOptions options,
+        bool useBatch,
+        CancellationToken cancellationToken,
+        int chunk,
+        int segment)
+    {
+        using var stream = new TrickleStream(utf8, chunk);
+        var pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(
+            bufferSize: segment,
+            minimumReadSize: Math.Min(segment, 16),
+            leaveOpen: true));
+        await using var reader = Csv.CreatePipeSequenceReader(pipe, options);
+        var rows = new List<string>();
+
+        while (await reader.MoveNextAsync(cancellationToken))
+        {
+            if (useBatch)
+            {
+                foreach (var row in reader.CurrentBatch)
+                    rows.Add(SnapshotWithRawRecord(row));
+            }
+            else
+            {
+                rows.Add(SnapshotWithRawRecord(reader.Current));
+            }
+        }
+
+        return rows;
+    }
+
+    private static string SnapshotWithRawRecord(CsvPipeSequenceRow row)
+        => $"{Encoding.UTF8.GetString(row.RawRecord.ToArray())}::{Format(row)}";
 
     /// <summary>A stream that returns at most <c>chunk</c> bytes per read so pipes refill in odd increments.</summary>
     private sealed class TrickleStream(byte[] data, int chunk) : Stream

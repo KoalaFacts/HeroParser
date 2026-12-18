@@ -1577,6 +1577,26 @@ await foreach (var row in Csv.ReadFromPipeReaderAsync(pipe, options, cancellatio
 - Processing CSV over network sockets
 - High-throughput pipeline architectures
 
+**Batch-oriented pipe sequence access:**
+
+`Csv.CreatePipeSequenceReader(pipe)` also exposes `CurrentBatch`, which synchronously yields the current row and the remaining rows already scanned from the active pipe window without another `MoveNextAsync` call or per-row lifecycle transition:
+
+<!-- snippet: setup
+var pipe = PipeReader.Create(networkStream);
+-->
+```csharp
+await using var reader = Csv.CreatePipeSequenceReader(pipe);
+while (await reader.MoveNextAsync(cancellationToken))
+{
+    foreach (var row in reader.CurrentBatch)
+    {
+        Console.WriteLine(row[0].ToString());
+    }
+}
+```
+
+Rows remain borrowed from the active pipe buffer; each row is valid only until the next `CsvPipeRowBatch.MoveNext()` call, and the batch is invalidated by the next reader advance or disposal. Call `MoveNextAsync` again after the batch is exhausted to continue. The row-by-row `MoveNextAsync`/`Current` API is unchanged.
+
 ---
 
 ### 6.4 Hardware diagnostics

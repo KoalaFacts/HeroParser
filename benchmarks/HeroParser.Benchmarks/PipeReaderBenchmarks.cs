@@ -78,6 +78,25 @@ public class CsvPipeReaderBenchmarks
         return total;
     }
 
+    [Benchmark]
+    public async Task<int> ParseFromPipeSequenceReader_Batch()
+    {
+        using var stream = new MemoryStream(csvUtf8, writable: false);
+        var pipeReader = PipeReader.Create(stream);
+        await using var reader = Csv.CreatePipeSequenceReader(pipeReader, options);
+
+        int total = 0;
+        while (await reader.MoveNextAsync())
+        {
+            foreach (var row in reader.CurrentBatch)
+            {
+                total += row.ColumnCount;
+            }
+        }
+
+        return total;
+    }
+
     private static string GenerateCsv(int rows, int columns)
     {
         var sb = new StringBuilder();

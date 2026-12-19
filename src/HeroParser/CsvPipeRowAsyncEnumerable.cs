@@ -50,6 +50,7 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
         private int lifecycleState;
         private bool completed;
         private bool pendingCurrentMaterialization;
+        private CsvPipeRow current;
 
         public Enumerator(
             PipeReader reader,
@@ -77,7 +78,7 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
             }
         }
 
-        public CsvPipeRow Current { get; private set; }
+        public CsvPipeRow Current => current;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ValueTask<bool> MoveNextAsync()
@@ -94,7 +95,7 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
                     new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
             }
 
-            Current = default;
+            current = default;
 
             if (completed)
             {
@@ -110,9 +111,8 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
 
             if (!pendingCurrentMaterialization && sequenceReader is { } sr)
             {
-                if (sr.TryMoveNextBorrowedRowFast(out var fastRow, out CsvException? limitError))
+                if (sr.TryMoveNextBorrowedRowFast(ref current, out CsvException? limitError))
                 {
-                    Current = fastRow;
                     Volatile.Write(ref lifecycleState, STATE_IDLE);
                     return ValueTask.FromResult(true);
                 }
@@ -171,7 +171,7 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
 
                     try
                     {
-                        Current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
+                        current = sr.CreateBorrowedCurrentRow(ref rentedRowBuffer);
                         pendingCurrentMaterialization = false;
                         return ValueTask.FromResult(true);
                     }
@@ -223,7 +223,7 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
         {
             completed = true;
             pendingCurrentMaterialization = false;
-            Current = default;
+            current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {
                 rentedRowBuffer = null;

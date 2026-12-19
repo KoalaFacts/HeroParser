@@ -87,7 +87,7 @@ internal sealed partial class CsvPipeRowAsyncEnumerable
                         owner.pendingCurrentMaterialization = true;
                         owner.cancellationToken.ThrowIfCancellationRequested();
                         failedDuringRowCopy = true;
-                        owner.Current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
+                        owner.current = owner.sequenceReader!.CreateBorrowedCurrentRow(ref owner.rentedRowBuffer);
                         owner.pendingCurrentMaterialization = false;
                         failedDuringRowCopy = false;
                         result = true;
@@ -251,7 +251,7 @@ internal sealed partial class CsvPipeRowAsyncEnumerable
 
             completed = true;
             pendingCurrentMaterialization = false;
-            Current = default;
+            current = default;
             if (rentedRowBuffer is { } bufferToReturn)
             {
                 rentedRowBuffer = null;

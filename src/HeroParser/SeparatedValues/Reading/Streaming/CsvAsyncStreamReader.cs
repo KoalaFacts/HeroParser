@@ -108,9 +108,23 @@ public sealed partial class CsvAsyncStreamReader : IAsyncDisposable
     // Inference uses this to distinguish a complete CR boundary from a truncated final row.
     internal bool CurrentHadLineEnding
     {
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => (stateFlags & FLAG_CURRENT_HAD_LINE_ENDING) != 0;
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get
+        {
+            if (CurrentFromBatch)
+            {
+                byte[]? currentBuffer = buffer;
+                CsvRowBatchCursor? currentCursor = cursor;
+                if (currentBuffer is not null && currentCursor is not null)
+                {
+                    int rowEnd = currentCursor.WindowBase + currentBatchRow.RowEnd;
+                    return rowEnd < length && currentBuffer[rowEnd] is ((byte)'\r' or (byte)'\n');
+                }
+
+                return false;
+            }
+
+            return (stateFlags & FLAG_CURRENT_HAD_LINE_ENDING) != 0;
+        }
         private set => SetStateFlag(FLAG_CURRENT_HAD_LINE_ENDING, value);
     }
 
@@ -241,8 +255,6 @@ public sealed partial class CsvAsyncStreamReader : IAsyncDisposable
                         return ValueTask.FromException<bool>(new ObjectDisposedException(nameof(CsvAsyncStreamReader)));
                     }
 
-                    int rowEnd = cursor.WindowBase + pendingRow.RowEnd;
-                    CurrentHadLineEnding = rowEnd < length && currentBuffer[rowEnd] is ((byte)'\r' or (byte)'\n');
                     HasCurrent = true;
 
                     if ((Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) != 0)

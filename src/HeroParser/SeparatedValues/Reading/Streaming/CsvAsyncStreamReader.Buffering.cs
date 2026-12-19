@@ -245,8 +245,6 @@ public sealed partial class CsvAsyncStreamReader
         currentBatchRow = row;
         currentRowNumber = rowCount;
         currentSourceLineNumber = TrackLineNumbers ? row.SourceLine : rowCount;
-        int rowEnd = cursor!.WindowBase + row.RowEnd;
-        CurrentHadLineEnding = rowEnd < length && buffer[rowEnd] is ((byte)'\r' or (byte)'\n');
         ThrowIfDisposed();
         HasCurrent = true;
         return true;

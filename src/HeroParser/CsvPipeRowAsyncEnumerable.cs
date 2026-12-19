@@ -94,35 +94,45 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
                     new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
             }
 
-            Current = default;
-
             if (completed)
             {
+                Current = default;
                 Volatile.Write(ref lifecycleState, STATE_IDLE);
                 return ValueTask.FromResult(false);
             }
 
             if (cancellationToken.IsCancellationRequested)
             {
+                Current = default;
                 Volatile.Write(ref lifecycleState, STATE_IDLE);
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
             if (!pendingCurrentMaterialization && sequenceReader is { } sr)
             {
-                if (sr.TryMoveNextBorrowedRowFast(out var fastRow, out CsvException? limitError))
+                try
                 {
-                    Current = fastRow;
-                    Volatile.Write(ref lifecycleState, STATE_IDLE);
-                    return ValueTask.FromResult(true);
-                }
+                    if (sr.TryMoveNextBorrowedRowFast(out var fastRow, out CsvException? limitError))
+                    {
+                        Current = fastRow;
+                        Volatile.Write(ref lifecycleState, STATE_IDLE);
+                        return ValueTask.FromResult(true);
+                    }
 
-                if (limitError is not null)
+                    if (limitError is not null)
+                    {
+                        Current = default;
+                        return DisposeAndRethrowAsync(limitError);
+                    }
+                }
+                catch
                 {
-                    return DisposeAndRethrowAsync(limitError);
+                    Current = default;
+                    throw;
                 }
             }
 
+            Current = default;
             return MoveNextSlow();
         }
 

@@ -5,13 +5,9 @@ All notable changes to HeroParser are documented in this file. This project foll
 ## [Unreleased]
 
 ### Added
-- `Csv.ReadFromPipeReaderBlocksAsync(PipeReader, ...)` yields pooled `CsvPipeRowBlock` batches (`block.Span`) of borrowed `CsvPipeRow` rows already scanned from one pipe window, avoiding the per-row `MoveNextAsync` lifecycle transition of `ReadFromPipeReaderAsync`.
-- `CsvPipeSequenceReader.CurrentBatch` returns a synchronous `CsvPipeRowBatch` over the current row and the additional rows already scanned in the same pipe window, avoiding a per-row `MoveNextAsync` call and lifecycle transition while keeping the existing API unchanged.
-- `CsvAsyncStreamReader.CurrentBatch` returns a synchronous `CsvRowBatch` over the current row and the additional rows already scanned in the same buffered window, so callers can process a buffered batch without a per-row `MoveNextAsync` call or reader lifecycle transition. Rows remain borrowed from the pooled buffer; the existing `MoveNextAsync`/`Current` API is unchanged.
 - `heroparser convert` now accepts fixed-width `.txt` input with explicit `--widths <w1,w2,...>` (for example `--widths 6,12,4`). The first row supplies column names and the command writes CSV/TSV, JSONL, or Excel (`.xlsx`, with `--sheet`); compressed fixed-width inputs work as well.
 
 ### Changed
-- `CsvAsyncStreamReader.CurrentBatch` and `CsvPipeSequenceReader.CurrentBatch` now take the common single-row drain path inline and move skip-row/limit handling to cold helpers, so the per-row batch advance can inline into the `foreach` loop.
 - `CsvAsyncStreamReader.MoveNextAsync` batch fast path now uses a dedicated `fastReaders` gate instead of taking and releasing the `leaseState` lease on every row. Slow paths, pending reads and disposal still use `leaseState`; disposal waits for the fast gate to drain before returning pooled buffers. This removes one interlocked operation per streamed row while keeping the concurrent-dispose guards.
 - `Csv.CreateAsyncStreamReader(path, ...)` and `Csv.CreateAsyncStreamReader(stream, ...)` now default to a 128 KiB initial pooled buffer instead of 16 KiB, reducing file-read refills and async read handoffs for streaming large CSVs. Callers that need a different footprint can still pass `bufferSize` explicitly.
 - `CsvPipeSequenceReader.Current` now slices the existing `bufferedData` `ReadOnlySequence<byte>` for batch rows instead of wrapping `bufferedFirstMemory` in a new `ReadOnlySequence<byte>`. This avoids the `ReadOnlySequence(ReadOnlyMemory<byte>)` construction (array-segment probing) on every `Current` access of a streamed row.

@@ -47,6 +47,12 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
         private byte[]? rentedRowBuffer;
         private readonly CancellationToken cancellationToken;
 
+        private const int PREFETCH_CAPACITY = 256;
+        private CsvPipeRow[]? prefetchedRows;
+        private int prefetchedIndex;
+        private int prefetchedCount;
+        private Exception? pendingPrefetchError;
+
         private int lifecycleState;
         private bool completed;
         private bool pendingCurrentMaterialization;
@@ -94,36 +100,92 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
                     new NotSupportedException("Concurrent MoveNextAsync calls are not supported."));
             }
 
-            Current = default;
-
             if (completed)
             {
+                Current = default;
                 Volatile.Write(ref lifecycleState, STATE_IDLE);
                 return ValueTask.FromResult(false);
             }
 
             if (cancellationToken.IsCancellationRequested)
             {
+                Current = default;
                 Volatile.Write(ref lifecycleState, STATE_IDLE);
                 return ValueTask.FromCanceled<bool>(cancellationToken);
             }
 
-            if (!pendingCurrentMaterialization && sequenceReader is { } sr)
+            if (!pendingCurrentMaterialization)
             {
-                if (sr.TryMoveNextBorrowedRowFast(out var fastRow, out CsvException? limitError))
+                if (TryTakePrefetchedRow(out var prefetchedRow))
                 {
-                    Current = fastRow;
+                    Current = prefetchedRow;
                     Volatile.Write(ref lifecycleState, STATE_IDLE);
                     return ValueTask.FromResult(true);
                 }
 
-                if (limitError is not null)
+                if (pendingPrefetchError is { } prefetchError)
                 {
-                    return DisposeAndRethrowAsync(limitError);
+                    pendingPrefetchError = null;
+                    Current = default;
+                    return DisposeAndRethrowAsync(prefetchError);
+                }
+
+                if (sequenceReader is not null)
+                {
+                    PrefetchPendingRows();
+                    if (TryTakePrefetchedRow(out prefetchedRow))
+                    {
+                        Current = prefetchedRow;
+                        Volatile.Write(ref lifecycleState, STATE_IDLE);
+                        return ValueTask.FromResult(true);
+                    }
+
+                    if (pendingPrefetchError is { } nextPrefetchError)
+                    {
+                        pendingPrefetchError = null;
+                        Current = default;
+                        return DisposeAndRethrowAsync(nextPrefetchError);
+                    }
                 }
             }
 
+            Current = default;
             return MoveNextSlow();
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryTakePrefetchedRow(out CsvPipeRow row)
+        {
+            if (prefetchedIndex < prefetchedCount)
+            {
+                row = prefetchedRows![prefetchedIndex++];
+                return true;
+            }
+
+            row = default;
+            return false;
+        }
+
+        private void PrefetchPendingRows()
+        {
+            if (sequenceReader is not { } sr)
+                return;
+
+            try
+            {
+                CsvPipeRow[] rows = prefetchedRows ??= ArrayPool<CsvPipeRow>.Shared.Rent(PREFETCH_CAPACITY);
+                int count = sr.TakeBorrowedRowBatch(rows.AsSpan(), out CsvException? limitError);
+                prefetchedIndex = 0;
+                prefetchedCount = count;
+                if (limitError is not null)
+                    pendingPrefetchError = limitError;
+            }
+            catch (Exception ex) when (ex is not StackOverflowException)
+            {
+                prefetchedIndex = 0;
+                prefetchedCount = 0;
+                pendingPrefetchError = ex;
+            }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -228,6 +290,14 @@ internal sealed partial class CsvPipeRowAsyncEnumerable(
             {
                 rentedRowBuffer = null;
                 ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
+            }
+
+            if (prefetchedRows is { } rowsToReturn)
+            {
+                prefetchedRows = null;
+                prefetchedIndex = 0;
+                prefetchedCount = 0;
+                ArrayPool<CsvPipeRow>.Shared.Return(rowsToReturn, clearArray: false);
             }
 
             if (sequenceReader is { } readerToDispose)

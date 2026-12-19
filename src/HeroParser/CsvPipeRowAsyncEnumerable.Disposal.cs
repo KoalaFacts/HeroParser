@@ -258,6 +258,14 @@ internal sealed partial class CsvPipeRowAsyncEnumerable
                 ArrayPool<byte>.Shared.Return(bufferToReturn, clearArray: false);
             }
 
+            if (prefetchedRows is { } rowsToReturn)
+            {
+                prefetchedRows = null;
+                prefetchedIndex = 0;
+                prefetchedCount = 0;
+                ArrayPool<CsvPipeRow>.Shared.Return(rowsToReturn, clearArray: false);
+            }
+
             bool handedOff = false;
 
             try

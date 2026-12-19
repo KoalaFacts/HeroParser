@@ -53,41 +53,6 @@ public static partial class Csv
         options.Validate();
         return new CsvPipeRowAsyncEnumerable(reader, options, cancellationToken);
     }
-
-    /// <summary>
-    /// Asynchronously reads CSV rows from a <see cref="PipeReader"/> in synchronous batches.
-    /// </summary>
-    /// <param name="reader">The PipeReader to read from.</param>
-    /// <param name="options">Optional parser options.</param>
-    /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>
-    /// An async enumerable of <see cref="CsvPipeRowBlock"/> values, each containing rows already scanned from
-    /// one buffered pipe window.
-    /// </returns>
-    /// <remarks>
-    /// <para>
-    /// This is the throughput-oriented companion to <see cref="ReadFromPipeReaderAsync(PipeReader, CsvReadOptions?, CancellationToken)"/>.
-    /// One asynchronous move returns a block of rows; iterate <see cref="CsvPipeRowBlock.Span"/> synchronously to
-    /// avoid a per-row async/lifecycle transition. The rows in a block borrow the active pipe/pooled buffer and
-    /// are only valid until the next <see cref="IAsyncEnumerator{T}.MoveNextAsync"/> call or enumerator disposal.
-    /// </para>
-    /// <para>
-    /// The block's row array is rented from <see cref="System.Buffers.ArrayPool{T}"/> and reused by the enumerator;
-    /// do not retain a block or its rows beyond the current iteration. Call <see cref="CsvPipeRow.Clone"/> for rows
-    /// you need to keep.
-    /// </para>
-    /// </remarks>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static IAsyncEnumerable<CsvPipeRowBlock> ReadFromPipeReaderBlocksAsync(
-        PipeReader reader,
-        CsvReadOptions? options = null,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(reader);
-        options ??= CsvReadOptions.Default;
-        options.Validate();
-        return new CsvPipeRowBlockAsyncEnumerable(reader, options, cancellationToken);
-    }
 }
 
 public static partial class Csv

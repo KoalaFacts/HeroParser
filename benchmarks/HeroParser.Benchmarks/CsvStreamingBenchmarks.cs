@@ -90,39 +90,6 @@ public class CsvStreamingBenchmarks
         return total;
     }
 
-    [Benchmark]
-    public async Task<int> ParseFromAsyncStreamReader_Batch_MemoryStream()
-    {
-        using var stream = new MemoryStream(csvUtf8, writable: false);
-        await using var reader = Csv.CreateAsyncStreamReader(stream, options);
-
-        int total = 0;
-        while (await reader.MoveNextAsync().ConfigureAwait(false))
-        {
-            foreach (var row in reader.CurrentBatch)
-            {
-                total += row.ColumnCount;
-            }
-        }
-        return total;
-    }
-
-    [Benchmark]
-    public async Task<int> ParseFromAsyncStreamReader_Batch_File()
-    {
-        await using var reader = Csv.CreateAsyncStreamReader(filePath, options);
-
-        int total = 0;
-        while (await reader.MoveNextAsync().ConfigureAwait(false))
-        {
-            foreach (var row in reader.CurrentBatch)
-            {
-                total += row.ColumnCount;
-            }
-        }
-        return total;
-    }
-
     private static string GenerateCsv(int rows, int columns)
     {
         var sb = new StringBuilder();

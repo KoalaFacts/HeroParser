@@ -15,7 +15,7 @@ public sealed partial class CsvPipeSequenceReader
     /// constructs a <see cref="CsvPipeRow"/> that borrows the pipe's <see cref="ReadOnlyMemory{T}"/> and
     /// the cursor's <c>ends</c> array directly without copying bytes or packing headers.
     /// </summary>
-    internal bool TryMoveNextBorrowedRowFast(out CsvPipeRow row, out CsvException? limitError)
+    internal bool TryMoveNextBorrowedRowFast(ref CsvPipeRow row, out CsvException? limitError)
     {
         if (Volatile.Read(ref lifecycleState) != STATE_DISPOSED &&
             BufferedIsTrustedMemory &&

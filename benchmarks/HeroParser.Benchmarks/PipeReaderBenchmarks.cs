@@ -63,6 +63,22 @@ public class CsvPipeReaderBenchmarks
     }
 
     [Benchmark]
+    public async Task<int> ParseFromPipeReader_BlockBatch()
+    {
+        using var stream = new MemoryStream(csvUtf8, writable: false);
+        var reader = PipeReader.Create(stream);
+
+        int total = 0;
+        await foreach (var block in Csv.ReadFromPipeReaderBlocksAsync(reader, options))
+        {
+            foreach (var row in block.Span)
+                total += row.ColumnCount;
+        }
+
+        return total;
+    }
+
+    [Benchmark]
     public async Task<int> ParseFromPipeSequenceReader()
     {
         using var stream = new MemoryStream(csvUtf8, writable: false);

@@ -1597,6 +1597,25 @@ while (await reader.MoveNextAsync(cancellationToken))
 
 Rows remain borrowed from the active pipe buffer; each row is valid only until the next `CsvPipeRowBatch.MoveNext()` call, and the batch is invalidated by the next reader advance or disposal. Call `MoveNextAsync` again after the batch is exhausted to continue. The row-by-row `MoveNextAsync`/`Current` API is unchanged.
 
+**Batch blocks of `CsvPipeRow`:**
+
+`Csv.ReadFromPipeReaderBlocksAsync(pipe)` returns one `CsvPipeRowBlock` per buffered pipe window. The block array is pooled and reused by the enumerator, and its rows borrow the active pipe/pooled buffer; copy a row with `CsvPipeRow.Clone()` if it must outlive the current enumeration step:
+
+<!-- snippet: setup
+var pipe = PipeReader.Create(networkStream);
+-->
+```csharp
+await foreach (var block in Csv.ReadFromPipeReaderBlocksAsync(pipe))
+{
+    foreach (var row in block.Span)
+    {
+        Console.WriteLine(row[0].ToUnquotedString());
+    }
+}
+```
+
+Cancellation is observed at asynchronous block boundaries; a block already returned is consumed synchronously.
+
 ---
 
 ### 6.4 Hardware diagnostics

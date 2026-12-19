@@ -5,6 +5,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 ## [Unreleased]
 
 ### Added
+- `Csv.ReadFromPipeReaderBlocksAsync(PipeReader, ...)` yields pooled `CsvPipeRowBlock` batches (`block.Span`) of borrowed `CsvPipeRow` rows already scanned from one pipe window, avoiding the per-row `MoveNextAsync` lifecycle transition of `ReadFromPipeReaderAsync`.
 - `CsvPipeSequenceReader.CurrentBatch` returns a synchronous `CsvPipeRowBatch` over the current row and the additional rows already scanned in the same pipe window, avoiding a per-row `MoveNextAsync` call and lifecycle transition while keeping the existing API unchanged.
 - `CsvAsyncStreamReader.CurrentBatch` returns a synchronous `CsvRowBatch` over the current row and the additional rows already scanned in the same buffered window, so callers can process a buffered batch without a per-row `MoveNextAsync` call or reader lifecycle transition. Rows remain borrowed from the pooled buffer; the existing `MoveNextAsync`/`Current` API is unchanged.
 - `heroparser convert` now accepts fixed-width `.txt` input with explicit `--widths <w1,w2,...>` (for example `--widths 6,12,4`). The first row supplies column names and the command writes CSV/TSV, JSONL, or Excel (`.xlsx`, with `--sheet`); compressed fixed-width inputs work as well.

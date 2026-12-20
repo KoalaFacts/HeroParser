@@ -472,6 +472,16 @@ public sealed partial class CsvPipeSequenceReader
                 HasCurrent = true;
                 bufferedData = buffer;
                 bufferedFirstMemory = BufferedIsTrustedMemory && buffer.IsSingleSegment ? buffer.First : default;
+                if (cursor is not null && BufferedIsTrustedMemory && buffer.IsSingleSegment && buffer.Length > 0)
+                {
+                    // The boundary row above consumed the retained tail plus the start of the new
+                    // single-segment buffer. Pre-scan the remainder into the cursor now so the next
+                    // MoveNextAsync calls are served by the batch fast path instead of re-entering
+                    // the slow per-row path once more for this window.
+                    ReadOnlySpan<byte> remaining = buffer.FirstSpan;
+                    windowConsumed = 0;
+                    _ = cursor.Advance(remaining, ref windowConsumed, remaining.Length, BufferedIsCompleted, ref sourceLineNumber);
+                }
                 hasRow = true;
                 return true;
             }

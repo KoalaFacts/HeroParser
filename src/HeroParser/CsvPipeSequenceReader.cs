@@ -208,9 +208,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
         remainingSkipRows = skipRows;
         sourceLineNumber = 1;
         cursor = CsvRowBatchCursor.TryCreate(options);
-        columnEndsBuffer = cursor is not null
-            ? cursor.ScratchEnds
-            : ArrayPool<int>.Shared.Rent(CsvRowBatchScanner.MinEndsCapacity(options.MaxColumnCount));
+        columnEndsBuffer = ArrayPool<int>.Shared.Rent(CsvRowBatchScanner.MinEndsCapacity(options.MaxColumnCount));
     }
 
     /// <summary>The current row; valid until the next <see cref="MoveNextAsync"/> call.</summary>

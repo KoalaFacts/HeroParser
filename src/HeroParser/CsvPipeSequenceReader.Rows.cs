@@ -22,8 +22,7 @@ public sealed partial class CsvPipeSequenceReader
             auxState is not { HasDeferredResult: true } &&
             cursor is not null)
         {
-            HasCurrent = false;
-            CurrentFromBatch = false;
+            readerFlags = (ushort)(readerFlags & ~(FLAG_HAS_CURRENT | FLAG_CURRENT_FROM_BATCH));
 
             while (cursor.TryTake(out var batchRow))
             {

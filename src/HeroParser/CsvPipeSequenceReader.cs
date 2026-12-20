@@ -277,8 +277,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
 
         // Invalidate the borrowed row at the start of every advance attempt,
         // including a call with an already-canceled token.
-        HasCurrent = false;
-        CurrentFromBatch = false;
+        readerFlags = (ushort)(readerFlags & ~(FLAG_HAS_CURRENT | FLAG_CURRENT_FROM_BATCH));
         if (LastMoveNextRetryable)
         {
             LastMoveNextRetryable = false;
@@ -356,11 +355,10 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
             return false;
         }
 
-        CurrentFromBatch = true;
         currentBatchRow = batchRow;
         currentRowNumber = rowNumber;
         currentSourceLineNumber = TrackLineNumbers ? batchRow.SourceLine : rowNumber;
-        HasCurrent = true;
+        readerFlags = (ushort)(readerFlags | FLAG_CURRENT_FROM_BATCH | FLAG_HAS_CURRENT);
         return true;
     }
 

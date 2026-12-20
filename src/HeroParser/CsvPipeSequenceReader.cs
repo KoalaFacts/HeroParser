@@ -362,11 +362,16 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
         return true;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ThrowIfDisposed()
     {
         if (Volatile.Read(ref lifecycleState) == STATE_DISPOSED)
         {
-            throw new ObjectDisposedException(nameof(CsvPipeSequenceReader));
+            ThrowDisposed();
         }
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void ThrowDisposed()
+        => throw new ObjectDisposedException(nameof(CsvPipeSequenceReader));
 }

@@ -144,28 +144,38 @@ public sealed partial class CsvAsyncStreamReader : IAsyncDisposable
     /// <summary>The current row; valid until the next <see cref="MoveNextAsync"/> call.</summary>
     public CsvRow<byte> Current
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            ThrowIfDisposed();
-            if (!HasCurrent)
-            {
-                throw new InvalidOperationException("No current row is available. Call MoveNextAsync() first.");
-            }
-
-            if (CurrentFromBatch)
-            {
+            if (HasCurrent && CurrentFromBatch && (Volatile.Read(ref leaseState) & LEASE_DISPOSED_BIT) == 0)
                 return cursor!.CreateRow(buffer, currentBatchRow, currentRowNumber, currentSourceLineNumber);
-            }
 
-            return new CsvRow<byte>(
-                buffer.AsSpan(currentRowStart, currentRowLength),
-                columnEndsBuffer,
-                currentColumnCount,
-                currentRowNumber,
-                currentSourceLineNumber,
-                options.TrimFields,
-                parserOptions: options);
+            return GetCurrentSlow();
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private CsvRow<byte> GetCurrentSlow()
+    {
+        ThrowIfDisposed();
+        if (!HasCurrent)
+        {
+            throw new InvalidOperationException("No current row is available. Call MoveNextAsync() first.");
+        }
+
+        if (CurrentFromBatch)
+        {
+            return cursor!.CreateRow(buffer, currentBatchRow, currentRowNumber, currentSourceLineNumber);
+        }
+
+        return new CsvRow<byte>(
+            buffer.AsSpan(currentRowStart, currentRowLength),
+            columnEndsBuffer,
+            currentColumnCount,
+            currentRowNumber,
+            currentSourceLineNumber,
+            options.TrimFields,
+            parserOptions: options);
     }
 
     /// <summary>Gets the approximate number of bytes read from the underlying stream.</summary>

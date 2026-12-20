@@ -198,7 +198,7 @@ public sealed partial class CsvPipeSequenceReader
     private void ReleaseOwnedBuffers()
     {
         cursor?.Dispose();
-        if (cursor is null && columnEndsBuffer is { } rentedEnds)
+        if (columnEndsBuffer is { } rentedEnds)
         {
             columnEndsBuffer = null!;
             ArrayPool<int>.Shared.Return(rentedEnds, clearArray: false);

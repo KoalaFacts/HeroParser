@@ -174,7 +174,7 @@ internal readonly partial struct CsvRowBatchScanner
                 return AppendDelimiters(dmDisabled, chunkBase, ref endsBase, endsCount);
 
             ulong lfm = TLanes.Mask(TLanes.Equals(chunk, lfV));
-            return ProcessEventChunk<T, TTrack, TQuotePolicy>(dmDisabled, leDisabled, 0, lfm, chunkBase, TLanes.Count, ref ctx, endsCount);
+            return ProcessUnquotedEventChunk<T, TTrack>(dmDisabled, leDisabled, lfm, chunkBase, TLanes.Count, ref ctx, endsCount);
         }
 
         ulong lem = TLanes.Mask(lineEndings);

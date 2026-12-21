@@ -10,6 +10,66 @@ namespace HeroParser.SeparatedValues.Reading.Shared;
 internal readonly partial struct CsvRowBatchScanner
 {
     /// <summary>
+    /// Unquoted-only event chunk handler. Kept small so it can be inlined into the SIMD dispatch loop
+    /// (dense short unquoted rows hit this path on every chunk); quoted event chunks stay on the larger
+    /// non-inlined state machine below.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int ProcessUnquotedEventChunk<T, TTrack>(
+        ulong dm,
+        ulong lem,
+        ulong lfm,
+        int chunkBase,
+        int chunkSize,
+        ref ScanContext<T> ctx,
+        int endsCount)
+        where T : unmanaged, IEquatable<T>
+        where TTrack : struct
+    {
+        if (ctx.SkipLeadingLf)
+        {
+            ctx.SkipLeadingLf = false;
+            lem &= ~1ul;
+            lfm &= ~1ul;
+        }
+
+        ulong crm = lem & ~lfm;
+        ref int endsBase = ref MemoryMarshal.GetReference(ctx.Ends);
+        ulong events = dm | lem;
+        while (events != 0)
+        {
+            int bit = BitOperations.TrailingZeroCount(events);
+            events &= events - 1;
+            int pos = chunkBase + bit;
+
+            if (((lem >> bit) & 1) == 0)
+            {
+                Unsafe.Add(ref endsBase, endsCount++) = pos;
+                continue;
+            }
+
+            bool isCr = ((crm >> bit) & 1) != 0;
+            // Keep endsCount out of an address-taken slot so delimiter appends stay register-only.
+            int closeEndsCount = endsCount;
+            bool cont = CloseRow<T, TTrack>(pos, isCr, terminatesLine: true, ref ctx, ref closeEndsCount);
+            endsCount = closeEndsCount;
+            if (!cont)
+                return endsCount;
+
+            // CRLF: CloseRow consumed the LF; drop its event bit, or flag it if it is the next chunk's first element.
+            if (ctx.RowStart == pos + 2)
+            {
+                if (bit + 1 < chunkSize)
+                    events &= ~(1ul << (bit + 1));
+                else
+                    ctx.SkipLeadingLf = true;
+            }
+        }
+
+        return endsCount;
+    }
+
+    /// <summary>
     /// Processes one chunk that contains line endings and/or quote activity and returns the new
     /// <c>endsCount</c>. On return, <c>ctx.ErrorRowStart</c> is set if the scan must stop for the
     /// reader to re-parse a row.

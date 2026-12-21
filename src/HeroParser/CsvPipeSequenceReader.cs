@@ -37,6 +37,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
     private const ushort FLAG_PIPE_COMPLETED = 1 << 9;
     private const ushort FLAG_SUPPRESS_CLEANUP_FAILURE = 1 << 10;
     private const ushort FLAG_LAST_MOVE_NEXT_RETRYABLE = 1 << 11;
+    private const ushort VALID_ROW_FLAGS_MASK = unchecked((ushort)~(FLAG_HAS_CURRENT | FLAG_CURRENT_FROM_BATCH));
 
     private sealed class AuxState : IPipeUnadvancedReadState
     {
@@ -275,9 +276,6 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
             return ValueTask.FromException<bool>(
                 new NotSupportedException($"Concurrent MoveNextAsync calls on {nameof(CsvPipeSequenceReader)} are not supported."));
 
-        // Invalidate the borrowed row at the start of every advance attempt,
-        // including a call with an already-canceled token.
-        readerFlags = (ushort)(readerFlags & ~(FLAG_HAS_CURRENT | FLAG_CURRENT_FROM_BATCH));
         if (LastMoveNextRetryable)
         {
             LastMoveNextRetryable = false;
@@ -285,6 +283,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
 
         if (cancellationToken.IsCancellationRequested)
         {
+            readerFlags &= VALID_ROW_FLAGS_MASK;
             Volatile.Write(ref lifecycleState, STATE_IDLE);
             return ValueTask.FromCanceled<bool>(cancellationToken);
         }
@@ -298,6 +297,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
         {
             cold.HasDeferredResult = false;
             bool result = cold.DeferredResult;
+            readerFlags &= VALID_ROW_FLAGS_MASK;
             HasCurrent = result;
             CurrentFromBatch = result && cold.DeferredFromBatch;
             cold.DeferredFromBatch = false;
@@ -312,6 +312,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
                 if ((options.MaxRowSize is { } maxRowSize && batchRow.Length > maxRowSize) ||
                     rowNumber >= options.MaxRowCount)
                 {
+                    readerFlags &= VALID_ROW_FLAGS_MASK;
                     return MoveNextFastLimitExceeded(batchRow);
                 }
 
@@ -323,6 +324,8 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
             }
         }
 
+        // No buffered row was available: invalidate the previous row before entering the slow path.
+        readerFlags &= VALID_ROW_FLAGS_MASK;
         return MoveNextSlow(cancellationToken);
     }
 

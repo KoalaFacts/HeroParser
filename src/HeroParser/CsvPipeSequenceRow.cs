@@ -21,6 +21,7 @@ public readonly ref struct CsvPipeSequenceRow
     private readonly byte quote;
     private readonly byte? escape;
     private readonly int baseOffset;   // subtracted from columnEnds to make them row-relative (batch rows share a window buffer)
+    private readonly int dataShift;    // added to columnEnds to index into data (window-backed batch rows vs row-slice rows)
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal CsvPipeSequenceRow(
@@ -33,7 +34,8 @@ public readonly ref struct CsvPipeSequenceRow
         byte quote,
         byte? escape,
         int baseOffset,
-        CsvReadOptions? parserOptions = null)
+        CsvReadOptions? parserOptions = null,
+        int dataShift = 0)
     {
         this.data = data;
         this.columnEnds = columnEnds;
@@ -42,6 +44,7 @@ public readonly ref struct CsvPipeSequenceRow
         this.quote = quote;
         this.escape = escape;
         this.baseOffset = baseOffset;
+        this.dataShift = dataShift;
         this.parserOptions = parserOptions;
         RowNumber = rowNumber;
         SourceLineNumber = sourceLineNumber;
@@ -57,7 +60,8 @@ public readonly ref struct CsvPipeSequenceRow
     public int ColumnCount => columnCount;
 
     /// <summary>Gets the borrowed raw row bytes.</summary>
-    public ReadOnlySequence<byte> RawRecord => data;
+    public ReadOnlySequence<byte> RawRecord
+        => data.Slice(baseOffset + dataShift, columnEnds[columnCount] - baseOffset);
 
     /// <summary>Gets the column at the specified zero-based index.</summary>
     public CsvPipeSequenceColumn this[int index]
@@ -70,8 +74,8 @@ public readonly ref struct CsvPipeSequenceRow
                 throw new IndexOutOfRangeException($"Column index {index} is out of range. Row has {columnCount} columns.");
             }
 
-            long start = columnEnds[index] + 1L - baseOffset;
-            long end = columnEnds[index + 1] - (long)baseOffset;
+            long start = columnEnds[index] + 1L + dataShift;
+            long end = columnEnds[index + 1] + (long)dataShift;
 
             if (trimFields)
             {
@@ -87,7 +91,9 @@ public readonly ref struct CsvPipeSequenceRow
     {
         if (data.IsSingleSegment)
         {
-            row = CreateContiguousRow(data.FirstSpan);
+            row = CreateContiguousRow(data.FirstSpan.Slice(
+                baseOffset + dataShift,
+                columnEnds[columnCount] - baseOffset));
             return true;
         }
 
@@ -108,15 +114,16 @@ public readonly ref struct CsvPipeSequenceRow
 
     internal CsvPipeRow ToOwnedRow()
     {
-        int rowLength = checked((int)data.Length);
+        ReadOnlySequence<byte> raw = RawRecord;
+        int rowLength = checked((int)raw.Length);
         byte[] dataCopy = GC.AllocateUninitializedArray<byte>(rowLength);
-        if (data.IsSingleSegment)
+        if (raw.IsSingleSegment)
         {
-            data.FirstSpan.CopyTo(dataCopy);
+            raw.FirstSpan.CopyTo(dataCopy);
         }
         else
         {
-            data.CopyTo(dataCopy);
+            raw.CopyTo(dataCopy);
         }
 
         int[] endsCopy = GC.AllocateUninitializedArray<int>(columnCount + 1);

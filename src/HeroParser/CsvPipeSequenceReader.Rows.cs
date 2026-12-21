@@ -107,7 +107,8 @@ public sealed partial class CsvPipeSequenceReader
                 quote,
                 escape,
                 baseOffset: row.RowStart,
-                parserOptions: options);
+                parserOptions: options,
+                dataShift: -row.RowStart);
         }
 
         return new CsvPipeSequenceRow(

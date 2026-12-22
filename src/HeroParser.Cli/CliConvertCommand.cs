@@ -128,9 +128,9 @@ internal sealed class CliConvertCommand(CliConsole console)
                     Delimiter = inputDelimiter,
                     AllowNewlinesInsideQuotes = plan is not null,
                     MaxColumnCount = plan is null ? 100 : 1000,
-                    MaxRowCount = plan is null ? 100_000 : int.MaxValue
+                    MaxRowCount = int.MaxValue
                 };
-                CsvToJsonlConverter.Convert(inputPath, outputPath, shape, options);
+                ConvertCsvToJsonl(inputPath, outputPath, shape, options);
                 console.Success($"Converted CSV to JSONL successfully.");
             }
             else if (inExt == ".jsonl" && outExt is ".csv" or ".tsv")
@@ -242,6 +242,18 @@ internal sealed class CliConvertCommand(CliConsole console)
             console.Error($"Conversion failed: {ex.Message}");
             return false;
         }
+    }
+
+    private static void ConvertCsvToJsonl(string inputPath, string outputPath, CsvToJsonlShape shape, CsvToJsonlOptions options)
+    {
+        CliCompressionFormat outputFormat = CliFileFormat.DetectCompression(outputPath);
+        AtomicFileWriter.Write(outputPath, stagingPath =>
+        {
+            using var inStream = CliFileFormat.OpenReadStream(inputPath);
+            using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
+            CsvToJsonlConverter.ConvertAsync(inStream, outStream, shape, options)
+                .AsTask().ConfigureAwait(false).GetAwaiter().GetResult();
+        });
     }
 
     private static void ConvertCsvToExcel(string inputPath, string outputPath, char delimiter, string sheetName)

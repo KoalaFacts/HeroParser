@@ -1,0 +1,201 @@
+using System.IO.Compression;
+using System.Text;
+using HeroParser.SeparatedValues.Core;
+using Xunit;
+
+namespace HeroParser.Tests;
+
+/// <summary>
+/// Pins the buffering of <c>Csv.Read&lt;T&gt;().FromFileAsync</c> and <c>FromStreamAsync</c>: large reads when data
+/// is available, prompt rows when it is not, and unchanged limits, ownership and row values.
+/// </summary>
+[Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+public class CsvAsyncRecordBufferTests
+{
+    private const string HEADER = "Id,Name\n";
+    private static readonly TimeSpan waitLimit = TimeSpan.FromSeconds(5);
+
+    /// <summary>Serves at most <c>maxChunk</c> bytes per read; at <c>pauseAt</c> it waits, honoring cancellation.</summary>
+    private sealed class ChunkedStream(byte[] data, int maxChunk = int.MaxValue, int pauseAt = int.MaxValue) : Stream
+    {
+        public int LargestRequest { get; private set; }
+        public int BytesServed { get; private set; }
+        public bool IsDisposed { get; private set; }
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => BytesServed; set => throw new NotSupportedException(); }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            LargestRequest = Math.Max(LargestRequest, buffer.Length);
+            if (BytesServed >= pauseAt)
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+
+            int available = Math.Min(data.Length, pauseAt) - BytesServed;
+            int count = Math.Min(Math.Min(buffer.Length, maxChunk), available);
+            data.AsMemory(BytesServed, count).CopyTo(buffer);
+            BytesServed += count;
+            return count;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+
+        protected override void Dispose(bool disposing)
+        {
+            IsDisposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private static string CreateCsv(int rows, string newLine = "\n")
+    {
+        var csv = new StringBuilder("Id,Name").Append(newLine);
+        for (int i = 0; i < rows; i++)
+            csv.Append(i).Append(i % 3 == 0 ? $",\"name, {i}\"" : $",name {i}").Append(newLine);
+        return csv.ToString();
+    }
+
+    private static List<string> ExpectedRows(int rows)
+        => [.. Enumerable.Range(0, rows).Select(i => i % 3 == 0 ? $"{i}|name, {i}" : $"{i}|name {i}")];
+
+    private static async Task<List<string>> ReadAllAsync(IAsyncEnumerable<CsvAsyncBufferRow> records)
+    {
+        var rows = new List<string>();
+        await foreach (var record in records)
+            rows.Add($"{record.Id}|{record.Name}");
+        return rows;
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FromStreamAsync_AsksTheStreamForLargeReads()
+    {
+        await using var stream = new ChunkedStream(Encoding.UTF8.GetBytes(CreateCsv(10_000)));
+
+        var rows = await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().FromStreamAsync(stream, cancellationToken: TestContext.Current.CancellationToken));
+
+        Assert.Equal(ExpectedRows(10_000), rows);
+        Assert.True(stream.LargestRequest >= 64 * 1024, $"Largest read request was {stream.LargestRequest} bytes.");
+    }
+
+    [Theory(Timeout = 15_000)]
+    [InlineData(5)]
+    [InlineData(40)]
+    [InlineData(int.MaxValue)]
+    public async Task FromStreamAsync_LiveStreamGoesSilent_DeliversEveryBufferedRow(int maxChunk)
+    {
+        byte[] data = Encoding.UTF8.GetBytes(CreateCsv(100));
+        await using var stream = new ChunkedStream(data, maxChunk, pauseAt: data.Length);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var records = Csv.Read<CsvAsyncBufferRow>().FromStreamAsync(stream, cancellationToken: cts.Token).GetAsyncEnumerator(cts.Token);
+
+        for (int i = 0; i < 100; i++)
+        {
+            Assert.True(await records.MoveNextAsync().AsTask().WaitAsync(waitLimit, TestContext.Current.CancellationToken));
+            Assert.Equal(i, records.Current.Id);
+        }
+
+        var next = records.MoveNextAsync().AsTask();
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => next.WaitAsync(waitLimit, TestContext.Current.CancellationToken));
+        await records.DisposeAsync().AsTask().WaitAsync(waitLimit, TestContext.Current.CancellationToken);
+    }
+
+    [Theory(Timeout = 15_000)]
+    [InlineData(true, true)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(false, false)]
+    public async Task FromStreamAsync_HonorsLeaveOpen(bool leaveOpen, bool leaveEarly)
+    {
+        await using var stream = new ChunkedStream(Encoding.UTF8.GetBytes(CreateCsv(20_000)));
+
+        await foreach (var _ in Csv.Read<CsvAsyncBufferRow>().FromStreamAsync(stream, leaveOpen, TestContext.Current.CancellationToken))
+        {
+            if (leaveEarly)
+                break;
+        }
+
+        Assert.Equal(!leaveOpen, stream.IsDisposed);
+    }
+
+    [Theory(Timeout = 15_000)]
+    [InlineData(0, "\n")]
+    [InlineData(1, "\n")]
+    [InlineData(1, "\r\n")]
+    [InlineData(20_000, "\r\n")]
+    public async Task FromFileAsync_PlainAndGzip_ReadsEveryRow(int rowCount, string newLine)
+    {
+        byte[] data = Encoding.UTF8.GetBytes(CreateCsv(rowCount, newLine));
+        string path = Path.Join(Path.GetTempPath(), $"hp-buffer-{Guid.NewGuid():N}.csv");
+        string gzipPath = path + ".gz";
+        try
+        {
+            await File.WriteAllBytesAsync(path, data, TestContext.Current.CancellationToken);
+            await using (var gzip = new GZipStream(File.Create(gzipPath), CompressionLevel.Fastest))
+                await gzip.WriteAsync(data, TestContext.Current.CancellationToken);
+
+            Assert.Equal(ExpectedRows(rowCount), await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().FromFileAsync(path, TestContext.Current.CancellationToken)));
+            Assert.Equal(ExpectedRows(rowCount), await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().FromFileAsync(gzipPath, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(gzipPath);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FromFileAsync_EmptyFile_YieldsNothing()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            Assert.Empty(await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().FromFileAsync(path, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    // The limits sit well below the 64 KB read size, so one read already holds more than they allow.
+    [Theory(Timeout = 15_000)]
+    [InlineData(100)]
+    [InlineData(int.MaxValue)]
+    public async Task FromStreamAsync_RowOverMaxRowSize_Throws(int maxChunk)
+    {
+        byte[] data = Encoding.UTF8.GetBytes(HEADER + "1," + new string('x', 200_000) + "\n");
+        await using var stream = new ChunkedStream(data, maxChunk);
+
+        await Assert.ThrowsAsync<CsvException>(() => ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().WithMaxRowSize(1_000).FromStreamAsync(stream, cancellationToken: TestContext.Current.CancellationToken)));
+
+        Assert.True(stream.BytesServed <= 2 * 64 * 1024, $"Read {stream.BytesServed} bytes before enforcing the limit.");
+    }
+
+    [Theory(Timeout = 15_000)]
+    [InlineData(100)]
+    [InlineData(int.MaxValue)]
+    public async Task FromStreamAsync_InputOverMaxInputSize_Throws(int maxChunk)
+    {
+        byte[] data = Encoding.UTF8.GetBytes(CreateCsv(500));
+        await using var allowed = new ChunkedStream(data, maxChunk);
+        await using var rejected = new ChunkedStream(data, maxChunk);
+
+        Assert.Equal(ExpectedRows(500), await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().WithMaxInputSize(data.Length).FromStreamAsync(allowed, cancellationToken: TestContext.Current.CancellationToken)));
+        await Assert.ThrowsAsync<CsvException>(() => ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().WithMaxInputSize(data.Length - 1).FromStreamAsync(rejected, cancellationToken: TestContext.Current.CancellationToken)));
+    }
+}
+
+[GenerateBinder]
+public sealed class CsvAsyncBufferRow
+{
+    public int Id { get; set; }
+    public string Name { get; set; } = "";
+}

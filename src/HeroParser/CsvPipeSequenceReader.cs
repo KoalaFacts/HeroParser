@@ -191,9 +191,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
 
     internal CsvPipeSequenceReader(PipeReader reader, CsvReadOptions options, int skipRows = 0)
     {
-        this.reader = options.MaxInputSize is null
-            ? CoalescingStreamPipeReader.TryWrap(reader, 24 * 1024) ?? reader
-            : reader;
+        this.reader = reader;
         this.options = options;
         quote = (byte)options.Quote;
         escape = options.EscapeCharacter is { } escapeChar ? (byte)escapeChar : null;

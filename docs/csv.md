@@ -1555,6 +1555,20 @@ await foreach (var row in Csv.ReadFromPipeReaderAsync(pipe, options, cancellatio
 }
 ```
 
+**Performance tip:** `PipeReader.Create(stream)` reads in small 4 KB buffers by default. For large files or fast streams, pass a larger `bufferSize` so that each read returns more data:
+
+```csharp
+await using var file = File.OpenRead("large.csv");
+var largeBufferPipe = PipeReader.Create(file, new StreamPipeReaderOptions(bufferSize: 65536));
+
+await foreach (var row in Csv.ReadFromPipeReaderAsync(largeBufferPipe))
+{
+    Console.WriteLine(row[0].ToString());
+}
+
+await largeBufferPipe.CompleteAsync();
+```
+
 **Use cases:**
 - Parsing CSV from HTTP response streams
 - Processing CSV over network sockets

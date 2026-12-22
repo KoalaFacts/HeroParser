@@ -26,6 +26,10 @@ All notable changes to HeroParser are documented in this file. This project foll
 - Refreshed the npm workspace toolchain: `vite-plus` 1.10.0 (with the aligned `@voidzero-dev/vite-plus-core` 8.4.2000 override), `vue` 3.6.0-rc.19, `vue-tsc` 3.4.1, `@vitejs/plugin-vue` 6.1.1, `@types/node` 26.6.12, and `playwright` 1.66.0; applied the new `vp fmt` formatting to 7 browser-demo source files. Held: `onnxruntime-web` 1.20.1; TypeScript `~6.0.3` (vue-tsc 3.4.1 cannot resolve TypeScript 7's exports).
 - Updated the transitive `semver` lockfile entry 7.8.5 → 7.8.6 (via `sharp`/`global-agent`) to clear GHSA-rfgr-cjwv-66j6 (moderate ReDoS advisory).
 
+### Fixed
+- `heroparser convert` from CSV/TSV to JSONL now writes through a staging file like the other conversions, so a failed conversion leaves an existing output file unchanged instead of overwriting it with partial data.
+- `heroparser convert` from CSV/TSV to JSONL no longer stops at 100,000 rows. The `CsvToJsonlOptions.MaxRowCount` library default is unchanged.
+
 ### Build and CI
 - PR browser-demo validation now also checks demo formatting, runs the WASM npm integration tests and a committed Playwright smoke test of the demo under `/HeroParser/demo/`; the deploy workflow is documented in `.github/workflows/README.md`.
 - Refreshed the `verify-heroparser` guidance (both skill copies): quoted values are now decoded by `profile` and CSV → fixed-width, CSV → Excel conversion works, and the browser-demo sample reports 3 records.

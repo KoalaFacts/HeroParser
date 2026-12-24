@@ -61,18 +61,28 @@ internal sealed class McpFileAccess
     /// <summary>Finds the allowed directory that contains the path by comparing text only.</summary>
     private (string Root, string Relative)? Locate(string path, string parent)
     {
-        // GetFullPath asks the file system to expand names that contain '~', so check network and device paths first.
-        if (OperatingSystem.IsWindows() && path is ['\\' or '/', '\\' or '/', ..]
-            && !Array.Exists(roots, root => root.Contains(path.Replace('/', '\\'))))
-            return null;
-
-        string fullPath = Path.GetFullPath(path, parent);
+        string fullPath = GetFullPathAsText(path, parent);
         foreach (AllowedRoot root in roots)
         {
             if (root.TryGetRelative(fullPath, out string relative))
                 return (root.Real, relative);
         }
         return null;
+    }
+
+    /// <summary>
+    /// On Windows, <see cref="Path.GetFullPath(string, string)"/> asks the file system to expand short names, which
+    /// contain '~', and that follows links and network paths. Another character stands in for '~' to keep it to text.
+    /// </summary>
+    private static string GetFullPathAsText(string path, string parent)
+    {
+        if (!OperatingSystem.IsWindows())
+            return Path.GetFullPath(path, parent);
+
+        char standIn = '\uE000';
+        while (path.Contains(standIn) || parent.Contains(standIn))
+            standIn++;
+        return Path.GetFullPath(path.Replace('~', standIn), parent.Replace('~', standIn)).Replace(standIn, '~');
     }
 
     private static (string Target, string Parent, string Remaining)? FindLink(string root, string relative)
@@ -92,11 +102,11 @@ internal sealed class McpFileAccess
     /// <summary>The user chose these directories, so their own links are followed without a check.</summary>
     private static AllowedRoot OpenRoot(string directory)
     {
-        string given = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        string given = Path.TrimEndingDirectorySeparator(GetFullPathAsText(directory, Directory.GetCurrentDirectory()));
         if (!Directory.Exists(given))
             throw new DirectoryNotFoundException($"Directory not found: {directory}");
 
-        string real = given;
+        string real = Path.GetFullPath(given);
         for (int links = 0; links <= MAX_LINKS; links++)
         {
             string volume = Path.GetPathRoot(real)!;
@@ -110,8 +120,6 @@ internal sealed class McpFileAccess
     /// <summary>An allowed directory as the user wrote it and with its links resolved.</summary>
     private sealed record AllowedRoot(string Given, string Real)
     {
-        public bool Contains(string fullPath) => TryGetRelative(fullPath, out _);
-
         public bool TryGetRelative(string fullPath, out string relative)
         {
             foreach (string root in new[] { Real, Given })

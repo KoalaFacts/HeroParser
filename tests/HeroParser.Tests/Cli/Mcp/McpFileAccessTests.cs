@@ -62,6 +62,19 @@ public sealed class McpFileAccessTests
         }
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData("a~1.csv")]
+    [InlineData("\uE000~.csv")]
+    public async Task NamesWithTilde_AreKept(string name)
+    {
+        await using var session = await McpTestSession.StartAsync(TestContext.Current.CancellationToken);
+        session.Write(name, CSV);
+
+        var result = await session.CallAsync("read_rows", new() { ["path"] = name });
+
+        Assert.Equal(name, Path.GetFileName(result.GetProperty("path").GetString()));
+    }
+
     [Fact]
     public void AllowedDirectoryBehindLinks_AcceptsBothSpellings()
     {

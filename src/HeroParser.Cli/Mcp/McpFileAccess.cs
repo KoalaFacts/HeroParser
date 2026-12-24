@@ -10,7 +10,7 @@ internal sealed class McpFileAccess
     private static readonly StringComparison pathComparison =
         OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
-    private readonly string[] roots;
+    private readonly AllowedRoot[] roots;
 
     public McpFileAccess(IReadOnlyCollection<string> directories)
     {
@@ -34,55 +34,97 @@ internal sealed class McpFileAccess
             : throw new McpException($"Output directory does not exist: {path}");
     }
 
-    /// <summary>Relative paths start at the first allowed directory; links are followed before the check.</summary>
+    /// <summary>
+    /// Relative paths start at the first allowed directory. The path, and the target of every link in it, is compared
+    /// with the allowed directories as text before the file system sees it: on Windows, only looking at a path such as
+    /// \\host\share\file.csv already connects to that host and can send it the user's credentials.
+    /// </summary>
     private string Resolve(string path)
     {
         if (string.IsNullOrWhiteSpace(path))
             throw new McpException("A file path is required.");
 
-        string resolved = FollowLinks(Path.GetFullPath(path, roots[0]));
-        return Array.Exists(roots, root => IsInside(resolved, root))
-            ? resolved
-            : throw new McpException($"Path is outside the allowed directories: {path}. Allowed: {string.Join(", ", roots)}");
-    }
-
-    private static string OpenRoot(string directory)
-    {
-        string fullPath = Path.GetFullPath(directory);
-        return Directory.Exists(fullPath)
-            ? Path.TrimEndingDirectorySeparator(FollowLinks(fullPath))
-            : throw new DirectoryNotFoundException($"Directory not found: {directory}");
-    }
-
-    private static bool IsInside(string path, string root)
-        => path.StartsWith(Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar, pathComparison);
-
-    /// <summary>Resolves links in every part of the path, not only the last one.</summary>
-    private static string FollowLinks(string fullPath)
-    {
-        for (int links = 0; links < MAX_LINKS; links++)
+        string next = path;
+        string parent = roots[0].Real;
+        for (int links = 0; links <= MAX_LINKS; links++)
         {
-            string? redirected = FollowFirstLink(fullPath);
-            if (redirected is null)
-                return fullPath;
-            fullPath = redirected;
+            (string root, string relative) = Locate(next, parent)
+                ?? throw new McpException($"Path is outside the allowed directories: {path}. Allowed: {string.Join(", ", roots.Select(r => r.Real))}");
+            if (FindLink(root, relative) is not { } link)
+                return Path.Join(root, relative);
+            next = Path.Join(link.Target, link.Remaining);
+            parent = link.Parent;
         }
         throw new McpException("Path has too many links.");
     }
 
-    private static string? FollowFirstLink(string fullPath)
+    /// <summary>Finds the allowed directory that contains the path by comparing text only.</summary>
+    private (string Root, string Relative)? Locate(string path, string parent)
     {
-        string root = Path.GetPathRoot(fullPath)!;
+        // GetFullPath asks the file system to expand names that contain '~', so check network and device paths first.
+        if (OperatingSystem.IsWindows() && path is ['\\' or '/', '\\' or '/', ..]
+            && !Array.Exists(roots, root => root.Contains(path.Replace('/', '\\'))))
+            return null;
+
+        string fullPath = Path.GetFullPath(path, parent);
+        foreach (AllowedRoot root in roots)
+        {
+            if (root.TryGetRelative(fullPath, out string relative))
+                return (root.Real, relative);
+        }
+        return null;
+    }
+
+    private static (string Target, string Parent, string Remaining)? FindLink(string root, string relative)
+    {
         string current = root;
-        string[] parts = fullPath[root.Length..].Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
+        string[] parts = relative.Split(Path.DirectorySeparatorChar, StringSplitOptions.RemoveEmptyEntries);
         for (int i = 0; i < parts.Length; i++)
         {
             string parent = current;
             current = Path.Join(current, parts[i]);
-            string? target = new FileInfo(current).LinkTarget;
-            if (target is not null)
-                return Path.GetFullPath(Path.Join([Path.GetFullPath(target, parent), .. parts[(i + 1)..]]));
+            if (new FileInfo(current).LinkTarget is { } target)
+                return (target, parent, Path.Join(parts[(i + 1)..]));
         }
         return null;
+    }
+
+    /// <summary>The user chose these directories, so their own links are followed without a check.</summary>
+    private static AllowedRoot OpenRoot(string directory)
+    {
+        string given = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+        if (!Directory.Exists(given))
+            throw new DirectoryNotFoundException($"Directory not found: {directory}");
+
+        string real = given;
+        for (int links = 0; links <= MAX_LINKS; links++)
+        {
+            string volume = Path.GetPathRoot(real)!;
+            if (FindLink(volume, real[volume.Length..]) is not { } link)
+                return new AllowedRoot(given, real);
+            real = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Join(Path.GetFullPath(link.Target, link.Parent), link.Remaining)));
+        }
+        throw new IOException($"Directory has too many links: {directory}");
+    }
+
+    /// <summary>An allowed directory as the user wrote it and with its links resolved.</summary>
+    private sealed record AllowedRoot(string Given, string Real)
+    {
+        public bool Contains(string fullPath) => TryGetRelative(fullPath, out _);
+
+        public bool TryGetRelative(string fullPath, out string relative)
+        {
+            foreach (string root in new[] { Real, Given })
+            {
+                string prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
+                if (fullPath.StartsWith(prefix, pathComparison))
+                {
+                    relative = fullPath[prefix.Length..];
+                    return true;
+                }
+            }
+            relative = "";
+            return false;
+        }
     }
 }

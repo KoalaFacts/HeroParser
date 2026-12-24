@@ -9,7 +9,7 @@ Before claiming a change works, follow the `verification-first` skill and exerci
 HeroParser is a .NET library that reads and writes CSV, Fixed-Width, Excel, JSONL and HTB, with a source generator, a console rendering engine, the `heroparser` CLI, a WebAssembly npm package and a browser demo.
 
 - C# 14, multi-targeted to net8.0, net9.0, net10.0 and net11.0.
-- Minimal dependencies: only `System.IO.Pipelines`; Excel uses the framework's `System.IO.Compression` and `System.Xml`.
+- Minimal dependencies: the library uses only `System.IO.Pipelines`; Excel uses the framework's `System.IO.Compression` and `System.Xml`. The CLI also uses `ModelContextProtocol.Core`, on net10.0 and later only.
 - Source generators give reflection-free mapping (application objects still allocate).
 - BenchmarkDotNet validates performance.
 
@@ -188,6 +188,7 @@ Where each area lives and which page documents it. Read the page before changing
 | Format conversion | `src/HeroParser/Conversion/` | [docs/cli.md](docs/cli.md) |
 | Console engine | `src/HeroParser.Console/` | [docs/console.md](docs/console.md) |
 | CLI | `src/HeroParser.Cli/` | [docs/cli.md](docs/cli.md) |
+| CLI MCP server (`heroparser mcp`). Standard output carries protocol messages only, so its tools must not write to the console | `src/HeroParser.Cli/Mcp/` | [docs/cli.md](docs/cli.md) |
 
 ### Unified attribute system
 HeroParser uses concern-separated attributes instead of format-specific ones:

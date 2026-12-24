@@ -5,6 +5,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 ## [Unreleased]
 
 ### Added
+- `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server over standard input/output, for protocol versions 2026-07-28 and 2025-11-25. Its tools `inspect_file`, `validate_file`, `profile_file`, `read_rows` and `convert_file` only use files in the listed directories, and `convert_file` never overwrites a file. Requires .NET 10 or later; the native binaries include it and grow by about 6 MB. The `HeroParser` library gains no dependency.
 - `heroparser convert` now accepts fixed-width `.txt` input with explicit `--widths <w1,w2,...>` (for example `--widths 6,12,4`). The first row supplies column names and the command writes CSV/TSV, JSONL, or Excel (`.xlsx`, with `--sheet`); compressed fixed-width inputs work as well.
 
 ### Changed

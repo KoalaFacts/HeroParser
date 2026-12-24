@@ -72,6 +72,7 @@ public sealed class ProgramArgumentTests : IDisposable
     [InlineData("query")]
     [InlineData("ask")]
     [InlineData("translate")]
+    [InlineData("mcp")]
     [InlineData("bogus")]
     public async Task PerCommandHelp_Succeeds(string command)
         => Assert.Equal(0, await Program.Main([command, "--help"]));

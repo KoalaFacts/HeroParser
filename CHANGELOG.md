@@ -31,6 +31,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 - `heroparser convert` from CSV/TSV to JSONL no longer stops at 100,000 rows. The `CsvToJsonlOptions.MaxRowCount` library default is unchanged.
 
 ### Build and CI
+- Agent guidance now lives in `AGENTS.md`, reorganized by topic; `CLAUDE.md` is a short pointer that imports it, and `check-docs.ts` enforces the new direction. API examples that duplicated `docs/` were replaced by an API map. The skills, the performance review agent and the workflow README point at `AGENTS.md`; `check-ci-ready` also runs the console tests and the docs example compile; the Claude Code session hook installs the .NET 11 SDK.
 - PR browser-demo validation now also checks demo formatting, runs the WASM npm integration tests and a committed Playwright smoke test of the demo under `/HeroParser/demo/`; the deploy workflow is documented in `.github/workflows/README.md`.
 - Refreshed the `verify-heroparser` guidance (both skill copies): quoted values are now decoded by `profile` and CSV → fixed-width, CSV → Excel conversion works, and the browser-demo sample reports 3 records.
 

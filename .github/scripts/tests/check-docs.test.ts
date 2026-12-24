@@ -19,7 +19,7 @@ function run(files: Record<string, string>, extraPaths: string[] = []) {
   });
 }
 
-const POINTER = "# Agent instructions\n\nSee [CLAUDE.md](CLAUDE.md).\n";
+const POINTER = "# Agent instructions\n\n@AGENTS.md\n\nSee [AGENTS.md](AGENTS.md).\n";
 
 test("slugify follows GitHub heading anchors", () => {
   assert.equal(slugify("8.3 `Map<TProperty>()` inline mapping"), "83-maptproperty-inline-mapping");
@@ -51,8 +51,8 @@ test("a consistent doc set passes", () => {
   const issues = run({
     "README.md": "# HeroParser\n\nSee [the CSV guide](docs/csv.md#reading).\n",
     "docs/csv.md": "# CSV\n\n## Reading\n\nSource: `src/HeroParser/Csv.cs`. Back to [README](../README.md).\n",
-    "AGENTS.md": POINTER,
-    "CLAUDE.md": "# Guidelines\n",
+    "AGENTS.md": "# Guidelines\n",
+    "CLAUDE.md": POINTER,
   }, ["src/HeroParser/Csv.cs"]);
   assert.deepEqual(issues, []);
 });
@@ -103,12 +103,15 @@ test("ignores external links", () => {
   assert.deepEqual(run({ "README.md": "[x](https://example.com/a.md#b) [m](mailto:a@b.c)\n" }), []);
 });
 
-test("AGENTS.md must be a short pointer that links CLAUDE.md", () => {
-  const copy = run({ "README.md": "# R\n", "CLAUDE.md": "# G\n", "AGENTS.md": "# Copy\n" + "guidance line\n".repeat(200) });
-  assert.deepEqual(copy.map((i) => i.file), ["AGENTS.md", "AGENTS.md"]);
+test("CLAUDE.md must be a short pointer that links and imports AGENTS.md", () => {
+  const copy = run({ "README.md": "# R\n", "AGENTS.md": "# G\n", "CLAUDE.md": "# Copy\n" + "guidance line\n".repeat(200) });
+  assert.deepEqual(copy.map((i) => i.file), ["CLAUDE.md", "CLAUDE.md", "CLAUDE.md"]);
   assert.match(copy[0].message, /short pointer/);
-  assert.match(copy[1].message, /must link to CLAUDE\.md/);
-  assert.deepEqual(run({ "README.md": "# R\n", "CLAUDE.md": "# G\n", "AGENTS.md": POINTER }), []);
+  assert.match(copy[1].message, /must link to AGENTS\.md/);
+  assert.match(copy[2].message, /must import AGENTS\.md/);
+  const linkOnly = run({ "README.md": "# R\n", "AGENTS.md": "# G\n", "CLAUDE.md": "See [AGENTS.md](AGENTS.md) and `@AGENTS.md`.\n" });
+  assert.deepEqual(linkOnly.map((i) => i.message), ["must import AGENTS.md with a line that reads '@AGENTS.md'"]);
+  assert.deepEqual(run({ "README.md": "# R\n", "AGENTS.md": "# G\n", "CLAUDE.md": POINTER }), []);
 });
 
 test("skill copies under .agents and .claude must match", () => {

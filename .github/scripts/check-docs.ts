@@ -2,7 +2,7 @@
 //   * relative links point at files that exist, and #anchors at headings that exist;
 //   * every page under docs/ is reachable from README.md, which is the docs index;
 //   * repository paths named in inline code (`src/...`, `.github/...`) exist;
-//   * AGENTS.md stays a short pointer to CLAUDE.md instead of a drifting copy;
+//   * CLAUDE.md stays a short pointer to AGENTS.md instead of a drifting copy;
 //   * skills under .agents/skills/ are identical to their .claude/skills/ twins.
 //
 // Run from the repository root with Node 24+: `node .github/scripts/check-docs.ts`.
@@ -30,8 +30,8 @@ const HISTORICAL_PREFIXES = ["docs/perf/", "benchmarks/CsvPipeABProbe/"];
 /** Top-level folders whose paths, when named in inline code, must exist. */
 const PATH_ROOTS = ["src/", "tests/", "docs/", "benchmarks/", "npm/", "examples/", ".github/", "snap/"];
 
-/** AGENTS.md must stay a pointer, not a second copy of CLAUDE.md. */
-const AGENTS_MAX_BYTES = 2048;
+/** CLAUDE.md must stay a pointer, not a second copy of AGENTS.md. */
+const POINTER_MAX_BYTES = 2048;
 
 /** GitHub's heading anchor: lowercase, punctuation dropped, spaces to hyphens. */
 export function slugify(heading: string): string {
@@ -216,13 +216,17 @@ export function checkDocs(input: DocsCheckInput): DocIssue[] {
     }
   }
 
-  if (input.files.includes("AGENTS.md")) {
-    const agents = input.read("AGENTS.md");
-    if (Buffer.byteLength(agents, "utf8") > AGENTS_MAX_BYTES) {
-      issues.push({ file: "AGENTS.md", line: 1, message: `must stay a short pointer to CLAUDE.md (at most ${AGENTS_MAX_BYTES} bytes); put guidance in CLAUDE.md` });
+  if (input.files.includes("CLAUDE.md")) {
+    const pointer = input.read("CLAUDE.md");
+    if (Buffer.byteLength(pointer, "utf8") > POINTER_MAX_BYTES) {
+      issues.push({ file: "CLAUDE.md", line: 1, message: `must stay a short pointer to AGENTS.md (at most ${POINTER_MAX_BYTES} bytes); put guidance in AGENTS.md` });
     }
-    if (!extractLinks(agents).some((link) => splitAnchor(link.target)[0] === "CLAUDE.md")) {
-      issues.push({ file: "AGENTS.md", line: 1, message: "must link to CLAUDE.md, the source of the agent guidance" });
+    if (!extractLinks(pointer).some((link) => splitAnchor(link.target)[0] === "AGENTS.md")) {
+      issues.push({ file: "CLAUDE.md", line: 1, message: "must link to AGENTS.md, the source of the agent guidance" });
+    }
+    // Claude Code loads AGENTS.md only through an import line, not through a Markdown link.
+    if (!/^@AGENTS\.md\s*$/m.test(pointer)) {
+      issues.push({ file: "CLAUDE.md", line: 1, message: "must import AGENTS.md with a line that reads '@AGENTS.md'" });
     }
   }
 

@@ -1,6 +1,6 @@
 ---
 name: run-benchmarks
-description: Run the BenchmarkDotNet suite and judge the results with the measurement rules in CLAUDE.md
+description: Run the BenchmarkDotNet suite and judge the results with the measurement rules in AGENTS.md
 disable-model-invocation: true
 ---
 
@@ -17,8 +17,8 @@ dotnet run -c Release --project benchmarks/HeroParser.Benchmarks
 
 2. Parse the results table from stdout.
 
-3. Judge the results with CLAUDE.md, "Performance Optimization Lessons" → "How to measure":
+3. Judge the results with AGENTS.md, "Performance Optimization Lessons" → "How to measure":
    - Only the same-runner A/B in the PR benchmark job establishes a speedup or regression; local runs are too noisy for effects under ~20%.
-   - The "Historical Benchmark Reference" table in CLAUDE.md is a historical observation on one CPU, not a baseline to compare a local run against.
+   - The "Historical Benchmark Reference" table in AGENTS.md is a historical observation on one CPU, not a baseline to compare a local run against.
 
 4. Report what was run (CPU, runtime, benchmark filter), the raw table, and whether an effect is large enough to be worth a same-runner A/B. Never report a local run as a performance claim.

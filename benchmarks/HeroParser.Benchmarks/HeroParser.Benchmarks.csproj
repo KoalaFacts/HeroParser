@@ -7,9 +7,16 @@
     <ServerGarbageCollection>true</ServerGarbageCollection>
   </PropertyGroup>
 
+  <!-- System.Text.Json 11 has no net8.0/net9.0 assets: those targets would get its netstandard2.0 build, which lacks DateOnly/TimeOnly support. -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0' Or '$(TargetFramework)' == 'net9.0'">
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' != 'net8.0' And '$(TargetFramework)' != 'net9.0'">
+    <PackageReference Include="System.Text.Json" Version="11.0.1" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
-    <PackageReference Include="System.Text.Json" Version="10.0.16" />
     <PackageReference Include="Sep" Version="0.19.0" />
     <PackageReference Include="CsvHelper" Version="34.1.0" />
     <PackageReference Include="Sylvan.Data.Csv" Version="1.4.4" />

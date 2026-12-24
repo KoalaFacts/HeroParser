@@ -4,46 +4,63 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-12-27
+
+HeroParser 3.1.0 speeds up async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
+
 ### Added
-- `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server over standard input/output, for protocol versions 2026-07-28 and 2025-11-25. Its tools `inspect_file`, `validate_file`, `profile_file`, `read_rows` and `convert_file` only use files in the listed directories, and `convert_file` never overwrites a file. Requires .NET 10 or later; the native binaries include it and grow by about 6 MB. The `HeroParser` library gains no dependency.
-- `heroparser convert` now accepts fixed-width `.txt` input with explicit `--widths <w1,w2,...>` (for example `--widths 6,12,4`). The first row supplies column names and the command writes CSV/TSV, JSONL, or Excel (`.xlsx`, with `--sheet`); compressed fixed-width inputs work as well.
+- `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server, so AI clients such as Claude Code or VS Code can inspect, validate, profile, read, and convert tabular files in the directories you list. It writes files only when converting, and never overwrites one. The native binaries include it; the .NET tool needs the .NET 10 runtime or later for it. It supports protocol versions 2026-07-28 and 2025-11-25. See [the CLI guide](docs/cli.md#310-mcp-ai).
+- `heroparser convert` now reads fixed-width `.txt` files when you pass the column widths, for example `heroparser convert fixed.txt output.csv --widths 6,12,4`. The first row supplies the column names. Output can be CSV/TSV, JSONL, or Excel, and compressed input works too.
+
+### Performance
+
+The largest gains are in async reads of files and in reads from a `Pipe` or network body. This table shows the effect of the latest change in this release, in milliseconds before and after it:
+
+| Read | 1,000 rows | 10,000 rows | 200,000 rows |
+|---|---:|---:|---:|
+| CSV file into records: `Csv.Read<T>().FromFileAsync` | 1.43 → 1.20 | 5.6 → 4.2 | 129 → 101 |
+| JSONL file into records: `FromFileAsync` | 3.2 → 1.9 | 25 → 14 | 513 → 269 |
+| CSV rows from a `Pipe`: `Csv.ReadFromPipeReaderAsync` | 0.46 → 0.08 | 4.7 → 0.78 | 102 → 18 |
+| CSV records from a `Pipe`: `Csv.Read<T>().FromPipeReaderAsync` | 0.73 → 0.43 | 8.1 → 4.6 | 178 → 96 |
+
+These are medians on one Windows 11 computer with .NET 10 and four-column rows. The `Pipe` was already filled, in 4 KB segments. "Before" is the code just before that change, not 3.0.0, and the times were taken before its last small fixes. Do not add them to the percentages below, which measure other changes. Your results depend on your data and hardware.
+
+- **CSV files and streams into records**: `FromFileAsync` and `FromStreamAsync` now read through a 128 KB buffer instead of 4 KB at a time, and no longer do async work for each record that is already in memory. Records from a live stream still arrive as soon as they are available. The first read in a process allocates about 120 KB more; later reads reuse the buffer.
+- **CSV from a `Pipe` or network body**: the fast SIMD scanner now also runs when the data arrives in several segments. This does not speed up `PipeReader.Create(stream)` over your own file. There, a 64 KB buffer helps; see the performance tip in [PipeReader integration](docs/csv.md#63-pipereader-integration).
+- **JSONL files and streams**: async reads now ask for up to 64 KB at a time instead of 4 KB.
+
+Earlier changes in this release, as less time than the code before each change, from the project's CI benchmarks on .NET 10:
+
+- `Csv.CreateAsyncStreamReader`: about 14% to 37% from cheaper per-row work. When reading files, a larger default buffer saved a further 2% to 11%.
+- `Csv.ReadFromPipeReaderAsync`: about 9% to 15% from avoiding a copy of each row, plus smaller improvements that varied between runs.
+- `FixedWidth.ReadFromPipeReaderAsync`: about 19% to 28%.
 
 ### Changed
-- CSV pipe readers now pre-scan the remainder of a refilled single-segment buffer into the batch cursor immediately after emitting a per-row boundary row (the row that straddles two pipe segments). This removes a second slow-path entry per pipe window; the following `MoveNextAsync` calls are served by the batch fast path. `CsvPipeSequenceReader` now keeps a separate pooled `columnEndsBuffer` so cursor pre-scan cannot overwrite the boundary row's column ends. No public API change; row values/limits/line tracking unchanged.
-- CSV pipe batch row transitions now update `HasCurrent`/`CurrentFromBatch` in one `readerFlags` read-modify-write: the `MoveNextAsync` entry clears both bits with one mask, `EmitBatchRowFast` sets both with one OR, and the borrowed fast path clears both with one mask. Removes one flag RMW per row in both the sequence reader and `ReadFromPipeReaderAsync` wrapper paths; no public API change.
-- `Csv.ReadFromPipeReaderAsync`'s borrowed fast path now writes the new `CsvPipeRow` directly into the enumerator's backing `Current` field via an internal `ref` helper instead of returning a second struct copy through an `out` parameter. Public API and row semantics are unchanged; this removes one 48-byte struct copy per borrowed row.
-- `CsvAsyncStreamReader` now computes its internal `CurrentHadLineEnding` flag lazily for scanned batch rows instead of loading the byte after every row and updating `stateFlags` per row. The property is used only by schema inference; row values, limits and the slow per-row path are unchanged. No public API change.
-- `CsvAsyncStreamReader.MoveNextAsync` batch fast path now uses a dedicated `fastReaders` gate instead of taking and releasing the `leaseState` lease on every row. Slow paths, pending reads and disposal still use `leaseState`; disposal waits for the fast gate to drain before returning pooled buffers. This removes one interlocked operation per streamed row while keeping the concurrent-dispose guards.
-- `Csv.CreateAsyncStreamReader(path, ...)` and `Csv.CreateAsyncStreamReader(stream, ...)` now default to a 128 KiB initial pooled buffer instead of 16 KiB, reducing file-read refills and async read handoffs for streaming large CSVs. Callers that need a different footprint can still pass `bufferSize` explicitly.
-- `CsvPipeSequenceReader.Current` now slices the existing `bufferedData` `ReadOnlySequence<byte>` for batch rows instead of wrapping `bufferedFirstMemory` in a new `ReadOnlySequence<byte>`. This avoids the `ReadOnlySequence(ReadOnlyMemory<byte>)` construction (array-segment probing) on every `Current` access of a streamed row.
-- `FixedWidth.ReadFromPipeReaderAsync` now has a borrowed-row fast path for buffered trusted rows: the enumerator advances the `FixedWidthPipeSequenceReader` without taking the sequence reader's per-row `lifecycleState` lease, mirroring the CSV `TryMoveNextBorrowedRowFast` path. The slow, pending, abandoned-read and error paths still go through the lifecycle-checked reader; an unexpected fast-path error is routed to the same terminal/completion handling.
-- Split the six largest core source files into focused `partial` files with no behavior change: `HtbDataReader` (core / typed getters / row reading), `HtbStreamWriter` (core / primitives / extended types / I/O), `CsvColumn` (core / parse / date-time / extended types), `Utf8SpanParser` (core / numbers / primitives / extended / helpers), `PipePendingRead` (core / drain / fallback / completion), and `FixedWidthAsyncStreamReader.SteadyStateRefillSource` (core / registration / drain / completion).
-- Split the next tier of 600–739-line core files into focused `partial` files with no behavior change: `CsvRowBatchScanner` (core / events), `FixedWidth.Read` (main / async / records), `FixedWidthAsyncStreamReader.RawByteReadSource` (drain / completion / fallback / result), `CsvMultiSchemaReaderBuilder` (options / terminals / internals), `FixedWidthPipeSequenceReader.Reading` (slow path / processing / buffered), and `ExcelWriterBuilder` (options / writing). The largest remaining `src/**/*.cs` file is 623 lines (`CliConvertCommand.cs`).
-- CSV pipe readers (`Csv.ReadFromPipeReaderAsync`, `Csv.CreatePipeSequenceReader`, `Csv.Read<T>().FromPipeReaderAsync`) now use the SIMD row scanner when one read returns several segments, as a `Pipe` or a network body does. Previously every such row was parsed byte by byte; now only a row that crosses a segment boundary is. Reading rows from a buffered 1,000-row or 10,000-row pipe with 4 KB segments takes about 80% less time, and reading records about 45% less.
-- `Csv.Read<T>().FromFileAsync` and `FromStreamAsync` now bind rows directly from the pooled 128 KB stream buffer instead of going through a `PipeReader`, and buffered records no longer start an async state machine each. They take about 20-35% less time. Records from a live stream are still delivered as soon as they arrive. No public API change; with `WithMaxRowSize(null)`, a single row is now limited to 128 MB, as in the other CSV streaming readers.
-- CSV streaming readers that open a file from a path no longer issue a final empty read to detect its end. A `FileStream` passed by the caller is still read until it returns no data.
-- `Jsonl` `FromFileAsync`, `FromStreamAsync` and `DeserializeRecordsAsync(Stream)` now ask for up to 64 KB per read instead of 4 KB, which takes about 40% less time on files of 1,000 rows and more.
-
-### Dependencies
-- The test and benchmark projects now reference `System.Text.Json` directly: 11.0.1 on net11.0 and 10.0.16 on older targets. Without this, BenchmarkDotNet 0.16.0-preview.2 pulls in 10.0.11, which has a known vulnerability. The published packages are not affected.
-- Updated `Microsoft.SourceLink.GitHub` to 10.0.405 and `System.IO.Pipelines` to 10.0.16 on net8.0–net10.0 and 11.0.1 on net11.0. On net10.0 and net11.0 the library uses the version in the .NET shared framework, so the package adds no dependency there. Also corrected the current Sep version in `docs/benchmarks.md` to 0.19.0.
-- Refreshed the npm workspace toolchain: `vite-plus` 1.12.0 (with the aligned `@voidzero-dev/vite-plus-core` 8.4.5000 override), `vue` 3.6.0-rc.20, `vue-tsc` 3.4.4, `@vitejs/plugin-vue` 6.1.2, `@types/node` 26.6.12, `playwright` 1.66.1, and the `sharp` 0.35.6 and `adm-zip` 0.6.1 overrides; applied the new `vp fmt` formatting to 7 browser-demo source files. Held: `onnxruntime-web` 1.20.1; TypeScript `~6.0.3` (vue-tsc 3.4.4 cannot resolve TypeScript 7's exports).
-- Updated the transitive `semver` lockfile entry 7.8.5 → 7.8.6 (via `sharp`/`global-agent`) to clear GHSA-rfgr-cjwv-66j6 (moderate ReDoS advisory).
+- `Csv.CreateAsyncStreamReader` now starts with a 128 KiB buffer instead of 16 KiB. Pass `bufferSize` to choose another size, for example if you keep many readers open. The default is compiled into your code, so rebuild your app to get the new one.
+- `Csv.Read<T>().FromFileAsync` and `FromStreamAsync` with `WithMaxRowSize(null)` now limit a single row to 128 MB, like the other CSV streaming readers. Before, there was no limit.
+- `heroparser schema` now accepts up to 16,384 columns instead of 100.
 
 ### Fixed
-- `Csv.CreateAsyncStreamReader` and the other `CsvAsyncStreamReader` entry points no longer return the rest of a comment line as an extra row when a read ends inside that comment.
-- Multi-schema CSV streaming readers (`Csv.Read().WithMultiSchema()` with `FromFile` or `FromStream`) no longer return the rest of a comment line as an extra record when a read ends inside that comment.
-- `SourceLineNumber` no longer falls one line behind after a quoted field that contains two consecutive CR characters.
-- `heroparser convert` from CSV/TSV to JSONL now writes through a staging file like the other conversions, so a failed conversion leaves an existing output file unchanged instead of overwriting it with partial data.
-- `heroparser convert` and the `convert_file` MCP tool now convert CSV/TSV files to JSONL when quoted fields contain line breaks or rows have more than 100 columns (up to 16,384). The `CsvToJsonlOptions` library defaults are unchanged.
-- `heroparser convert` from JSONL to CSV/TSV and from Excel to CSV or JSONL now writes through a staging file too, so a failed conversion no longer destroys an existing output file. As with the other conversions, a newly created output file on Linux and macOS is readable only by its owner.
-- `heroparser schema` now accepts files with up to 16,384 columns instead of 100.
-- `heroparser convert` from CSV/TSV to JSONL no longer stops at 100,000 rows. The `CsvToJsonlOptions.MaxRowCount` library default is unchanged.
+- `heroparser convert` from CSV/TSV to JSONL now accepts line breaks inside quoted fields and up to 16,384 columns instead of 100, and no longer stops at 100,000 rows. A single row can be at most 512 KiB. The library's `CsvToJsonlOptions` defaults are unchanged.
+- `heroparser convert` now keeps an existing output file if the conversion fails, instead of leaving it damaged. This fixes CSV/TSV to JSONL, JSONL to CSV/TSV, and Excel to CSV or JSONL; the other conversions already did this.
+- `Csv.CreateAsyncStreamReader` no longer returns extra rows when a comment character is set and a read ends inside a comment line.
+- Multi-schema CSV streaming reads (`Csv.Read().WithMultiSchema()` with a file or stream) no longer return part of a comment line as a record, or fail on it, when a read ends inside that comment.
+- `SourceLineNumber` is no longer one too low after a quoted field with two carriage returns in a row. This happened only at some positions in the data.
+
+### Upgrade notes
+- **`[GenerateBinder]` needs C# compiler 5.9 or later**, as in 3.0.0. .NET SDK 10.0.403 and 11.0.100 work. Older SDKs such as 10.0.116 skip the source generator with warning `CS9057`, and reading then fails with `No byte binder found`. This applies to the SDK you build with, not the .NET version you target.
+- **.NET 8 and .NET 9 apps should stay on `System.Text.Json` 10.0.x** if they reference it directly. Version 11 has no build for these targets, and the fallback build does not support `DateOnly` and `TimeOnly`. In JSONL, such values can be written in the wrong format without an error, and reading them without `[GenerateBinder]` fails.
+- **On Linux and macOS, new files from `heroparser convert` are readable and writable only by their owner.** This is new for CSV/TSV to JSONL, JSONL to CSV/TSV, and Excel to CSV or JSONL; the other conversions already worked this way. An existing file keeps its permissions. Run `chmod` if other users need access.
+- **The native CLI download is larger** because it includes the MCP server: the linux-x64 binary grows from 10.4 MB to 17.1 MB.
+
+### Dependencies
+- The NuGet packages have the same dependencies as in 3.0.0, except that `System.IO.Pipelines` moves to 10.0.16 on .NET 8 and .NET 9.
+- The CLI now includes `ModelContextProtocol.Core` on .NET 10 and later, for the MCP server. The HeroParser library does not use it.
+- Updated build, test, benchmark, and browser demo dependencies, including fixes for known vulnerabilities in development-only packages.
 
 ### Build and CI
 - Agent guidance now lives in `AGENTS.md`, reorganized by topic; `CLAUDE.md` is a short pointer that imports it, and `check-docs.ts` enforces the new direction. API examples that duplicated `docs/` were replaced by an API map. The skills, the performance review agent and the workflow README point at `AGENTS.md`; `check-ci-ready` also runs the console tests and the docs example compile; the Claude Code session hook installs the .NET 11 SDK.
-- PR browser-demo validation now also checks demo formatting, runs the WASM npm integration tests and a committed Playwright smoke test of the demo under `/HeroParser/demo/`; the deploy workflow is documented in `.github/workflows/README.md`.
-- Refreshed the `verify-heroparser` guidance (both skill copies): quoted values are now decoded by `profile` and CSV → fixed-width, CSV → Excel conversion works, and the browser-demo sample reports 3 records.
+- Pull requests now test the npm package and run a browser smoke test of the demo.
 
 ## [3.0.0] - 2026-12-07
 

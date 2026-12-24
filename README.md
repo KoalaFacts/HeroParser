@@ -22,6 +22,8 @@ dotnet add package HeroParser.Console  # Native AOT terminal layout & interactiv
 dotnet tool install --global HeroParser.Cli
 ```
 
+> **SDK requirement:** `[GenerateBinder]` needs a .NET SDK with C# compiler 5.9 or later, such as 10.0.403 or 11.0.100. Older SDKs skip the source generator with warning `CS9057`, and reading then fails with `No byte binder found`. You can still target .NET 8, 9, 10, or 11.
+
 * **Native CLI binaries** (Homebrew, WinGet, Scoop, shell installer, GitHub Releases archives): see the [CLI Guide](docs/cli.md) or [GitHub Releases](https://github.com/KoalaFacts/HeroParser/releases).
 * **WebAssembly / JavaScript (`npm install heroparser`)**: install from [npm](https://www.npmjs.com/package/heroparser), try the **[Interactive Browser Playground](https://KoalaFacts.github.io/HeroParser/demo/)**, or see the [npm package README](npm/packages/heroparser/README.md).
 

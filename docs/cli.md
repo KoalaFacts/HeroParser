@@ -175,6 +175,8 @@ Options:
 - `-s, --sheet <name>`: Sheet name if input or output is an Excel file.
 - `--widths <w1,w2,...>`: Required for fixed-width (`.txt`) input. Comma-separated positive field widths; the first row supplies the header names. Fields are trimmed at the end for the default left alignment; characters past the sum of the widths are ignored. Supported outputs are `.csv`/`.tsv`, `.jsonl`, and `.xlsx`.
 
+On Linux and macOS, new output files from CSV/TSV to JSONL or Excel are readable and writable only by their owner. An existing output file keeps its permissions.
+
 ### 3.6 `repair`
 
 Cleans up truncated, poorly-escaped, or cut-off tabular text returned by LLMs (e.g., handles unclosed quotes/escapes on final lines, and strips markdown code-blocks tags).

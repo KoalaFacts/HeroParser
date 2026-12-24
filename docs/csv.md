@@ -1400,6 +1400,8 @@ while (await reader.MoveNextAsync())
 }
 ```
 
+Each reader starts with a 128 KiB pooled buffer. Pass `bufferSize` to use less memory when you keep many readers open, or to try a larger buffer.
+
 **Exception handling:**
 
 ```csharp

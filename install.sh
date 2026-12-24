@@ -10,7 +10,7 @@ set -e
 
 OWNER="KoalaFacts"
 REPO="HeroParser"
-DEFAULT_VERSION="3.0.0"
+DEFAULT_VERSION="3.1.0"
 
 echo "=================================================="
 echo "          HeroParser CLI Native Installer          "

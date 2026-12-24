@@ -21,9 +21,9 @@ All notable changes to HeroParser are documented in this file. This project foll
 - `Csv.Read<T>().FromFileAsync` and `FromStreamAsync` now ask the file or stream for up to 64 KB per read instead of 4 KB, which reduces the number of reads. Rows from a live stream are still delivered as soon as they arrive. No public API change.
 
 ### Dependencies
-- Pin `System.Text.Json` 10.0.16 in the benchmark projects (transitively required by BenchmarkDotNet 0.16.0-preview.2) so restore no longer resolves the vulnerable 10.0.11.
-- Updated `Microsoft.SourceLink.GitHub` to 10.0.405 and `System.IO.Pipelines` to 10.0.16 on net8.0–net10.0 (11.0.1 on net11.0), staying on the servicing lines that still target the older frameworks. Also corrected the current Sep version in `docs/benchmarks.md` to 0.19.0.
-- Refreshed the npm workspace toolchain: `vite-plus` 1.10.0 (with the aligned `@voidzero-dev/vite-plus-core` 8.4.2000 override), `vue` 3.6.0-rc.19, `vue-tsc` 3.4.1, `@vitejs/plugin-vue` 6.1.1, `@types/node` 26.6.12, and `playwright` 1.66.0; applied the new `vp fmt` formatting to 7 browser-demo source files. Held: `onnxruntime-web` 1.20.1; TypeScript `~6.0.3` (vue-tsc 3.4.1 cannot resolve TypeScript 7's exports).
+- The test and benchmark projects now reference `System.Text.Json` directly: 11.0.1 on net11.0 and 10.0.16 on older targets. Without this, BenchmarkDotNet 0.16.0-preview.2 pulls in 10.0.11, which has a known vulnerability. The published packages are not affected.
+- Updated `Microsoft.SourceLink.GitHub` to 10.0.405 and `System.IO.Pipelines` to 10.0.16 on net8.0–net10.0 and 11.0.1 on net11.0. On net10.0 and net11.0 the library uses the version in the .NET shared framework, so the package adds no dependency there. Also corrected the current Sep version in `docs/benchmarks.md` to 0.19.0.
+- Refreshed the npm workspace toolchain: `vite-plus` 1.12.0 (with the aligned `@voidzero-dev/vite-plus-core` 8.4.5000 override), `vue` 3.6.0-rc.20, `vue-tsc` 3.4.4, `@vitejs/plugin-vue` 6.1.2, `@types/node` 26.6.12, `playwright` 1.66.1, and the `sharp` 0.35.6 and `adm-zip` 0.6.1 overrides; applied the new `vp fmt` formatting to 7 browser-demo source files. Held: `onnxruntime-web` 1.20.1; TypeScript `~6.0.3` (vue-tsc 3.4.4 cannot resolve TypeScript 7's exports).
 - Updated the transitive `semver` lockfile entry 7.8.5 → 7.8.6 (via `sharp`/`global-agent`) to clear GHSA-rfgr-cjwv-66j6 (moderate ReDoS advisory).
 
 ### Fixed

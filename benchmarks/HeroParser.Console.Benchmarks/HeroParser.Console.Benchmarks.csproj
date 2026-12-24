@@ -7,9 +7,16 @@
     <ServerGarbageCollection>true</ServerGarbageCollection>
   </PropertyGroup>
 
+  <!-- net10.0 stays on 10.0.x, the version in its shared framework. System.Text.Json 11 has no net8.0/net9.0 assets: those targets would get its netstandard2.0 build, which lacks DateOnly/TimeOnly support. -->
+  <ItemGroup Condition="'$(TargetFramework)' != 'net11.0'">
+    <PackageReference Include="System.Text.Json" Version="10.0.16" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <PackageReference Include="System.Text.Json" Version="11.0.1" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
-    <PackageReference Include="System.Text.Json" Version="10.0.16" />
     <PackageReference Include="Spectre.Console" Version="0.57.2" />
   </ItemGroup>
 

@@ -8,6 +8,10 @@ namespace HeroParser.SeparatedValues.Reading.Records;
 
 public sealed partial class CsvRecordReaderBuilder<T>
 {
+    // Bytes requested per stream read by FromFileAsync/FromStreamAsync. A read still returns as soon as the
+    // stream has any data, so this only reduces the number of reads when more data is available.
+    private const int ASYNC_PIPE_BUFFER_SIZE = 64 * 1024;
+
     /// <summary>
     /// Reads records from a CSV string.
     /// </summary>
@@ -119,7 +123,7 @@ public sealed partial class CsvRecordReaderBuilder<T>
             bufferSize: 4096,
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         await using var fileStreamDisposal = fileStream.ConfigureAwait(false);
-        var pipeReader = PipeReader.Create(fileStream);
+        var pipeReader = PipeReader.Create(fileStream, new StreamPipeReaderOptions(bufferSize: ASYNC_PIPE_BUFFER_SIZE));
         bool bodyFaulted = false;
         try
         {
@@ -175,7 +179,9 @@ public sealed partial class CsvRecordReaderBuilder<T>
         var (parserOptions, recordOptions) = GetOptions();
         if (stream.CanSeek)
             parserOptions.ValidateInputSize(stream.Length);
-        var pipeReader = PipeReader.Create(stream, new StreamPipeReaderOptions(leaveOpen: leaveOpen));
+        var pipeReader = PipeReader.Create(
+            stream,
+            new StreamPipeReaderOptions(bufferSize: ASYNC_PIPE_BUFFER_SIZE, leaveOpen: leaveOpen));
         bool bodyFaulted = false;
         try
         {

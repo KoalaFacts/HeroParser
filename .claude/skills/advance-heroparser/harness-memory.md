@@ -17,3 +17,6 @@ Inherited: agent-harness RC-5 — `advance-<repo>` must declare `ledger:`; HeroP
 - A1 · PR #218 · 2026-11-25 · model not recorded (retroactive)
   Change: `ledger: CLAUDE.md#maintenance-ledger` in both copies of `advance-heroparser`'s frontmatter. Why: the dashboard showed "advance skill 未声明 ledger". Predict: `get_overview` shows no ledger amber for heroparser within a day of the merge (2026-11-26) and none returns within two weeks.
   Observed: pending (check 2026-12-09).
+- A2 · this PR · 2026-12-24 · model not recorded
+  Change: the agent guidance and its "Maintenance ledger" moved from CLAUDE.md to AGENTS.md (CLAUDE.md is now the pointer), so `ledger:` in both copies of `advance-heroparser` reads `AGENTS.md#maintenance-ledger`. Why: the owner asked for AGENTS.md to be the source for every agent (2026-12-24). Predict: `get_overview` shows no ledger amber for heroparser within a day of the merge; if it does, the tracker resolves only CLAUDE.md and needs the new path.
+  Observed: pending (check one day after the merge).

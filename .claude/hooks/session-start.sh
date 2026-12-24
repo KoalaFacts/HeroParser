@@ -1,5 +1,5 @@
 #!/bin/bash
-# SessionStart hook: installs the .NET 8, 9, and 10 SDKs plus the PowerShell
+# SessionStart hook: installs the .NET 8, 9, 10, and 11 SDKs plus the PowerShell
 # global tool (pwsh) in the background so Claude Code on the web sessions can
 # build, test, and run dotnet format across every target framework before
 # pushing. pwsh is required by the PowerShell-based PostToolUse/PreToolUse hooks
@@ -20,7 +20,8 @@ fi
 
 DOTNET_ROOT="${HOME}/.dotnet"
 INSTALL_SCRIPT="${HOME}/.dotnet-install.sh"
-CHANNELS=("8.0" "9.0" "10.0")
+# 11.0 is required: global.json pins an 11.0 SDK floor and the solution targets net11.0.
+CHANNELS=("8.0" "9.0" "10.0" "11.0")
 
 # Persist env vars first so they're available even if the install is still running.
 {

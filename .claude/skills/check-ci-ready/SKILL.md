@@ -36,15 +36,26 @@ dotnet test --project tests/HeroParser.Tests -c Release --no-build -- --filter-t
 dotnet test --project tests/HeroParser.Generators.Tests -c Release --no-build
 ```
 
-6. **AOT compatibility tests**:
+6. **Console engine tests**:
+```bash
+dotnet test --project tests/HeroParser.Console.Tests -c Release --no-build
+```
+
+7. **AOT compatibility tests**:
 ```bash
 dotnet run --project tests/HeroParser.AotTests -c Release
 ```
 
-7. **Docs check** (Node 24+):
+8. **Docs check** (Node 24+):
 ```bash
 node --test .github/scripts/tests/check-docs.test.ts
 node .github/scripts/check-docs.ts
 ```
 
-8. Report a summary: which steps passed, which failed, and any warnings.
+9. **Docs examples compile** (Node 24+ and the .NET SDK):
+```bash
+node --test .github/scripts/tests/check-doc-snippets.test.ts
+node .github/scripts/check-doc-snippets.ts
+```
+
+10. Report a summary: which steps passed, which failed, and any warnings.

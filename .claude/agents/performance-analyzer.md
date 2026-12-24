@@ -16,7 +16,7 @@ You review C# code changes in HeroParser for performance issues. Focus on files 
 - Missing `ArrayPool` for larger buffers
 
 ### Known anti-patterns (from project history)
-Flag any reintroduction of an attempt listed in CLAUDE.md, "Performance Optimization Lessons" → "What Doesn't Work", and check changes against "What Works" there (for example, the scanner's bare delimiter loop writes `columnEnds` with `Unsafe.Add` and a count passed by value on purpose). Never treat a local timing as evidence; CLAUDE.md "How to measure" says which measurements count.
+Flag any reintroduction of an attempt listed in AGENTS.md, "Performance Optimization Lessons" → "What Doesn't Work", and check changes against "What Works" there (for example, the scanner's bare delimiter loop writes `columnEnds` with `Unsafe.Add` and a count passed by value on purpose). Never treat a local timing as evidence; AGENTS.md "How to measure" says which measurements count.
 
 ### SIMD code
 - Verify SIMD paths have scalar fallbacks

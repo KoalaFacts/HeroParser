@@ -30,6 +30,7 @@ public sealed partial class CsvAsyncStreamReader : IAsyncDisposable
     private const byte FLAG_CURRENT_HAD_LINE_ENDING = 1 << 7;
 
     private readonly Stream stream;
+    private readonly FileStream? seekableFile;    // set only for a plain FileStream, whose Length and Position are cheap and exact
     private readonly CsvReadOptions options;
     private readonly int maxRowSize;
     private int[] columnEndsBuffer;
@@ -176,6 +177,7 @@ public sealed partial class CsvAsyncStreamReader : IAsyncDisposable
     internal CsvAsyncStreamReader(Stream stream, CsvReadOptions options, bool leaveOpen, int initialBufferSize, int skipRows = 0)
     {
         this.stream = stream;
+        seekableFile = stream.GetType() == typeof(FileStream) && stream.CanSeek ? (FileStream)stream : null;
         this.options = options;
         if (leaveOpen)
             stateFlags |= FLAG_LEAVE_OPEN;

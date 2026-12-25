@@ -451,5 +451,10 @@ public sealed partial class CsvAsyncStreamReader
         if (options.MaxInputSize is not null)
             options.ValidateInputSize(BytesRead);
         length += read;
+
+        // A regular file read to its end needs no further read to learn that it is finished. A length of 0 is
+        // not trusted, because some virtual files report it while they still have content.
+        if (seekableFile is { } file && file.Length is > 0 and var fileLength && file.Position >= fileLength)
+            EndOfStream = true;
     }
 }

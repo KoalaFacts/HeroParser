@@ -344,6 +344,13 @@ public static partial class Csv
         string path,
         CsvReadOptions? options = null,
         int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
+        => OpenAsyncStreamReader(path, options, skipRows: 0, bufferSize);
+
+    internal static CsvAsyncStreamReader OpenAsyncStreamReader(
+        string path,
+        CsvReadOptions? options,
+        int skipRows,
+        int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         options ??= CsvReadOptions.Default;
@@ -353,7 +360,7 @@ public static partial class Csv
 
         try
         {
-            return new CsvAsyncStreamReader(stream, options, leaveOpen: false, initialBufferSize: bufferSize);
+            return new CsvAsyncStreamReader(stream, options, leaveOpen: false, initialBufferSize: bufferSize, skipRows);
         }
         catch
         {
@@ -375,11 +382,19 @@ public static partial class Csv
         CsvReadOptions? options = null,
         bool leaveOpen = true,
         int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
+        => OpenAsyncStreamReader(stream, options, leaveOpen, skipRows: 0, bufferSize);
+
+    internal static CsvAsyncStreamReader OpenAsyncStreamReader(
+        Stream stream,
+        CsvReadOptions? options,
+        bool leaveOpen,
+        int skipRows,
+        int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
     {
         ArgumentNullException.ThrowIfNull(stream);
         options ??= CsvReadOptions.Default;
         options.Validate();
 
-        return new CsvAsyncStreamReader(stream, options, leaveOpen, bufferSize);
+        return new CsvAsyncStreamReader(stream, options, leaveOpen, bufferSize, skipRows);
     }
 }

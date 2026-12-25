@@ -108,8 +108,25 @@ public class CsvPipeScanAheadTests
         }
     }
 
-    private static PipeReader CreatePipe(byte[] utf8, int chunk, int segment) =>
-        PipeReader.Create(new TrickleStream(utf8, chunk), new StreamPipeReaderOptions(bufferSize: segment, minimumReadSize: Math.Min(segment, 16), leaveOpen: false));
+    /// <summary>
+    /// With a positive <paramref name="chunk"/>, trickles the input through a stream. With zero, buffers all of it
+    /// in one <see cref="Pipe"/> first, so a single read returns many segments, as a network body does.
+    /// </summary>
+    private static PipeReader CreatePipe(byte[] utf8, int chunk, int segment)
+    {
+        if (chunk > 0)
+            return PipeReader.Create(new TrickleStream(utf8, chunk), new StreamPipeReaderOptions(bufferSize: segment, minimumReadSize: Math.Min(segment, 16), leaveOpen: false));
+
+        var pipe = new Pipe(new PipeOptions(pauseWriterThreshold: 0, resumeWriterThreshold: 0, minimumSegmentSize: segment));
+        foreach (byte[] part in utf8.Chunk(segment))
+        {
+            part.CopyTo(pipe.Writer.GetSpan(segment));
+            pipe.Writer.Advance(part.Length);
+        }
+
+        pipe.Writer.Complete();
+        return pipe.Reader;
+    }
 
     [Fact]
     public async Task BufferedRows_HonorCancellationBetweenMoves()
@@ -216,6 +233,10 @@ public class CsvPipeScanAheadTests
         (101, 256),
         (4096, 4096),   // default-ish
         (65536, 65536), // one segment holds everything
+        (0, 16),        // everything buffered at once: rows longer than a segment
+        (0, 61),        // everything buffered at once: a few rows per segment, boundaries drift
+        (0, 256),
+        (0, 4096),      // everything buffered at once: many rows per segment
     ];
 
     private static async Task AssertPipeMatchesOracle(string csv, CsvReadOptions options)
@@ -303,6 +324,57 @@ public class CsvPipeScanAheadTests
             sb.Append(new string('x', 62 - (r % 3))).Append("\r\n");
         await AssertPipeMatchesOracle(sb.ToString(), Options(quotes: true, track: true, maxColumns: 4));
         await AssertPipeMatchesOracle(sb.ToString(), Options(quotes: false, track: true, maxColumns: 4));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RandomInput_MatchesOracle(bool quotes)
+    {
+        string[] pieces = quotes
+            ? ["a", "bc", "defghij", ",", ",", "\n", "\r\n", "\r", "\n\n", ",\"q\"", ",\"x,\"\"y\"\"\"", ",\"l1\nl2\"", ",\"l1\r\nl2\""]
+            : ["a", "bc", "defghij", "\"", ",", ",", "\n", "\r\n", "\r", "\n\n"];
+        for (int seed = 0; seed < 150; seed++)
+        {
+            var random = new Random(seed);
+            var csv = new StringBuilder();
+            for (int i = random.Next(1, 400); i > 0; i--)
+                csv.Append(pieces[random.Next(pieces.Length)]);
+
+            await AssertPipeMatchesOracle(csv.ToString(), Options(quotes, track: seed % 2 == 0, maxColumns: 500));
+        }
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(true, 0)]
+    [InlineData(false, 5)]
+    public async Task SegmentedPipe_TypedRecords_ReadEveryRow(bool comments, int skipRows)
+    {
+        var csv = new StringBuilder();
+        for (int i = 0; i < skipRows; i++)
+            csv.Append("skipped,").Append(i).Append('\n');
+        csv.Append("Id,Name\n");
+        for (int i = 0; i < 3_000; i++)
+        {
+            if (comments && i % 10 == 0)
+                csv.Append("# note, \"").Append(i).Append('\n');
+            csv.Append(i).Append(i % 4 == 0 ? $",\"name, {i}\"" : $",name {i}").Append("\r\n");
+        }
+
+        var builder = Csv.Read<CsvAsyncBufferRow>().SkipRows(skipRows);
+        if (comments)
+            builder = builder.WithCommentCharacter('#');
+
+        int expected = 0;
+        await foreach (var record in builder.FromPipeReaderAsync(CreatePipe(Encoding.UTF8.GetBytes(csv.ToString()), 0, 256), TestContext.Current.CancellationToken))
+        {
+            Assert.Equal(expected, record.Id);
+            Assert.Equal(expected % 4 == 0 ? $"name, {expected}" : $"name {expected}", record.Name);
+            expected++;
+        }
+
+        Assert.Equal(3_000, expected);
     }
 
     [Fact]

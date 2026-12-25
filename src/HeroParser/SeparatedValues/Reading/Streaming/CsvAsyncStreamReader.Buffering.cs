@@ -129,6 +129,19 @@ public sealed partial class CsvAsyncStreamReader
                 throw CsvException.RowSizeLimitExceeded(maxRowSize, isUtf8: true);
             }
 
+            // A comment whose line ending has not arrived yet: consuming it now would turn the rest of the
+            // comment into a data row.
+            if (!EndOfStream && options.CommentCharacter is not null && result.RowLength == 0 && !Csv.IsLineTerminated(span, result.CharsConsumed))
+            {
+                if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
+                {
+                    hasRow = false;
+                    return false;
+                }
+
+                continue;
+            }
+
             if (result.RowLength == span.Length && !EndOfStream)
             {
                 if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
@@ -452,9 +465,9 @@ public sealed partial class CsvAsyncStreamReader
             options.ValidateInputSize(BytesRead);
         length += read;
 
-        // A regular file read to its end needs no further read to learn that it is finished. A length of 0 is
-        // not trusted, because some virtual files report it while they still have content.
-        if (seekableFile is { } file && file.Length is > 0 and var fileLength && file.Position >= fileLength)
+        // A file opened by the library and read to its end needs no further read to learn that it is finished.
+        // A length of 0 is not trusted, because some virtual files report it while they still have content.
+        if (ownedFile is { } file && file.Length is > 0 and var fileLength && file.Position >= fileLength)
             EndOfStream = true;
     }
 }

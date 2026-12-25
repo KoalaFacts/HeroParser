@@ -326,6 +326,14 @@ public class CsvPipeScanAheadTests
         await AssertPipeMatchesOracle(sb.ToString(), Options(quotes: false, track: true, maxColumns: 4));
     }
 
+    // Two CRs in a quoted field are two line endings, also when a SIMD chunk ends between them.
+    [Fact]
+    public async Task ConsecutiveCrsInQuotes_CountAsSeparateLines()
+    {
+        for (int padding = 0; padding < 130; padding++)
+            await AssertPipeMatchesOracle($"{new string('p', padding)},\"x\r\ry\"\n{new string('q', 70)},b\nlast,c\n", Options());
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

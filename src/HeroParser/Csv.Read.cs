@@ -13,7 +13,7 @@ public static partial class Csv
 {
     internal const int DEFAULT_MAX_BUFFERED_STREAM_BYTES = 128 * 1024 * 1024;
     private const int DEFAULT_STREAM_COPY_BUFFER_SIZE = 16 * 1024;
-    private const int DEFAULT_ASYNC_STREAM_BUFFER_SIZE = 128 * 1024;
+    internal const int DEFAULT_ASYNC_STREAM_BUFFER_SIZE = 128 * 1024;
 
     /// <summary>
     /// Creates a fluent builder for reading and deserializing CSV records of type <typeparamref name="T"/>.
@@ -344,23 +344,25 @@ public static partial class Csv
         string path,
         CsvReadOptions? options = null,
         int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
-        => OpenAsyncStreamReader(path, options, skipRows: 0, bufferSize);
-
-    internal static CsvAsyncStreamReader OpenAsyncStreamReader(
-        string path,
-        CsvReadOptions? options,
-        int skipRows,
-        int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         options ??= CsvReadOptions.Default;
         options.Validate();
 
+        return OpenAsyncStreamReader(path, options, skipRows: 0, bufferSize);
+    }
+
+    internal static CsvAsyncStreamReader OpenAsyncStreamReader(
+        string path,
+        CsvReadOptions options,
+        int skipRows,
+        int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
+    {
         var stream = new CompressedFile(path).OpenAsyncSequentialRead();
 
         try
         {
-            return new CsvAsyncStreamReader(stream, options, leaveOpen: false, initialBufferSize: bufferSize, skipRows);
+            return new CsvAsyncStreamReader(stream, options, leaveOpen: false, initialBufferSize: bufferSize, skipRows, openedByLibrary: true);
         }
         catch
         {
@@ -382,19 +384,11 @@ public static partial class Csv
         CsvReadOptions? options = null,
         bool leaveOpen = true,
         int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
-        => OpenAsyncStreamReader(stream, options, leaveOpen, skipRows: 0, bufferSize);
-
-    internal static CsvAsyncStreamReader OpenAsyncStreamReader(
-        Stream stream,
-        CsvReadOptions? options,
-        bool leaveOpen,
-        int skipRows,
-        int bufferSize = DEFAULT_ASYNC_STREAM_BUFFER_SIZE)
     {
         ArgumentNullException.ThrowIfNull(stream);
         options ??= CsvReadOptions.Default;
         options.Validate();
 
-        return new CsvAsyncStreamReader(stream, options, leaveOpen, bufferSize, skipRows);
+        return new CsvAsyncStreamReader(stream, options, leaveOpen, bufferSize);
     }
 }

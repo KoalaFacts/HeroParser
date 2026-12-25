@@ -62,8 +62,9 @@ internal readonly partial struct CsvRowBatchScanner
                 ulong lfInside = lfm & inQuotes;
                 ulong crInside = crm & inQuotes;
                 quotedNewlines = crInside | (lfInside & ~(crInside << 1));
+                // Only an LF completes the CR that ended the previous chunk; another CR is its own line ending.
                 if (ctx.PendingCrInQuotes)
-                    quotedNewlines &= ~1ul;
+                    quotedNewlines &= ~(lfm & 1ul);
                 ctx.PendingCrInQuotes = (crInside & (1ul << (chunkSize - 1))) != 0;
             }
 

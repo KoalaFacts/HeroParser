@@ -102,7 +102,7 @@ public sealed partial class CsvRowReaderBuilder
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         try
         {
-            return new CsvAsyncStreamReader(stream, options, leaveOpen: false, initialBufferSize: bufferSize, skipRows: skipRows);
+            return new CsvAsyncStreamReader(stream, options, leaveOpen: false, initialBufferSize: bufferSize, skipRows: skipRows, openedByLibrary: true);
         }
         catch
         {

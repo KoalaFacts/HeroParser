@@ -1,5 +1,6 @@
 using HeroParser.Internal;
 using HeroParser.SeparatedValues.Reading.Binders;
+using HeroParser.SeparatedValues.Reading.Streaming;
 using System.Text;
 
 namespace HeroParser.SeparatedValues.Reading.Records;
@@ -140,7 +141,7 @@ public sealed partial class CsvRecordReaderBuilder<T>
                 var (parserOptions, recordOptions) = GetOptions();
                 if (stream.CanSeek)
                     parserOptions.ValidateInputSize(stream.Length);
-                return (Csv.OpenAsyncStreamReader(stream, parserOptions, leaveOpen, recordOptions.SkipRows), recordOptions);
+                return (new CsvAsyncStreamReader(stream, parserOptions, leaveOpen, Csv.DEFAULT_ASYNC_STREAM_BUFFER_SIZE, recordOptions.SkipRows), recordOptions);
             },
             cancellationToken);
 

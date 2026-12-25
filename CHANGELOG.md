@@ -21,7 +21,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 - Split the next tier of 600–739-line core files into focused `partial` files with no behavior change: `CsvRowBatchScanner` (core / events), `FixedWidth.Read` (main / async / records), `FixedWidthAsyncStreamReader.RawByteReadSource` (drain / completion / fallback / result), `CsvMultiSchemaReaderBuilder` (options / terminals / internals), `FixedWidthPipeSequenceReader.Reading` (slow path / processing / buffered), and `ExcelWriterBuilder` (options / writing). The largest remaining `src/**/*.cs` file is 623 lines (`CliConvertCommand.cs`).
 - CSV pipe readers (`Csv.ReadFromPipeReaderAsync`, `Csv.CreatePipeSequenceReader`, `Csv.Read<T>().FromPipeReaderAsync`) now use the SIMD row scanner when one read returns several segments, as a `Pipe` or a network body does. Previously every such row was parsed byte by byte; now only a row that crosses a segment boundary is. Reading rows from a buffered 1,000-row or 10,000-row pipe with 4 KB segments takes about 80% less time, and reading records about 45% less.
 - `Csv.Read<T>().FromFileAsync` and `FromStreamAsync` now bind rows directly from the pooled 128 KB stream buffer instead of going through a `PipeReader`, and buffered records no longer start an async state machine each. They take about 20-35% less time. Records from a live stream are still delivered as soon as they arrive. No public API change; with `WithMaxRowSize(null)`, a single row is now limited to 128 MB, as in the other CSV streaming readers.
-- CSV streaming readers over a file no longer issue a final empty read to detect its end.
+- CSV streaming readers that open a file from a path no longer issue a final empty read to detect its end. A `FileStream` passed by the caller is still read until it returns no data.
 - `Jsonl` `FromFileAsync`, `FromStreamAsync` and `DeserializeRecordsAsync(Stream)` now ask for up to 64 KB per read instead of 4 KB, which takes about 40% less time on files of 1,000 rows and more.
 
 ### Dependencies
@@ -31,6 +31,8 @@ All notable changes to HeroParser are documented in this file. This project foll
 - Updated the transitive `semver` lockfile entry 7.8.5 → 7.8.6 (via `sharp`/`global-agent`) to clear GHSA-rfgr-cjwv-66j6 (moderate ReDoS advisory).
 
 ### Fixed
+- `Csv.CreateAsyncStreamReader` and the other `CsvAsyncStreamReader` entry points no longer return the rest of a comment line as an extra row when a read ends inside that comment.
+- `SourceLineNumber` no longer falls one line behind after a quoted field that contains two consecutive CR characters.
 - `heroparser convert` from CSV/TSV to JSONL now writes through a staging file like the other conversions, so a failed conversion leaves an existing output file unchanged instead of overwriting it with partial data.
 - `heroparser convert` from CSV/TSV to JSONL no longer stops at 100,000 rows. The `CsvToJsonlOptions.MaxRowCount` library default is unchanged.
 

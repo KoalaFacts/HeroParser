@@ -1,11 +1,13 @@
 using System.Diagnostics;
 using HeroParser.Cli;
 using HeroParser.Cli.Mcp;
+using HeroParser.Tests.ConsoleUi;
 using Xunit;
 
 namespace HeroParser.Tests.Cli.Mcp;
 
 [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
+[Collection(AnsiConsoleCurrentCollection.NAME)]
 public sealed class McpFileAccessTests
 {
     private const string CSV = "Name,Age\nAlice,30\n";

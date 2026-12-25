@@ -36,6 +36,14 @@
     <ProjectReference Include="..\HeroParser.Console\HeroParser.Console.csproj" />
   </ItemGroup>
 
+  <!-- `heroparser mcp` needs .NET 10 or later. On net8.0/net9.0 the MCP SDK would bring in the netstandard2.0 build of System.Text.Json 11, which lacks DateOnly/TimeOnly support. -->
+  <ItemGroup Condition="$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net10.0'))">
+    <PackageReference Include="ModelContextProtocol.Core" Version="2.5.0" />
+  </ItemGroup>
+  <ItemGroup Condition="!$([MSBuild]::IsTargetFrameworkCompatible('$(TargetFramework)', 'net10.0'))">
+    <Compile Remove="Mcp\**\*.cs" />
+  </ItemGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="HeroParser.Tests" />
     <InternalsVisibleTo Include="HeroParser.CliProbe" />

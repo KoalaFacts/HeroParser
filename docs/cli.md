@@ -221,6 +221,39 @@ heroparser translate customers.csv "Translate the Description field to Spanish a
 
 For UTF-8 and BOM-marked UTF-16 CSV/TSV, translation first counts rows for the progress display, then reads and transforms one configured batch at a time. UTF-16 is transcoded during each pass. This adds a sequential read pass but avoids retaining the whole input in memory. Excel still uses the in-memory path. The output file may be partial if the model or parsing fails partway through; never use the input path as the output path.
 
+### 3.10 `mcp` [AI]
+
+Run a local [MCP](https://modelcontextprotocol.io/) (Model Context Protocol) server, so AI clients such as Claude Code or VS Code can read, check and convert tabular files on your computer. The client starts the command and talks to it over standard input and output. It supports the 2026-07-28 protocol version and clients that still use 2025-11-25.
+
+List the directories the client may use:
+
+```json
+{
+  "mcpServers": {
+    "heroparser": {
+      "command": "heroparser",
+      "args": ["mcp", "/path/to/data"]
+    }
+  }
+}
+```
+
+VS Code's `mcp.json` names the outer key `servers` instead of `mcpServers`.
+
+| Tool | What it does | Files |
+|---|---|---|
+| `inspect_file` | Samples up to 1,000 rows: encoding, delimiter, columns and likely types | CSV, TSV |
+| `validate_file` | Checks the structure of the whole file and returns up to 50 errors | CSV, TSV |
+| `profile_file` | Statistics per column for the whole file | CSV, TSV, Excel |
+| `read_rows` | Reads up to 500 rows per call, starting at an offset | CSV, TSV, Excel |
+| `convert_file` | Converts to a new file, in the same directions as [`convert`](#35-convert) | CSV, TSV, JSONL, Excel, HTB, fixed-width |
+
+- **File access**: tools only use files inside the listed directories, and links that lead outside are refused. Without a directory argument, only the current directory is allowed. Relative paths start at the first directory.
+- **Writing**: only `convert_file` writes. It never overwrites a file, and a failed conversion leaves nothing behind. On file systems without hard links, such as FAT and exFAT on Linux and macOS, a file that another program creates under the same name at the same moment can still be replaced.
+- **Large data**: `read_rows` cuts values longer than 4,000 characters, reports how many it cut, and ends a page early at about 100,000 characters.
+- **Privacy**: what a tool returns goes to the AI client, which may send it to its model provider.
+- **Requirements**: the native binaries include this command. The .NET tool needs the .NET 10 runtime or later for it.
+
 ---
 
 ## 4. Option Reference

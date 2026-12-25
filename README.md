@@ -182,7 +182,7 @@ See the [Benchmarks Guide](docs/benchmarks.md) for methodology, dependencies, an
 * [JSONL Guide](docs/jsonl.md) — Fine-tuning shapes, vector parsing, and Native AOT setups.
 * [HTB Guide](docs/htb.md) — Binary format, `float[]` embeddings, CSV ↔ HTB conversion, and AOT.
 * [Console Guide](docs/console.md) — ANSI markup, tables, panels, progress bars, and prompts.
-* [CLI Guide](docs/cli.md) — `heroparser` commands, conversions, stdin streaming, and AI workflows.
+* [CLI Guide](docs/cli.md) — `heroparser` commands, conversions, stdin streaming, AI workflows, and the local MCP server for AI clients.
 * [Benchmarks Guide](docs/benchmarks.md) — Hardware environments, methodology, and comparisons.
 * [Migrating to v3.0](docs/migrating-to-v3.md) — Breaking changes and upgrade guide from HeroParser v2.x.
 

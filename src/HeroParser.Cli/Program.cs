@@ -43,7 +43,8 @@ internal sealed class Program
             return 0;
         }
 
-        if (args.Length == 1 && !args[0].StartsWith("-") && File.Exists(args[0]))
+        // An AI client starts `heroparser mcp` in any folder, so a file named mcp there must not be profiled instead.
+        if (args.Length == 1 && !args[0].StartsWith("-") && !args[0].Equals("mcp", StringComparison.OrdinalIgnoreCase) && File.Exists(args[0]))
         {
             if (SysConsole.IsOutputRedirected || SysConsole.IsInputRedirected)
             {
@@ -359,6 +360,19 @@ internal sealed class Program
                     if (!await commands.TranslateAsync(positionalArgs[0], delimiter, sheet, transformPrompt, output, batchSize, provider, key, model)) return 1;
                     break;
 
+                case "mcp":
+#if NET10_0_OR_GREATER
+                    if (positionalArgs.Count != args.Length - 1)
+                    {
+                        SysConsole.Error.WriteLine("heroparser mcp takes no options. Usage: heroparser mcp [directory ...]");
+                        return 1;
+                    }
+                    return await new Mcp.McpServerCommand().RunAsync(positionalArgs);
+#else
+                    SysConsole.Error.WriteLine("heroparser mcp requires .NET 10 or later.");
+                    return 1;
+#endif
+
                 default:
                     console.Error($"Unknown command: {command}");
                     PrintHelp();
@@ -439,6 +453,7 @@ internal sealed class Program
         SysConsole.WriteLine("  schema <file>                Infer CSV schema and generate a C# record class model");
         SysConsole.WriteLine("  query/ask <file> <prompt>    [AI] Ask natural language questions about your dataset");
         SysConsole.WriteLine("  translate <file> <prompt>    [AI] Transform, translate, or map rows using LLM prompts");
+        SysConsole.WriteLine("  mcp [directory ...]          [AI] Run a local MCP server so AI clients can read and convert files");
 
         SysConsole.WriteLine("\nGlobal Options:");
         SysConsole.WriteLine("  -d, --delimiter <char>       Set CSV delimiter (e.g. , ; | or \\t)");
@@ -508,6 +523,13 @@ internal sealed class Program
             case "translate":
                 SysConsole.WriteLine("Maps or transforms UTF-8 CSV/TSV with a counting pass followed by bounded LLM batches.");
                 SysConsole.WriteLine("Usage: heroparser translate <input> \"Translate the Name field to French\" --output <output>");
+                break;
+            case "mcp":
+                SysConsole.WriteLine("Runs a local MCP (Model Context Protocol) server over standard input/output, for AI clients to start.");
+                SysConsole.WriteLine("Tools: inspect_file, validate_file, profile_file, read_rows, convert_file.");
+                SysConsole.WriteLine("Clients can only use files in the listed directories (default: the current directory). convert_file never overwrites a file.");
+                SysConsole.WriteLine("Requires .NET 10 or later.");
+                SysConsole.WriteLine("Usage: heroparser mcp [directory ...]");
                 break;
             default:
                 console.Error($"Unknown command: {command}");

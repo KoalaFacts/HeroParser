@@ -5,28 +5,48 @@ using HeroParser.Console;
 
 namespace HeroParser.Cli;
 
-internal readonly struct CliConsole
+/// <summary>
+/// Writes command messages to the terminal, or collects them as plain text when created with a list.
+/// The MCP server collects them because its standard output carries protocol messages only.
+/// </summary>
+internal readonly struct CliConsole(List<string>? messages)
 {
+    private bool Collect(string message)
+    {
+        if (messages is null)
+            return false;
+        messages.Add(message);
+        return true;
+    }
+
     public void Info(string message)
     {
+        if (Collect(message))
+            return;
         string escaped = Markup.Escape(message);
         AnsiConsole.MarkupLine($"[grey][[info]][/] {escaped}");
     }
 
     public void Success(string message)
     {
+        if (Collect(message))
+            return;
         string escaped = Markup.Escape(message);
         AnsiConsole.MarkupLine($"[green]✓[/] [bold green]{escaped}[/]");
     }
 
     public void Warning(string message)
     {
+        if (Collect(message))
+            return;
         string escaped = Markup.Escape(message);
         AnsiConsole.MarkupLine($"[yellow bold]⚠[/] [yellow]{escaped}[/]");
     }
 
     public void Error(string message)
     {
+        if (Collect(message))
+            return;
         string escaped = Markup.Escape(message);
         AnsiConsole.MarkupLine($"[red bold]✗ Error:[/] [red]{escaped}[/]");
     }

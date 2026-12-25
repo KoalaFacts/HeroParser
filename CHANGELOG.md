@@ -61,6 +61,7 @@ Earlier changes in this release, as less time than the code before each change, 
 ### Build and CI
 - Agent guidance now lives in `AGENTS.md`, reorganized by topic; `CLAUDE.md` is a short pointer that imports it, and `check-docs.ts` enforces the new direction. API examples that duplicated `docs/` were replaced by an API map. The skills, the performance review agent and the workflow README point at `AGENTS.md`; `check-ci-ready` also runs the console tests and the docs example compile; the Claude Code session hook installs the .NET 11 SDK.
 - Pull requests now test the npm package and run a browser smoke test of the demo.
+- CI now runs the MCP server in the native CLI on Linux and macOS.
 
 ## [3.0.0] - 2026-12-07
 

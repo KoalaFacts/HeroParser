@@ -32,6 +32,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ### Fixed
 - `Csv.CreateAsyncStreamReader` and the other `CsvAsyncStreamReader` entry points no longer return the rest of a comment line as an extra row when a read ends inside that comment.
+- Multi-schema CSV streaming readers (`Csv.Read().WithMultiSchema()` with `FromFile` or `FromStream`) no longer return the rest of a comment line as an extra record when a read ends inside that comment.
 - `SourceLineNumber` no longer falls one line behind after a quoted field that contains two consecutive CR characters.
 - `heroparser convert` from CSV/TSV to JSONL now writes through a staging file like the other conversions, so a failed conversion leaves an existing output file unchanged instead of overwriting it with partial data.
 - `heroparser convert` from CSV/TSV to JSONL no longer stops at 100,000 rows. The `CsvToJsonlOptions.MaxRowCount` library default is unchanged.

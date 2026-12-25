@@ -14,6 +14,12 @@ namespace HeroParser.JsonLines.Reading;
 /// </summary>
 internal readonly partial struct JsonlPipeLineReader(PipeReader reader, JsonlReadOptions options)
 {
+    /// <summary>
+    /// Bytes requested per read when the library creates the pipe over a file or stream. A read still returns as
+    /// soon as any data is available, so this only reduces the number of reads.
+    /// </summary>
+    internal const int STREAM_READ_SIZE = 64 * 1024;
+
     private const byte LF = (byte)'\n';
     private const byte CR = (byte)'\r';
 

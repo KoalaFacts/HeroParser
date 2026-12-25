@@ -165,6 +165,188 @@ public class CsvAsyncRecordBufferTests
         }
     }
 
+    [Fact(Timeout = 15_000)]
+    public async Task FromFileAsync_ReleasesTheFileAfterTheLastRow_WithoutDispose()
+    {
+        string path = Path.Join(Path.GetTempPath(), $"hp-release-{Guid.NewGuid():N}.csv");
+        try
+        {
+            await File.WriteAllTextAsync(path, CreateCsv(10), TestContext.Current.CancellationToken);
+            var records = Csv.Read<CsvAsyncBufferRow>().FromFileAsync(path, TestContext.Current.CancellationToken)
+                .GetAsyncEnumerator(TestContext.Current.CancellationToken);
+            while (await records.MoveNextAsync())
+            {
+            }
+
+            await using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+            }
+
+            Assert.False(await records.MoveNextAsync());
+            await records.DisposeAsync();
+            await records.DisposeAsync();
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FromStreamAsync_CanBeEnumeratedAgain_AfterRewinding()
+    {
+        await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(CreateCsv(50)));
+        var records = Csv.Read<CsvAsyncBufferRow>().FromStreamAsync(stream, cancellationToken: TestContext.Current.CancellationToken);
+
+        Assert.Equal(ExpectedRows(50), await ReadAllAsync(records));
+        stream.Position = 0;
+        Assert.Equal(ExpectedRows(50), await ReadAllAsync(records));
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FromStreamAsync_InvalidValue_ThrowsOnceThenEnds()
+    {
+        await using var stream = new ChunkedStream(Encoding.UTF8.GetBytes(HEADER + "1,a\nnot-a-number,b\n3,c\n"));
+        await using var records = Csv.Read<CsvAsyncBufferRow>().FromStreamAsync(stream, leaveOpen: false, TestContext.Current.CancellationToken)
+            .GetAsyncEnumerator(TestContext.Current.CancellationToken);
+
+        Assert.True(await records.MoveNextAsync());
+        await Assert.ThrowsAnyAsync<Exception>(async () => await records.MoveNextAsync());
+        Assert.True(stream.IsDisposed);
+        Assert.False(await records.MoveNextAsync());
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FromStreamAsync_CanceledBetweenBufferedRows_Throws()
+    {
+        await using var stream = new ChunkedStream(Encoding.UTF8.GetBytes(CreateCsv(100)));
+        using var cts = new CancellationTokenSource();
+        await using var records = Csv.Read<CsvAsyncBufferRow>().FromStreamAsync(stream, cancellationToken: TestContext.Current.CancellationToken)
+            .GetAsyncEnumerator(cts.Token);
+
+        Assert.True(await records.MoveNextAsync());
+        await cts.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await records.MoveNextAsync());
+    }
+
+    [Theory(Timeout = 15_000)]
+    [InlineData(4095)]
+    [InlineData(4096)]
+    [InlineData(4097)]
+    public async Task CreateAsyncStreamReader_FileEndsNearTheBufferEdge_ReadsEveryRow(int fileLength)
+    {
+        string path = Path.Join(Path.GetTempPath(), $"hp-edge-{Guid.NewGuid():N}.csv");
+        try
+        {
+            string csv = string.Concat(Enumerable.Repeat("ab,cd\n", 1_000))[..fileLength];
+            await File.WriteAllTextAsync(path, csv, TestContext.Current.CancellationToken);
+            int expected = csv.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length;
+
+            await using var reader = Csv.CreateAsyncStreamReader(path, bufferSize: 4096);
+            int rows = 0;
+            while (await reader.MoveNextAsync(TestContext.Current.CancellationToken))
+                rows++;
+
+            Assert.Equal(expected, rows);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    // A comment is not a row: when a read ends inside it, the rest of its line must not become a record.
+    [Theory(Timeout = 15_000)]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public async Task Comments_SplitAtEveryByte_YieldNoRecords(string newLine)
+    {
+        byte[] data = Encoding.UTF8.GetBytes(string.Join(newLine, "# top, 0", "Id,Name", "1,a", "# one, \"two", "2,b", "#", "3,c", "# end, 9"));
+        for (int chunk = 1; chunk <= data.Length; chunk++)
+        {
+            await using var recordStream = new ChunkedStream(data, chunk);
+            Assert.Equal(["1|a", "2|b", "3|c"], await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().WithCommentCharacter('#')
+                .FromStreamAsync(recordStream, cancellationToken: TestContext.Current.CancellationToken)));
+
+            await using var rowStream = new ChunkedStream(data, chunk);
+            await using var reader = Csv.CreateAsyncStreamReader(rowStream, new CsvReadOptions { CommentCharacter = '#' });
+            var rows = new List<string>();
+            while (await reader.MoveNextAsync(TestContext.Current.CancellationToken))
+                rows.Add(string.Join('|', reader.Current.ToStringArray()));
+            Assert.Equal(["Id|Name", "1|a", "2|b", "3|c"], rows);
+        }
+    }
+
+    [Theory(Timeout = 15_000)]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    [InlineData("\r")]
+    public async Task Comments_LongerThanTheRowLimit_AreSkipped(string newLine)
+    {
+        foreach (int commentLength in new[] { 19, 20, 21, 22, 23, 200, 5_000 })
+        {
+            byte[] data = Encoding.UTF8.GetBytes(string.Join(newLine, "Id,Name", "1,a", "#" + new string('c', commentLength), "2,b", ""));
+            foreach (int chunk in new[] { 1, 7, 20, 21, 22, 23, int.MaxValue })
+            {
+                await using var stream = new ChunkedStream(data, chunk);
+                Assert.Equal(["1|a", "2|b"], await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().WithCommentCharacter('#').WithMaxRowSize(20)
+                    .FromStreamAsync(stream, cancellationToken: TestContext.Current.CancellationToken)));
+
+                await using var rowStream = new ChunkedStream(data, chunk);
+                await using var reader = Csv.CreateAsyncStreamReader(rowStream, new CsvReadOptions { CommentCharacter = '#', MaxRowSize = 20, TrackSourceLineNumbers = true });
+                var lines = new List<int>();
+                while (await reader.MoveNextAsync(TestContext.Current.CancellationToken))
+                    lines.Add(reader.Current.SourceLineNumber);
+                Assert.Equal([1, 2, 4], lines);
+            }
+        }
+    }
+
+    [Fact(Timeout = 15_000)]
+    public async Task FromFileAsync_LargeFileWithComments_ReadsOnlyTheRecords()
+    {
+        string path = Path.Join(Path.GetTempPath(), $"hp-comments-{Guid.NewGuid():N}.csv");
+        try
+        {
+            var csv = new StringBuilder(HEADER);
+            for (int i = 0; i < 20_000; i++)
+                csv.Append("# note, ").Append(i).Append(", with, several, commas\n").Append(i).Append(i % 3 == 0 ? $",\"name, {i}\"\n" : $",name {i}\n");
+            await File.WriteAllTextAsync(path, csv.ToString(), TestContext.Current.CancellationToken);
+
+            Assert.Equal(ExpectedRows(20_000), await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().WithCommentCharacter('#').FromFileAsync(path, TestContext.Current.CancellationToken)));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    // A caller's FileStream may still be written to, so only a read that returns nothing ends it.
+    [Fact(Timeout = 15_000)]
+    public async Task FromStreamAsync_FileGrowsWhileReading_ReturnsTheAppendedRow()
+    {
+        string path = Path.Join(Path.GetTempPath(), $"hp-grow-{Guid.NewGuid():N}.csv");
+        try
+        {
+            await File.WriteAllTextAsync(path, HEADER + "1,a\n", TestContext.Current.CancellationToken);
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            await using var records = Csv.Read<CsvAsyncBufferRow>().FromStreamAsync(stream, cancellationToken: TestContext.Current.CancellationToken)
+                .GetAsyncEnumerator(TestContext.Current.CancellationToken);
+
+            Assert.True(await records.MoveNextAsync());
+            await using (var writer = new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite))
+                await writer.WriteAsync("2,b\n"u8.ToArray(), TestContext.Current.CancellationToken);
+
+            Assert.True(await records.MoveNextAsync());
+            Assert.Equal(2, records.Current.Id);
+            Assert.False(await records.MoveNextAsync());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     // The limits sit well below the 64 KB read size, so one read already holds more than they allow.
     [Theory(Timeout = 15_000)]
     [InlineData(100)]

@@ -129,6 +129,23 @@ public sealed partial class CsvAsyncStreamReader
                 throw CsvException.RowSizeLimitExceeded(maxRowSize, isUtf8: true);
             }
 
+            // A comment that runs to the end of the buffer: consuming it now would turn the rest of the comment
+            // (or the LF after its CR) into a new line. Keep only its marker, so that a long comment is neither
+            // rescanned nor counted against the row size limit, and read on.
+            if (!EndOfStream && result.RowLength == 0 && result.CharsConsumed == span.Length &&
+                options.CommentCharacter is char comment && span is not ([(byte)'\r'] or [.., (byte)'\n']))
+            {
+                offset = length - (span[^1] == (byte)'\r' ? 2 : 1);
+                buffer[offset] = (byte)comment;
+                if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
+                {
+                    hasRow = false;
+                    return false;
+                }
+
+                continue;
+            }
+
             if (result.RowLength == span.Length && !EndOfStream)
             {
                 if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
@@ -451,5 +468,10 @@ public sealed partial class CsvAsyncStreamReader
         if (options.MaxInputSize is not null)
             options.ValidateInputSize(BytesRead);
         length += read;
+
+        // A file opened by the library and read to its end needs no further read to learn that it is finished.
+        // A length of 0 is not trusted, because some virtual files report it while they still have content.
+        if (ownedFile is { } file && file.Length is > 0 and var fileLength && file.Position >= fileLength)
+            EndOfStream = true;
     }
 }

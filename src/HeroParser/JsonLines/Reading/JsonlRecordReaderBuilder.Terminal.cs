@@ -127,7 +127,7 @@ public sealed partial class JsonlRecordReaderBuilder<T>
             FileOptions.Asynchronous | FileOptions.SequentialScan);
         await using var streamDisposal = stream.ConfigureAwait(false);
 
-        PipeReader pipe = PipeReader.Create(stream);
+        PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: JsonlPipeLineReader.STREAM_READ_SIZE));
         bool bodyFaulted = false;
         try
         {
@@ -172,7 +172,7 @@ public sealed partial class JsonlRecordReaderBuilder<T>
     {
         ArgumentNullException.ThrowIfNull(stream);
 
-        PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(leaveOpen: leaveOpen));
+        PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: JsonlPipeLineReader.STREAM_READ_SIZE, leaveOpen: leaveOpen));
         bool bodyFaulted = false;
         try
         {

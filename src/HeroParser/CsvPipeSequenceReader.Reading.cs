@@ -204,7 +204,7 @@ public sealed partial class CsvPipeSequenceReader
         bool isTrusted = new PipeBufferWindow(readBuffer).IsTrustedMemory(prevTrusted);
         BufferedIsTrustedMemory = isTrusted;
         bufferedData = readBuffer;
-        bufferedFirstMemory = isTrusted && readBuffer.IsSingleSegment ? readBuffer.First : default;
+        bufferedFirstMemory = isTrusted ? readBuffer.First : default;
         BufferedIsCompleted = result.IsCompleted;
         HasBufferedRead = true;
     }
@@ -249,6 +249,7 @@ public sealed partial class CsvPipeSequenceReader
 
                             Csv.EnsureRowSize(unconsumedLength, options.MaxRowSize);
                             SequencePosition consumedPosition = buffer.GetPosition(windowConsumed);
+                            scannedTailLength = window.Length - windowConsumed;
                             windowConsumed = 0;
                             ReleaseBufferedRead(consumedPosition);
                             hasRow = false;
@@ -385,6 +386,42 @@ public sealed partial class CsvPipeSequenceReader
                 return true;
             }
 
+            // A refill leaves the partial row of the previous window as the first segment. It was scanned already and
+            // holds no complete row, so it goes straight to the per-row parser.
+            bool firstSegmentIsScannedTail = bufferedFirstMemory.Length <= scannedTailLength;
+            scannedTailLength = 0;
+            if (cursor is not null && BufferedIsTrustedMemory && !firstSegmentIsScannedTail)
+            {
+                // Several segments (a Pipe, a network body): batch the rows that lie wholly inside the first
+                // segment, and leave only the row that crosses its end to the per-row parser below.
+                if (cursor.TryTake(out var batchRow))
+                {
+                    if (EmitBatchRow(batchRow))
+                    {
+                        hasRow = true;
+                        return true;
+                    }
+
+                    continue;
+                }
+
+                ReadOnlySpan<byte> segment = bufferedFirstMemory.Span;
+                if (cursor.Advance(segment, ref windowConsumed, segment.Length, endOfStream: false, ref sourceLineNumber) == CsvBatchStep.Continue)
+                {
+                    continue;
+                }
+
+                bool segmentDrained = windowConsumed > 0 && windowConsumed == segment.Length;
+                buffer = buffer.Slice(windowConsumed);
+                bufferedData = buffer;
+                bufferedFirstMemory = buffer.First;
+                windowConsumed = 0;
+                if (segmentDrained)
+                {
+                    continue;
+                }
+            }
+
             bool pendingTerminalCr;
             while (true)
             {
@@ -471,16 +508,15 @@ public sealed partial class CsvPipeSequenceReader
                 currentSourceLineNumber = TrackLineNumbers ? rowSourceLineNumber : rowNumber;
                 HasCurrent = true;
                 bufferedData = buffer;
-                bufferedFirstMemory = BufferedIsTrustedMemory && buffer.IsSingleSegment ? buffer.First : default;
-                if (cursor is not null && BufferedIsTrustedMemory && buffer.IsSingleSegment && buffer.Length > 0)
+                bufferedFirstMemory = BufferedIsTrustedMemory ? buffer.First : default;
+                if (cursor is not null && !bufferedFirstMemory.IsEmpty)
                 {
-                    // The boundary row above consumed the retained tail plus the start of the new
-                    // single-segment buffer. Pre-scan the remainder into the cursor now so the next
-                    // MoveNextAsync calls are served by the batch fast path instead of re-entering
-                    // the slow per-row path once more for this window.
-                    ReadOnlySpan<byte> remaining = buffer.FirstSpan;
+                    // The boundary row above ended inside this segment. Pre-scan the rest of the segment into
+                    // the cursor now so the next MoveNextAsync calls are served by the batch fast path instead
+                    // of re-entering the slow per-row path once more for this window.
+                    ReadOnlySpan<byte> remaining = bufferedFirstMemory.Span;
                     windowConsumed = 0;
-                    _ = cursor.Advance(remaining, ref windowConsumed, remaining.Length, BufferedIsCompleted, ref sourceLineNumber);
+                    _ = cursor.Advance(remaining, ref windowConsumed, remaining.Length, BufferedIsCompleted && buffer.IsSingleSegment, ref sourceLineNumber);
                 }
                 hasRow = true;
                 return true;

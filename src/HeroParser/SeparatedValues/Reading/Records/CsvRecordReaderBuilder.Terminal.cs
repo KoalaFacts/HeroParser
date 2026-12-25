@@ -1,17 +1,12 @@
-using System.IO.Pipelines;
-using System.Runtime.CompilerServices;
 using HeroParser.Internal;
 using HeroParser.SeparatedValues.Reading.Binders;
+using HeroParser.SeparatedValues.Reading.Streaming;
 using System.Text;
 
 namespace HeroParser.SeparatedValues.Reading.Records;
 
 public sealed partial class CsvRecordReaderBuilder<T>
 {
-    // Bytes requested per stream read by FromFileAsync/FromStreamAsync. A read still returns as soon as the
-    // stream has any data, so this only reduces the number of reads when more data is available.
-    private const int ASYNC_PIPE_BUFFER_SIZE = 64 * 1024;
-
     /// <summary>
     /// Reads records from a CSV string.
     /// </summary>
@@ -106,56 +101,21 @@ public sealed partial class CsvRecordReaderBuilder<T>
     /// Unlike <see cref="FromFile(string)"/>, this method does not load the entire file
     /// into memory. Use this for large files.
     /// </remarks>
-    public async IAsyncEnumerable<T> FromFileAsync(
+    public IAsyncEnumerable<T> FromFileAsync(
         string path,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(path);
-        ThrowIfMapConfigured();
-        ThrowIfOnErrorConfiguredForAsync();
-        var (parserOptions, recordOptions) = GetOptions();
-        if (!new CompressedFile(path).IsCompressed)
-            parserOptions.ValidateInputSize(new FileInfo(path).Length);
-        // Declare the Stream with await using here (not in a finally) so CodeQL can prove
-        // disposal across the iterator state machine and so it's released if a later
-        // construction (e.g. PipeReader.Create) throws.
-        var fileStream = new CompressedFile(path).OpenRead(
-            bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await using var fileStreamDisposal = fileStream.ConfigureAwait(false);
-        var pipeReader = PipeReader.Create(fileStream, new StreamPipeReaderOptions(bufferSize: ASYNC_PIPE_BUFFER_SIZE));
-        bool bodyFaulted = false;
-        try
-        {
-            var enumerator = Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken)
-                .GetAsyncEnumerator(cancellationToken);
-            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
-            while (true)
+        CancellationToken cancellationToken = default)
+        => new CsvStreamRecordAsyncEnumerable<T>(
+            () =>
             {
-                bool hasNext;
-                try
-                {
-                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    bodyFaulted = true;
-                    throw;
-                }
-
-                if (!hasNext)
-                {
-                    break;
-                }
-
-                yield return enumerator.Current;
-            }
-        }
-        finally
-        {
-            await CompletePipeOnExitAsync(pipeReader, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
-        }
-    }
+                ArgumentNullException.ThrowIfNull(path);
+                ThrowIfMapConfigured();
+                ThrowIfOnErrorConfiguredForAsync();
+                var (parserOptions, recordOptions) = GetOptions();
+                if (!new CompressedFile(path).IsCompressed)
+                    parserOptions.ValidateInputSize(new FileInfo(path).Length);
+                return (Csv.OpenAsyncStreamReader(path, parserOptions, recordOptions.SkipRows), recordOptions);
+            },
+            cancellationToken);
 
     /// <summary>
     /// Asynchronously reads records from a stream without loading the entire stream into memory.
@@ -168,55 +128,22 @@ public sealed partial class CsvRecordReaderBuilder<T>
     /// Unlike <see cref="FromStream(Stream, bool)"/>, this method does not load the entire
     /// stream into memory. Use this for large streams.
     /// </remarks>
-    public async IAsyncEnumerable<T> FromStreamAsync(
+    public IAsyncEnumerable<T> FromStreamAsync(
         Stream stream,
         bool leaveOpen = true,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(stream);
-        ThrowIfMapConfigured();
-        ThrowIfOnErrorConfiguredForAsync();
-        var (parserOptions, recordOptions) = GetOptions();
-        if (stream.CanSeek)
-            parserOptions.ValidateInputSize(stream.Length);
-        var pipeReader = PipeReader.Create(
-            stream,
-            new StreamPipeReaderOptions(bufferSize: ASYNC_PIPE_BUFFER_SIZE, leaveOpen: leaveOpen));
-        bool bodyFaulted = false;
-        try
-        {
-            var enumerator = Csv.DeserializeRecordsAsync<T>(pipeReader, recordOptions, parserOptions, cancellationToken)
-                .GetAsyncEnumerator(cancellationToken);
-            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
-            while (true)
+        CancellationToken cancellationToken = default)
+        => new CsvStreamRecordAsyncEnumerable<T>(
+            () =>
             {
-                bool hasNext;
-                try
-                {
-                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    bodyFaulted = true;
-                    throw;
-                }
-
-                if (!hasNext)
-                {
-                    break;
-                }
-
-                yield return enumerator.Current;
-            }
-        }
-        finally
-        {
-            await CompletePipeOnExitAsync(pipeReader, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
-        }
-    }
-
-    private static ValueTask CompletePipeOnExitAsync(PipeReader pipeReader, bool suppressCleanupFailure)
-        => PipeAbandonedReadRegistry.CompletePipeSafelyAsync(pipeReader, suppressCleanupFailure);
+                ArgumentNullException.ThrowIfNull(stream);
+                ThrowIfMapConfigured();
+                ThrowIfOnErrorConfiguredForAsync();
+                var (parserOptions, recordOptions) = GetOptions();
+                if (stream.CanSeek)
+                    parserOptions.ValidateInputSize(stream.Length);
+                return (new CsvAsyncStreamReader(stream, parserOptions, leaveOpen, Csv.DEFAULT_ASYNC_STREAM_BUFFER_SIZE, recordOptions.SkipRows), recordOptions);
+            },
+            cancellationToken);
 
     private CsvRecordReader<char, T> CreateRecordReaderFromBytes(
         byte[] bytes,

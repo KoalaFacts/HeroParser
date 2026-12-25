@@ -177,6 +177,16 @@ public sealed class CsvMultiSchemaStreamingRecordReader : IAsyncDisposable
                     string.Create(CultureInfo.InvariantCulture, $"Row exceeds maximum size of {maxRowSize:N0} characters. Ensure rows have proper line endings."));
             }
 
+            // A comment whose line ending has not arrived yet: consuming it now would turn the rest of the
+            // comment into a data row. Keep only its marker, so a comment of any length needs no buffer space.
+            if (!endOfStream && parserOptions.CommentCharacter is { } commentCharacter && result.RowLength == 0 && span[result.CharsConsumed - 1] is not ('\n' or '\r'))
+            {
+                offset = length - 1;
+                buffer[offset] = commentCharacter;
+                await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+
             if (result.RowLength == span.Length && !endOfStream)
             {
                 await FillBufferAsync(cancellationToken).ConfigureAwait(false);
@@ -187,6 +197,13 @@ public sealed class CsvMultiSchemaStreamingRecordReader : IAsyncDisposable
             // read, and closing now would turn that LF into a phantom blank line. Refill first.
             if (!endOfStream && result.CharsConsumed == span.Length && result.CharsConsumed > result.RowLength && span[^1] == '\r')
             {
+                // A comment is reduced to its marker and the CR here too, so its length never fills the buffer.
+                if (result.RowLength == 0 && result.CharsConsumed > 2 && parserOptions.CommentCharacter is { } marker)
+                {
+                    offset = length - 2;
+                    buffer[offset] = marker;
+                }
+
                 await FillBufferAsync(cancellationToken).ConfigureAwait(false);
                 continue;
             }

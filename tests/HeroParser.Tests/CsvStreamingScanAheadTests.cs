@@ -356,4 +356,47 @@ public class CsvStreamingScanAheadTests
             _ => rec.GetType().Name
         };
     }
+
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    [InlineData("\r")]
+    public async Task MultiSchemaStreaming_CommentsSplitAtEveryByte_YieldNoRecords(string newLine)
+    {
+        byte[] data = Encoding.UTF8.GetBytes(string.Join(newLine, "# top, Foo,0,x", "Type,A,B", "Foo,1,a", "# old: Foo,7,x Foo,8,\"y", "Foo,2,b", "#Foo,9,z", "#", "Foo,3,c", "#Foo,9,z"));
+        for (int chunk = 1; chunk <= data.Length; chunk++)
+        {
+            await using var stream = new TrickleStream(data, chunk);
+            await using var reader = Csv.Read().WithMultiSchema().WithDiscriminator("Type").MapRecord<StreamFoo>("Foo").WithCommentCharacter('#').FromStream(stream, leaveOpen: true);
+            var ids = new List<int>();
+            while (await reader.MoveNextAsync(TestContext.Current.CancellationToken))
+                ids.Add(Assert.IsType<StreamFoo>(reader.Current).A);
+
+            Assert.Equal([1, 2, 3], ids);
+        }
+    }
+
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    [InlineData("\r")]
+    public async Task MultiSchemaStreaming_CommentsLongerThanTheRowLimit_AreSkipped(string newLine)
+    {
+        // The limit applies to rows, not to comments, wherever the comment's line ending falls in the buffer.
+        int[] commentLengths = [.. Enumerable.Range(15, 60), .. Enumerable.Range(120, 20), 100_000];
+        foreach (int commentLength in commentLengths)
+        {
+            byte[] data = Encoding.UTF8.GetBytes(string.Join(newLine, "Type,A,B", "Foo,1,a", "  #" + new string('c', commentLength), "Foo,2,b", ""));
+            foreach (int chunk in commentLength > 1_000 ? [977] : new[] { 1, 7, 22, 4096 })
+            {
+                await using var stream = new TrickleStream(data, chunk);
+                await using var reader = Csv.Read().WithMultiSchema().WithDiscriminator("Type").MapRecord<StreamFoo>("Foo").WithCommentCharacter('#').WithMaxRowSize(20).FromStream(stream, leaveOpen: true);
+                var ids = new List<int>();
+                while (await reader.MoveNextAsync(TestContext.Current.CancellationToken))
+                    ids.Add(Assert.IsType<StreamFoo>(reader.Current).A);
+
+                Assert.Equal([1, 2], ids);
+            }
+        }
+    }
 }

@@ -249,6 +249,7 @@ public sealed partial class CsvPipeSequenceReader
 
                             Csv.EnsureRowSize(unconsumedLength, options.MaxRowSize);
                             SequencePosition consumedPosition = buffer.GetPosition(windowConsumed);
+                            scannedTailLength = window.Length - windowConsumed;
                             windowConsumed = 0;
                             ReleaseBufferedRead(consumedPosition);
                             hasRow = false;
@@ -385,7 +386,11 @@ public sealed partial class CsvPipeSequenceReader
                 return true;
             }
 
-            if (cursor is not null && BufferedIsTrustedMemory)
+            // A refill leaves the partial row of the previous window as the first segment. It was scanned already and
+            // holds no complete row, so it goes straight to the per-row parser.
+            bool firstSegmentIsScannedTail = bufferedFirstMemory.Length <= scannedTailLength;
+            scannedTailLength = 0;
+            if (cursor is not null && BufferedIsTrustedMemory && !firstSegmentIsScannedTail)
             {
                 // Several segments (a Pipe, a network body): batch the rows that lie wholly inside the first
                 // segment, and leave only the row that crosses its end to the per-row parser below.

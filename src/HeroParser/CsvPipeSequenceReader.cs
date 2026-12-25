@@ -74,6 +74,7 @@ public sealed partial class CsvPipeSequenceReader : IAsyncDisposable, IPipePendi
 
     private int lifecycleState;
     private int windowConsumed;                   // offset into the buffered first segment the cursor has consumed
+    private int scannedTailLength;                // retained bytes the last batch scan found no complete row in
     private int remainingSkipRows;
     private int currentRowNumber;
     private int currentSourceLineNumber;

@@ -249,7 +249,7 @@ VS Code's `mcp.json` names the outer key `servers` instead of `mcpServers`.
 | `convert_file` | Converts to a new file, in the same directions as [`convert`](#35-convert) | CSV, TSV, JSONL, Excel, HTB, fixed-width |
 
 - **File access**: tools only use files inside the listed directories, and links that lead outside are refused. Without a directory argument, only the current directory is allowed. Relative paths start at the first directory.
-- **Writing**: only `convert_file` writes. It never overwrites a file, and a failed conversion leaves nothing behind.
+- **Writing**: only `convert_file` writes. It never overwrites a file, and a failed conversion leaves nothing behind. On file systems without hard links, such as FAT and exFAT on Linux and macOS, a file that another program creates under the same name at the same moment can still be replaced.
 - **Large data**: `read_rows` cuts values longer than 4,000 characters, reports how many it cut, and ends a page early at about 100,000 characters.
 - **Privacy**: what a tool returns goes to the AI client, which may send it to its model provider.
 - **Requirements**: the native binaries include this command. The .NET tool needs the .NET 10 runtime or later for it.

@@ -50,6 +50,9 @@ internal sealed class McpFileAccess
         {
             (string root, string relative) = Locate(next, parent)
                 ?? throw new McpException($"Path is outside the allowed directories: {path}. Allowed: {string.Join(", ", roots.Select(r => r.Real))}");
+            // On Windows, name.csv:other.csv is a hidden stream of name.csv, not a file of its own.
+            if (OperatingSystem.IsWindows() && relative.Contains(':'))
+                throw new McpException($"File names cannot contain ':': {path}");
             if (FindLink(root, relative) is not { } link)
                 return Path.Join(root, relative);
             next = Path.Join(link.Target, link.Remaining);

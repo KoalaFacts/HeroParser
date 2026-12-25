@@ -43,7 +43,8 @@ internal sealed class Program
             return 0;
         }
 
-        if (args.Length == 1 && !args[0].StartsWith("-") && File.Exists(args[0]))
+        // An AI client starts `heroparser mcp` in any folder, so a file named mcp there must not be profiled instead.
+        if (args.Length == 1 && !args[0].StartsWith("-") && !args[0].Equals("mcp", StringComparison.OrdinalIgnoreCase) && File.Exists(args[0]))
         {
             if (SysConsole.IsOutputRedirected || SysConsole.IsInputRedirected)
             {
@@ -361,6 +362,11 @@ internal sealed class Program
 
                 case "mcp":
 #if NET10_0_OR_GREATER
+                    if (positionalArgs.Count != args.Length - 1)
+                    {
+                        SysConsole.Error.WriteLine("heroparser mcp takes no options. Usage: heroparser mcp [directory ...]");
+                        return 1;
+                    }
                     return await new Mcp.McpServerCommand().RunAsync(positionalArgs);
 #else
                     SysConsole.Error.WriteLine("heroparser mcp requires .NET 10 or later.");

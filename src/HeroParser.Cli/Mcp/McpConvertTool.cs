@@ -46,7 +46,7 @@ internal sealed class McpConvertTool(McpFileAccess files)
         {
             var messages = new List<string>();
             if (!new CliConvertCommand(new CliConsole(messages)).Convert(input, staging, delimiter, shape, sheet, widths: widths))
-                throw new McpException(messages.Count > 0 ? messages[^1] : "Conversion failed.");
+                throw new McpException(messages.Count > 0 ? messages[^1].Replace(staging, output) : "Conversion failed.");
 
             File.Move(staging, output, overwrite: false);
             return new McpConvertResult(input, output, new FileInfo(output).Length);

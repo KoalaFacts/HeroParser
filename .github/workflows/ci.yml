@@ -197,6 +197,18 @@ jobs:
       if: matrix.os == 'ubuntu-latest' && (matrix.framework == 'net10.0' || matrix.framework == 'net11.0')
       run: ./tests/HeroParser.AotTests/bin/Release/${{ matrix.framework }}/linux-x64/publish/HeroParser.AotTests
 
+    # The released CLI is a native binary and its MCP server depends on an SDK that must survive trimming.
+    # Publish it as the release does (IL warnings are errors) and run every MCP tool in the native process.
+    - name: AOT publish CLI
+      if: matrix.os == 'ubuntu-latest' && (matrix.framework == 'net10.0' || matrix.framework == 'net11.0')
+      run: dotnet publish src/HeroParser.Cli --configuration Release --framework ${{ matrix.framework }} --runtime linux-x64 --self-contained --output ${{ runner.temp }}/cli-aot
+
+    - name: Run MCP process tests on the native CLI
+      if: matrix.os == 'ubuntu-latest' && (matrix.framework == 'net10.0' || matrix.framework == 'net11.0')
+      env:
+        HEROPARSER_CLI: ${{ runner.temp }}/cli-aot/HeroParser.Cli
+      run: dotnet test --project tests/HeroParser.Tests --configuration Release --framework ${{ matrix.framework }} --timeout 3m -- --filter-class HeroParser.Tests.Cli.Mcp.McpProcessTests
+
   generator-tests:
     name: Source Generator Tests
     needs: setup

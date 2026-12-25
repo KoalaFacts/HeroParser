@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using HeroParser.Cli;
 using HeroParser.Cli.Mcp;
 using Xunit;
 
@@ -29,13 +31,12 @@ public sealed class McpFileAccessTests
     [Fact(Timeout = 30_000)]
     public async Task LinksThatLeaveTheAllowedDirectory_AreRejected()
     {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "Creating symbolic links needs extra rights on Windows.");
         await using var session = await McpTestSession.StartAsync(TestContext.Current.CancellationToken);
         session.Write("people.csv", CSV);
         File.WriteAllText(Path.Join(session.Outside, "secret.csv"), CSV);
-        File.CreateSymbolicLink(Path.Join(session.Root, "file.csv"), Path.Join(session.Outside, "secret.csv"));
-        Directory.CreateSymbolicLink(Path.Join(session.Root, "dir"), session.Outside);
-        File.CreateSymbolicLink(Path.Join(session.Root, "dangling.jsonl"), Path.Join(session.Outside, "new.jsonl"));
+        Link(directory: false, Path.Join(session.Root, "file.csv"), Path.Join(session.Outside, "secret.csv"));
+        Link(directory: true, Path.Join(session.Root, "dir"), session.Outside);
+        Link(directory: false, Path.Join(session.Root, "dangling.jsonl"), Path.Join(session.Outside, "new.jsonl"));
 
         foreach (string path in new[] { "file.csv", "dir/secret.csv" })
             Assert.Contains("outside the allowed", await session.CallExpectingErrorAsync("read_rows", new() { ["path"] = path }));
@@ -46,19 +47,36 @@ public sealed class McpFileAccessTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task JunctionsThatLeaveTheAllowedDirectory_AreRejectedOnWindows()
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Junctions exist only on Windows.");
+        await using var session = await McpTestSession.StartAsync(TestContext.Current.CancellationToken);
+        session.Write("people.csv", CSV);
+        File.WriteAllText(Path.Join(session.Outside, "secret.csv"), CSV);
+        Directory.CreateDirectory(Path.Join(session.Root, "real"));
+        session.Write(Path.Join("real", "people.csv"), CSV);
+        await JunctionAsync(Path.Join(session.Root, "out"), session.Outside);
+        await JunctionAsync(Path.Join(session.Root, "in"), Path.Join(session.Root, "real"));
+
+        await session.CallAsync("read_rows", new() { ["path"] = "in/people.csv" });
+        Assert.Contains("outside the allowed", await session.CallExpectingErrorAsync("read_rows", new() { ["path"] = "out/secret.csv" }));
+        Assert.Contains("outside the allowed", await session.CallExpectingErrorAsync("convert_file", new() { ["inputPath"] = "people.csv", ["outputPath"] = "out/new.jsonl" }));
+        Assert.False(File.Exists(Path.Join(session.Outside, "new.jsonl")));
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task LinksInsideTheAllowedDirectory_AreFollowed()
     {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "Creating symbolic links needs extra rights on Windows.");
         await using var session = await McpTestSession.StartAsync(TestContext.Current.CancellationToken);
         Directory.CreateDirectory(Path.Join(session.Root, "real"));
         session.Write("real/people.csv", CSV);
-        Directory.CreateSymbolicLink(Path.Join(session.Root, "relative"), "real");
-        Directory.CreateSymbolicLink(Path.Join(session.Root, "chained"), Path.Join(session.Root, "relative"));
+        Link(directory: true, Path.Join(session.Root, "relative"), "real");
+        Link(directory: true, Path.Join(session.Root, "chained"), Path.Join(session.Root, "relative"));
 
         foreach (string path in new[] { "relative/people.csv", "chained/people.csv" })
         {
             var result = await session.CallAsync("read_rows", new() { ["path"] = path });
-            Assert.EndsWith("real/people.csv", result.GetProperty("path").GetString());
+            Assert.EndsWith(Path.Join("real", "people.csv"), result.GetProperty("path").GetString());
         }
     }
 
@@ -78,14 +96,14 @@ public sealed class McpFileAccessTests
     [Fact]
     public void AllowedDirectoryBehindLinks_AcceptsBothSpellings()
     {
-        Assert.SkipWhen(OperatingSystem.IsWindows(), "Creating symbolic links needs extra rights on Windows.");
         string parent = Directory.CreateTempSubdirectory("hp-mcp-").FullName;
         try
         {
             string real = Directory.CreateDirectory(Path.Join(parent, "real")).FullName;
             File.WriteAllText(Path.Join(real, "a.csv"), CSV);
-            Directory.CreateSymbolicLink(Path.Join(parent, "middle"), real);
-            string link = Directory.CreateSymbolicLink(Path.Join(parent, "link"), Path.Join(parent, "middle")).FullName;
+            Link(directory: true, Path.Join(parent, "middle"), real);
+            string link = Path.Join(parent, "link");
+            Link(directory: true, link, Path.Join(parent, "middle"));
 
             var files = new McpFileAccess([link]);
 
@@ -125,6 +143,25 @@ public sealed class McpFileAccessTests
         }
     }
 
+    [Theory(Timeout = 30_000)]
+    [InlineData("people.csv:new.csv")]
+    [InlineData("missing.csv:new.csv")]
+    public async Task AlternateDataStreams_AreRejectedOnWindows(string output)
+    {
+        Assert.SkipUnless(OperatingSystem.IsWindows(), "Only Windows gives ':' in a file name a special meaning.");
+        await using var session = await McpTestSession.StartAsync(TestContext.Current.CancellationToken);
+        session.Write("people.csv", CSV);
+
+        string error = await session.CallExpectingErrorAsync("convert_file", new() { ["inputPath"] = "people.csv", ["outputPath"] = output });
+
+        Assert.Contains("cannot contain ':'", error);
+        Assert.Equal("people.csv", Path.GetFileName(Assert.Single(Directory.GetFileSystemEntries(session.Root))));
+    }
+
+    [Fact]
+    public async Task OptionsAfterMcp_AreRejected()
+        => Assert.Equal(1, await Program.Main(["mcp", Path.GetTempPath(), "-o", "x"]));
+
     [Fact]
     public async Task MissingDirectory_FailsToStart()
         => Assert.Equal(1, await new McpServerCommand().RunAsync([Path.Join(Path.GetTempPath(), Path.GetRandomFileName())]));
@@ -145,5 +182,25 @@ public sealed class McpFileAccessTests
             Directory.Delete(first, recursive: true);
             Directory.Delete(second, recursive: true);
         }
+    }
+
+    /// <summary>Windows allows symbolic links only with extra rights, which CI runners have and many computers do not.</summary>
+    private static void Link(bool directory, string path, string target)
+    {
+        try
+        {
+            _ = directory ? Directory.CreateSymbolicLink(path, target) : File.CreateSymbolicLink(path, target);
+        }
+        catch (Exception ex) when (OperatingSystem.IsWindows() && ex is IOException or UnauthorizedAccessException)
+        {
+            Assert.Skip($"This Windows user cannot create symbolic links: {ex.Message}");
+        }
+    }
+
+    private static async Task JunctionAsync(string path, string target)
+    {
+        using var process = Process.Start(new ProcessStartInfo("cmd.exe", ["/c", "mklink", "/J", path, target]) { RedirectStandardOutput = true })!;
+        await process.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
+        Assert.Equal(0, process.ExitCode);
     }
 }

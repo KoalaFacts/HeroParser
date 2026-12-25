@@ -277,6 +277,31 @@ public class CsvAsyncRecordBufferTests
         }
     }
 
+    [Theory(Timeout = 15_000)]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    [InlineData("\r")]
+    public async Task Comments_LongerThanTheRowLimit_AreSkipped(string newLine)
+    {
+        foreach (int commentLength in new[] { 19, 20, 21, 22, 23, 200, 5_000 })
+        {
+            byte[] data = Encoding.UTF8.GetBytes(string.Join(newLine, "Id,Name", "1,a", "#" + new string('c', commentLength), "2,b", ""));
+            foreach (int chunk in new[] { 1, 7, 20, 21, 22, 23, int.MaxValue })
+            {
+                await using var stream = new ChunkedStream(data, chunk);
+                Assert.Equal(["1|a", "2|b"], await ReadAllAsync(Csv.Read<CsvAsyncBufferRow>().WithCommentCharacter('#').WithMaxRowSize(20)
+                    .FromStreamAsync(stream, cancellationToken: TestContext.Current.CancellationToken)));
+
+                await using var rowStream = new ChunkedStream(data, chunk);
+                await using var reader = Csv.CreateAsyncStreamReader(rowStream, new CsvReadOptions { CommentCharacter = '#', MaxRowSize = 20, TrackSourceLineNumbers = true });
+                var lines = new List<int>();
+                while (await reader.MoveNextAsync(TestContext.Current.CancellationToken))
+                    lines.Add(reader.Current.SourceLineNumber);
+                Assert.Equal([1, 2, 4], lines);
+            }
+        }
+    }
+
     [Fact(Timeout = 15_000)]
     public async Task FromFileAsync_LargeFileWithComments_ReadsOnlyTheRecords()
     {

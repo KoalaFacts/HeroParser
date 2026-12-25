@@ -129,10 +129,14 @@ public sealed partial class CsvAsyncStreamReader
                 throw CsvException.RowSizeLimitExceeded(maxRowSize, isUtf8: true);
             }
 
-            // A comment whose line ending has not arrived yet: consuming it now would turn the rest of the
-            // comment into a data row.
-            if (!EndOfStream && options.CommentCharacter is not null && result.RowLength == 0 && !Csv.IsLineTerminated(span, result.CharsConsumed))
+            // A comment that runs to the end of the buffer: consuming it now would turn the rest of the comment
+            // (or the LF after its CR) into a new line. Keep only its marker, so that a long comment is neither
+            // rescanned nor counted against the row size limit, and read on.
+            if (!EndOfStream && result.RowLength == 0 && result.CharsConsumed == span.Length &&
+                options.CommentCharacter is char comment && span is not ([(byte)'\r'] or [.., (byte)'\n']))
             {
+                offset = length - (span[^1] == (byte)'\r' ? 2 : 1);
+                buffer[offset] = (byte)comment;
                 if (!TryFillBufferSyncOrStartRead(cancellationToken, out pendingRead))
                 {
                     hasRow = false;

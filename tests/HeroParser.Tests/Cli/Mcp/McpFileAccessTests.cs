@@ -55,13 +55,24 @@ public sealed class McpFileAccessTests
         File.WriteAllText(Path.Join(session.Outside, "secret.csv"), CSV);
         Directory.CreateDirectory(Path.Join(session.Root, "real"));
         session.Write(Path.Join("real", "people.csv"), CSV);
-        await JunctionAsync(Path.Join(session.Root, "out"), session.Outside);
-        await JunctionAsync(Path.Join(session.Root, "in"), Path.Join(session.Root, "real"));
+        string outward = Path.Join(session.Root, "out");
+        string inward = Path.Join(session.Root, "in");
+        try
+        {
+            await JunctionAsync(outward, session.Outside);
+            await JunctionAsync(inward, Path.Join(session.Root, "real"));
 
-        await session.CallAsync("read_rows", new() { ["path"] = "in/people.csv" });
-        Assert.Contains("outside the allowed", await session.CallExpectingErrorAsync("read_rows", new() { ["path"] = "out/secret.csv" }));
-        Assert.Contains("outside the allowed", await session.CallExpectingErrorAsync("convert_file", new() { ["inputPath"] = "people.csv", ["outputPath"] = "out/new.jsonl" }));
-        Assert.False(File.Exists(Path.Join(session.Outside, "new.jsonl")));
+            await session.CallAsync("read_rows", new() { ["path"] = "in/people.csv" });
+            Assert.Contains("outside the allowed", await session.CallExpectingErrorAsync("read_rows", new() { ["path"] = "out/secret.csv" }));
+            Assert.Contains("outside the allowed", await session.CallExpectingErrorAsync("convert_file", new() { ["inputPath"] = "people.csv", ["outputPath"] = "out/new.jsonl" }));
+            Assert.False(File.Exists(Path.Join(session.Outside, "new.jsonl")));
+        }
+        finally
+        {
+            // On .NET 10, deleting the parent recursively can fail with "access denied" on a junction, so remove them first.
+            foreach (string junction in new[] { outward, inward }.Where(Directory.Exists))
+                Directory.Delete(junction);
+        }
     }
 
     [Fact(Timeout = 30_000)]

@@ -126,8 +126,8 @@ internal sealed class CliConvertCommand(CliConsole console)
                 var options = new CsvToJsonlOptions
                 {
                     Delimiter = inputDelimiter,
-                    AllowNewlinesInsideQuotes = plan is not null,
-                    MaxColumnCount = plan is null ? 100 : 1000,
+                    AllowNewlinesInsideQuotes = true,
+                    MaxColumnCount = CliFileFormat.EXCEL_MAX_COLUMNS,
                     MaxRowCount = int.MaxValue
                 };
                 ConvertCsvToJsonl(inputPath, outputPath, shape, options);
@@ -139,7 +139,7 @@ internal sealed class CliConvertCommand(CliConsole console)
                 {
                     Delimiter = delimiter ?? (outExt == ".tsv" ? '\t' : ',')
                 };
-                JsonlToCsvConverter.Convert(inputPath, outputPath, options);
+                ConvertJsonlToCsv(inputPath, outputPath, options);
                 console.Success($"Converted JSONL to CSV successfully.");
             }
             else if (CliFileFormat.IsCsvInput(inputPath) && outExt == ".xlsx")
@@ -187,41 +187,14 @@ internal sealed class CliConvertCommand(CliConsole console)
                     return true;
                 }
 
-                var headers = allRows[0];
-                var dataRows = allRows.Skip(1).ToList();
-
                 if (outExt == ".csv")
                 {
-                    using var csvWriter = Csv.CreateFileWriter(outputPath, new CsvWriteOptions { Delimiter = delimiter ?? ',' });
-                    foreach (var row in allRows)
-                    {
-                        csvWriter.WriteRow(row);
-                    }
+                    WriteExcelRowsToCsv(allRows, outputPath, delimiter ?? ',');
                     console.Success("Converted Excel sheet to CSV successfully.");
                 }
                 else if (outExt == ".jsonl")
                 {
-                    if (dataRows.Count == 0)
-                    {
-                        AtomicFileWriter.WriteEmptyFile(outputPath);
-                    }
-                    else
-                    {
-                        using var fileStream = CliFileFormat.OpenWriteStream(outputPath);
-                        using var writer = new Utf8JsonWriter(fileStream);
-                        foreach (var row in dataRows)
-                        {
-                            writer.WriteStartObject();
-                            for (int i = 0; i < Math.Min(headers.Length, row.Length); i++)
-                            {
-                                writer.WriteString(headers[i], row[i]);
-                            }
-                            writer.WriteEndObject();
-                            writer.Flush();
-                            writer.Reset();
-                            fileStream.WriteByte((byte)'\n');
-                        }
-                    }
+                    WriteExcelRowsToJsonl(allRows, outputPath);
                     console.Success("Converted Excel sheet to JSONL successfully.");
                 }
                 else
@@ -253,6 +226,51 @@ internal sealed class CliConvertCommand(CliConsole console)
             using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
             CsvToJsonlConverter.ConvertAsync(inStream, outStream, shape, options)
                 .AsTask().ConfigureAwait(false).GetAwaiter().GetResult();
+        });
+    }
+
+    private static void ConvertJsonlToCsv(string inputPath, string outputPath, JsonlToCsvOptions options)
+    {
+        CliCompressionFormat outputFormat = CliFileFormat.DetectCompression(outputPath);
+        AtomicFileWriter.Write(outputPath, stagingPath =>
+        {
+            using var inStream = CliFileFormat.OpenReadStream(inputPath);
+            using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
+            using var writer = new StreamWriter(outStream, utf8NoBom);
+            JsonlToCsvConverter.Convert(inStream, writer, options);
+        });
+    }
+
+    private static void WriteExcelRowsToCsv(List<string[]> rows, string outputPath, char delimiter)
+    {
+        CliCompressionFormat outputFormat = CliFileFormat.DetectCompression(outputPath);
+        AtomicFileWriter.Write(outputPath, stagingPath =>
+        {
+            using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
+            using var csvWriter = Csv.CreateStreamWriter(outStream, new CsvWriteOptions { Delimiter = delimiter }, Encoding.UTF8, leaveOpen: true);
+            foreach (var row in rows)
+                csvWriter.WriteRow(row);
+        });
+    }
+
+    private static void WriteExcelRowsToJsonl(List<string[]> rows, string outputPath)
+    {
+        CliCompressionFormat outputFormat = CliFileFormat.DetectCompression(outputPath);
+        AtomicFileWriter.Write(outputPath, stagingPath =>
+        {
+            using var outStream = CliFileFormat.OpenWriteStream(stagingPath, outputFormat);
+            using var writer = new Utf8JsonWriter(outStream);
+            string[] headers = rows[0];
+            foreach (var row in rows.Skip(1))
+            {
+                writer.WriteStartObject();
+                for (int i = 0; i < Math.Min(headers.Length, row.Length); i++)
+                    writer.WriteString(headers[i], row[i]);
+                writer.WriteEndObject();
+                writer.Flush();
+                writer.Reset();
+                outStream.WriteByte((byte)'\n');
+            }
         });
     }
 

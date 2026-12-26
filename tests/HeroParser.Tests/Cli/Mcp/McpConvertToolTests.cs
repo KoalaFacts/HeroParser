@@ -34,6 +34,19 @@ public sealed class McpConvertToolTests
     }
 
     [Fact(Timeout = 30_000)]
+    public async Task ConvertFile_ConvertsWideCsvWithLineBreaksInsideQuotesToJsonl()
+    {
+        await using var session = await McpTestSession.StartAsync(TestContext.Current.CancellationToken);
+        string headers = string.Join(',', Enumerable.Range(0, 150).Select(i => $"c{i}"));
+        string values = string.Join(',', Enumerable.Range(0, 149));
+        session.Write("wide.csv", $"{headers}\n{values},\"line one\nline two\"\n");
+
+        await session.CallAsync("convert_file", new() { ["inputPath"] = "wide.csv", ["outputPath"] = "out.jsonl" });
+
+        Assert.EndsWith("\"c149\":\"line one\\nline two\"}", File.ReadAllText(Path.Join(session.Root, "out.jsonl")).TrimEnd());
+    }
+
+    [Fact(Timeout = 30_000)]
     public async Task ConvertFile_FixedWidthNeedsWidths()
     {
         await using var session = await McpTestSession.StartAsync(TestContext.Current.CancellationToken);

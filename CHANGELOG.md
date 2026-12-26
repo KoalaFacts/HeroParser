@@ -35,6 +35,9 @@ All notable changes to HeroParser are documented in this file. This project foll
 - Multi-schema CSV streaming readers (`Csv.Read().WithMultiSchema()` with `FromFile` or `FromStream`) no longer return the rest of a comment line as an extra record when a read ends inside that comment.
 - `SourceLineNumber` no longer falls one line behind after a quoted field that contains two consecutive CR characters.
 - `heroparser convert` from CSV/TSV to JSONL now writes through a staging file like the other conversions, so a failed conversion leaves an existing output file unchanged instead of overwriting it with partial data.
+- `heroparser convert` and the `convert_file` MCP tool now convert CSV/TSV files to JSONL when quoted fields contain line breaks or rows have more than 100 columns (up to 16,384). The `CsvToJsonlOptions` library defaults are unchanged.
+- `heroparser convert` from JSONL to CSV/TSV and from Excel to CSV or JSONL now writes through a staging file too, so a failed conversion no longer destroys an existing output file. As with the other conversions, a newly created output file on Linux and macOS is readable only by its owner.
+- `heroparser schema` now accepts files with up to 16,384 columns instead of 100.
 - `heroparser convert` from CSV/TSV to JSONL no longer stops at 100,000 rows. The `CsvToJsonlOptions.MaxRowCount` library default is unchanged.
 
 ### Build and CI

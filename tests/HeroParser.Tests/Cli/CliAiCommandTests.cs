@@ -115,6 +115,18 @@ public class CliAiCommandTests : IDisposable
         Assert.Contains("TabularMap(Name = \"Name\")", prompt, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Schema_AcceptsMoreThanOneHundredColumns(bool useAi)
+    {
+        var runner = new ScriptedRunner("```csharp\npublic sealed class Refined { }\n```");
+        var indexes = Enumerable.Range(0, 150);
+        string csv = $"{string.Join(',', indexes.Select(i => $"c{i}"))}\n{string.Join(',', indexes)}\n";
+
+        Assert.True(await cliCommands.SchemaAsync(TempFile(csv), null, useAi, null, null, null, ClientFor(runner)));
+    }
+
     [Fact]
     public async Task Schema_WithAi_StopsReadingBeforeOversizedTail()
     {

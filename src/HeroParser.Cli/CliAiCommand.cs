@@ -68,7 +68,7 @@ internal sealed class CliAiCommand(CliConsole console)
             var schemaResult = await Csv.InferSchemaFileAsync(path, new CsvSchemaInferenceOptions
             {
                 Delimiter = effectiveDelimiter,
-                MaxColumnCount = plan is null ? 100 : 1000
+                MaxColumnCount = CliFileFormat.EXCEL_MAX_COLUMNS
             }).ConfigureAwait(false);
             if (plan is not null && schemaResult.Columns.Count != plan.ExpectedColumnCount)
             {
@@ -156,7 +156,7 @@ internal sealed class CliAiCommand(CliConsole console)
 
             // AI Schema Generation
             var filename = Path.GetFileName(path);
-            var (headers, rows) = await ReadSchemaContextAsync(path, effectiveDelimiter, plan is null ? 100 : 1000).ConfigureAwait(false);
+            var (headers, rows) = await ReadSchemaContextAsync(path, effectiveDelimiter, CliFileFormat.EXCEL_MAX_COLUMNS).ConfigureAwait(false);
             var contextProfiler = new DynamicProfiler(headers);
             contextProfiler.ObserveRows(rows.Take(10));
             var contextCard = contextProfiler.GenerateContextCard(filename);

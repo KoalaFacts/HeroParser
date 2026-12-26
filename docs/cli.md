@@ -163,6 +163,8 @@ heroparser convert input.csv output.htb
 heroparser convert fixed.txt output.csv --widths 6,12,4
 ```
 
+CSV/TSV-to-JSONL conversion accepts line breaks inside quoted fields and up to 16,384 columns. A single row can be at most 512 KiB. If a conversion fails, an existing output file is left unchanged.
+
 Options:
 - `-sh, --shape <flat|openai|anthropic>`: Describe target JSON shape for CSV-to-JSONL conversions:
   - `flat`: Standard flat objects (default).
@@ -190,7 +192,7 @@ heroparser schema data.csv
 heroparser schema data.csv --plan data.plan.json
 ```
 
-For UTF-8 and BOM-marked UTF-16 CSV/TSV, schema inference reads at most the first 100 data rows instead of loading the whole file. The generated types are sample-based and do not prove that later rows match. With `--plan`, the sampled header width must match the saved plan; run `validate --plan` separately for full-file structural validation. Plans still require UTF-8 input.
+For UTF-8 and BOM-marked UTF-16 CSV/TSV, schema inference accepts up to 16,384 columns and reads at most the first 100 data rows instead of loading the whole file. The generated types are sample-based and do not prove that later rows match. With `--plan`, the sampled header width must match the saved plan; run `validate --plan` separately for full-file structural validation. Plans still require UTF-8 input.
 
 The streaming commands accept logical rows above the reader's usual 512 KiB default, up to its 128 MiB hard limit. If delimiter detection cannot decide from a truncated 64 KiB sample, pass `--delimiter` explicitly rather than assuming a comma.
 

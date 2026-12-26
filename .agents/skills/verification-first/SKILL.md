@@ -1,11 +1,11 @@
 ---
 name: verification-first
-description: Use before claiming any change works. Write observable done criteria, exercise the real product behaviour the change targets, record evidence, and get an independent verifier's verdict before merging.
+description: Use before claiming any change works. Write observable done criteria, exercise the real product behaviour the change targets, record evidence, and get an independent verdict before merging a risky change.
 ---
 
 # Verification first
 
-A successful build or a green unit run is not proof. A change is done only when the behaviour that motivated it has been observed working in the real product (or the closest real boundary the repo can run), the evidence is written down, and someone who did not write the change agrees.
+A successful build or a green unit run is not proof. A change is done only when the behaviour that motivated it has been observed working in the real product (or the closest real boundary the repo can run), the evidence is written down, and, for the changes section 4 names, someone who did not write the change agrees.
 
 ## 1. Brief before code
 In the PR body, before changing code, write:
@@ -21,7 +21,9 @@ Open `.claude/skills/verify-<repo>/SKILL.md` and find the feature-map rows the c
 Add a "Verification evidence" section to the PR body. For each done criterion: the exact command or steps, the relevant output (trimmed, not paraphrased), counts or measurements, and paths of artefacts (logs, screenshots) kept in the session. List what was not verified and why. No evidence means not done.
 
 ## 4. Independent verdict
-Spawn a fresh verifier agent that did not write the change. Give it only the brief, the diff, the verify skill and repo access. It re-runs the checks itself and returns PASS or FAIL with its own evidence and findings. The author never issues its own verdict. A new commit after a PASS needs a new verdict. Post the verdict as a PR comment.
+Some mistakes are expensive to discover after merging: wrong or lost data, a crossed security boundary, a broken public API, a performance claim, a release. For a change that risks one of these, and for every PR the scheduled task merges on its own, spawn a fresh verifier agent that did not write the change. For any other change, the evidence in section 3 is enough.
+
+Give the verifier only the brief, the diff, the verify skill and repo access. It re-runs the checks itself and returns PASS or FAIL with its own evidence and findings. The author never issues its own verdict. A commit after a PASS that changes behaviour needs a new verdict; one that only touches comments, docs or formatting does not. Post the verdict as a PR comment.
 
 ## 5. Iterate
 FAIL means fix, re-verify, and ask for a new verdict. At most three rounds per item; then shrink the item to the part that passes and split out the rest, or mark it blocked with the evidence.

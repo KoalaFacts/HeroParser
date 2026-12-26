@@ -48,7 +48,7 @@ printf '```csv\nId,Name\n1,"Bob\n' > llm.txt                     # LLM-style tru
 
 ## Feature map
 
-Every row was run once against `main` at the commit in "Last verified" (net10.0 and net11.0 framework-dependent builds; AOT and npm rows as stated).
+"Last verified" says which commit the rows were run against (net10.0 and net11.0 framework-dependent builds; AOT and npm rows as stated) and which rows are newer than that run.
 
 | Feature | Code entry points | How to exercise it for real | Evidence to capture | Neighbours at risk |
 |---|---|---|---|---|
@@ -97,15 +97,8 @@ When `npm/` or `src/HeroParser.Wasm/` change, add the Wasm npm package and brows
 - Fixed-width input needs explicit widths: `heroparser convert fixed.txt out.csv --widths 6,12,4`. Without `--widths` the CLI exits 1 with "Conversion from Fixed-Width requires column widths..."; `--widths` on a non-`.txt` input is rejected. CSV → `.xlsx` is supported.
 - The CLI must not set `UseSystemResourceKeys` (it would print .NET errors as resource keys such as `IO_FileExists_Name`); `CliRuntimeConfigTests` checks the built `HeroParser.Cli.runtimeconfig.json`, but the AOT binary is only checked by running it: `inspect data.csv --save-plan <existing file>` must print `The file '<path>' already exists.`
 - Performance claims need AGENTS.md's same-runner A/B; a local benchmark run proves nothing under ~20%.
-- A green `Run Performance Benchmarks` CI check is not verification: before recommending or merging any PR that triggers benchmarks, read every table in the PR benchmark comment (`Throughput`, `Sep`, `Sep AVX2`, `Streaming`, `PipeReader`, `Fixed-Width PipeReader`, `JSONL PipeReader`) and audit `Mean`, `Allocated`, `Gen0–Gen2`, and any diagnoser anomalies (`-` / `0 B` / truncated bytes).
-
-## Known gaps found while writing this skill
-
-Spot-checked on 2026-12-16 (not a full map re-run):
-
-- Fixed since the original list: `profile` and CSV → fixed-width now decode quoted fields (`Gadget, large` is unquoted in both), and CSV → `.xlsx` conversion succeeds.
-- Fixed-width `.txt` input now converts to CSV/TSV, JSONL, or Excel with explicit `--widths` (the first row supplies column names).
+- A green `Run Performance Benchmarks` CI check is not verification: for any PR that triggers benchmarks, read every table in the PR benchmark comment (`Throughput`, `Sep`, `Sep AVX2`, `Streaming`, `PipeReader`, `Fixed-Width PipeReader`, `JSONL PipeReader`) once it is posted, after the merge if need be, and audit `Mean`, `Allocated`, `Gen0–Gen2`, and any diagnoser anomalies (`-` / `0 B` / truncated bytes).
 
 ## Last verified
 
-2026-11-06, `main` at `2309336`, SDK 11.0.100-rc.3.26522.148 and 10.0.403, linux-x64. (Targeted spot-checks of the Known gaps, fixed-width convert row and browser-demo count: 2026-12-16.)
+2026-11-06, `main` at `2309336`, SDK 11.0.100-rc.3.26522.148 and 10.0.403, linux-x64. The MCP server row was added after that run. Spot-checked on 2026-12-16: quoted fields in `profile` and CSV → fixed-width, CSV → `.xlsx`, the fixed-width convert row and the browser-demo count.

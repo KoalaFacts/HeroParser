@@ -43,7 +43,7 @@ dotnet test --project tests/HeroParser.Console.Tests -c Release --no-build
 
 7. **AOT compatibility tests**:
 ```bash
-dotnet run --project tests/HeroParser.AotTests -c Release
+dotnet run --project tests/HeroParser.AotTests -c Release -f net11.0
 ```
 
 8. **Docs check** (Node 24+):

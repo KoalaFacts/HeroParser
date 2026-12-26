@@ -25,7 +25,7 @@ Flag any reintroduction of an attempt listed in AGENTS.md, "Performance Optimiza
 
 ### General
 - Prefer `ReadOnlySpan<T>` over array copies
-- Verify `ArrayPool` rentals are returned in `finally` blocks
+- Verify every `ArrayPool` rental is returned exactly once: in a `finally` block, or by an owning class whose return is idempotent (`PooledColumnEnds`, `CsvRowBatchCursor`)
 - Check for accidental boxing of value types
 
 ## Output format

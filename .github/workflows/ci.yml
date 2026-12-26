@@ -199,12 +199,13 @@ jobs:
 
     # The released CLI is a native binary and its MCP server depends on an SDK that must survive trimming.
     # Publish it as the release does (IL warnings are errors) and run every MCP tool in the native process.
+    # macOS runs only net10.0, the framework of the released binaries.
     - name: AOT publish CLI
-      if: matrix.os == 'ubuntu-latest' && (matrix.framework == 'net10.0' || matrix.framework == 'net11.0')
-      run: dotnet publish src/HeroParser.Cli --configuration Release --framework ${{ matrix.framework }} --runtime linux-x64 --self-contained --output ${{ runner.temp }}/cli-aot
+      if: (matrix.os == 'ubuntu-latest' && (matrix.framework == 'net10.0' || matrix.framework == 'net11.0')) || (matrix.os == 'macos-latest' && matrix.framework == 'net10.0')
+      run: dotnet publish src/HeroParser.Cli --configuration Release --framework ${{ matrix.framework }} --runtime ${{ matrix.os == 'macos-latest' && 'osx-arm64' || 'linux-x64' }} --self-contained --output ${{ runner.temp }}/cli-aot
 
     - name: Run MCP process tests on the native CLI
-      if: matrix.os == 'ubuntu-latest' && (matrix.framework == 'net10.0' || matrix.framework == 'net11.0')
+      if: (matrix.os == 'ubuntu-latest' && (matrix.framework == 'net10.0' || matrix.framework == 'net11.0')) || (matrix.os == 'macos-latest' && matrix.framework == 'net10.0')
       env:
         HEROPARSER_CLI: ${{ runner.temp }}/cli-aot/HeroParser.Cli
       run: dotnet test --project tests/HeroParser.Tests --configuration Release --framework ${{ matrix.framework }} --timeout 3m -- --filter-class HeroParser.Tests.Cli.Mcp.McpProcessTests

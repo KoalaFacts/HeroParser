@@ -57,13 +57,13 @@ dotnet test --timeout 3m
 dotnet test tests/HeroParser.Generators.Tests --timeout 2m
 
 # Run AOT compatibility tests (uses dotnet run, not dotnet test)
-dotnet run --project tests/HeroParser.AotTests -c Release
+dotnet run --project tests/HeroParser.AotTests -c Release -f net11.0
 
 # Check code formatting
 dotnet format --verify-no-changes
 
-# Run benchmarks
-dotnet run -c Release --project benchmarks/HeroParser.Benchmarks
+# Run benchmarks (these projects are multi-targeted, so `dotnet run` needs a framework)
+dotnet run -c Release -f net10.0 --project benchmarks/HeroParser.Benchmarks
 
 # Check docs (Node 24+): links, anchors, index, named paths, agent instructions
 node .github/scripts/check-docs.ts
@@ -76,7 +76,7 @@ node .github/scripts/check-doc-snippets.ts README.md docs/excel.md   # or no arg
 
 **Test platform**: The test projects run on Microsoft.Testing.Platform rather than VSTest. Practical consequences:
 - `global.json` selects the runner (`"test": { "runner": "Microsoft.Testing.Platform" }`); without it `dotnet test` falls back to VSTest and fails on the .NET 10 SDK. It also sets the build SDK (`sdk.version` = the .NET 11 GA floor `11.0.100`, `rollForward: latestFeature`, `allowPrerelease: false`): CI installs the newest SDK on that channel through `.github/actions/setup-dotnet-build-sdk` (setup-dotnet's `A.B.x` resolution). Change the channel there, not in workflows.
-- Test projects must set `<OutputType>Exe</OutputType>` — MTP test assemblies are executables. `Microsoft.NET.Test.Sdk`, `xunit.runner.visualstudio` and `coverlet.collector` are VSTest-only and are no longer referenced.
+- Test projects must set `<OutputType>Exe</OutputType>` — MTP test assemblies are executables. `Microsoft.NET.Test.Sdk`, `xunit.runner.visualstudio` and `coverlet.collector` are VSTest-only; don't add them.
 - Runner arguments follow `--`: `--filter-trait` (not `--filter`), `--report-trx --report-trx-filename` (not `--logger trx`), `--coverage --coverage-output-format cobertura` (not `--collect "XPlat Code Coverage"`).
 - Each test binary is also directly runnable and accepts xunit's native single-dash options, which is handy for debugging: `./HeroParser.Tests -trait Category=Unit -list traits`.
 
@@ -86,6 +86,10 @@ node .github/scripts/check-doc-snippets.ts README.md docs/excel.md   # or no arg
 - `tests/HeroParser.Tests/xunit.runner.json` enables `diagnosticMessages` and `longRunningTestSeconds` (10s) so stuck tests emit their method names rather than failing silently, while CI passes `--timeout 5m` to MTP and enforces per-job `timeout-minutes` in `.github/workflows/ci.yml`.
 - Async, cancellation, and synchronization tests must bound waits with a finite `TimeSpan` (e.g., `WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)` or linked `CancelAfter`) and annotate the test method with `[Fact(Timeout = 15_000)]`. `tests/HeroParser.Tests/CodeHygieneTests.cs` enforces that `tests/` never contains unbounded `.Wait()` / `.WaitOne()` / `.WaitAsync()` / `.WaitAsync(TestContext.Current.CancellationToken)` calls.
 - When adding async or cancellation tests, run them targeted first (`-- --filter-method "..."`) with a short `--timeout` before running the full suite, and pass `--timeout 3m` locally when running full test suites.
+
+**How much to run locally**: in a session with the owner, run the tests the change touches; CI runs the full suite, and `main` must be fully green before a release. The scheduled task runs the full gate in `advance-heroparser`.
+
+**Merging and CI** (owner, 2026-12-22): fast feedback matters more than waiting. Once the local checks for the change pass, merge without waiting for CI or the benchmark report to finish, then read both and fix what they find. A check that has already failed is dealt with before merging. Before a release, every CI check on the release commit must have run and passed.
 
 **CI notes**: CI builds in `Release` configuration across a matrix of 3 OSes (ubuntu, windows, macos) and 4 frameworks (net8.0, net9.0, net10.0, net11.0). Code coverage and benchmarks stay on ubuntu/net10.0 (the LTS target); native AOT publish runs on ubuntu for net10.0 and net11.0 (STS).
 
@@ -132,8 +136,7 @@ User documentation is `README.md` (the docs index) and the pages under `docs/`. 
 - Keep test files focused by feature/scenario rather than appending unrelated regression tests to a single catch-all test file
 
 ### Never Suppress Warnings to Bypass Issues
-- **NEVER use `#pragma warning disable` to suppress warnings that indicate real issues**
-- Fix the underlying problem instead of hiding it
+- When a warning points at a real issue, fix the cause; don't silence it with `#pragma warning disable`
 - Acceptable suppressions are only for:
   - False positives with clear justification comments
   - Intentional API design decisions (e.g., `IDE0060` for API compatibility where parameter is intentionally unused)
@@ -197,7 +200,7 @@ HeroParser uses concern-separated attributes instead of format-specific ones:
 - **`[Parse(Format)]`** — read-side type conversion (e.g., date format)
 - **`[Validate(NotNull, NotEmpty, MaxLength, MinLength, RangeMin, RangeMax, Pattern)]`** — bidirectional validation
 - **`[Format(WriteFormat, ExcludeIfAllEmpty)]`** — write-side formatting
-- **`[GenerateBinder]`** — triggers source generator for the class (replaces `[CsvGenerateBinder]` and `[FixedWidthGenerateBinder]`)
+- **`[GenerateBinder]`** — triggers source generator for the class
 
 Convention-based mapping: unmarked properties default to `TabularMap(Name = propertyName)` for CSV/Excel. FixedWidth requires explicit `[PositionalMap]`.
 
@@ -226,7 +229,7 @@ Input (UTF-8 bytes) → BOM detection → Row Scanner (SIMD) → Column Extracti
 ```
 Records → PropertyAccessor (compiled expression trees) → CsvStreamWriter (buffered) → TextWriter
                                                               │
-                                                         Quote analysis (SIMD AVX2/SSE2)
+                                                         Quote analysis (SIMD AVX-512/AVX2/SSE2)
 ```
 
 ### Key Abstractions
@@ -241,21 +244,21 @@ Records → PropertyAccessor (compiled expression trees) → CsvStreamWriter (bu
 ### How to measure
 
 - **Only the same-runner A/B counts.** The PR benchmark job builds the PR base in a worktree and runs base and head back to back across all comparison groups (`Sep`, `Sep AVX2`, `Streaming`, `PipeReader`, `Fixed-Width PipeReader`, and `JSONL PipeReader`), posting each pair plus `Throughput` in the PR benchmark comment. GitHub-hosted runners land on different CPUs from run to run (EPYC 7763 Zen 3 without AVX-512, EPYC 9V74 Zen 4, Xeon 6973P-C all seen within a week), so numbers from different runs, from the published docs, or from a laptop are not comparable. Unchanged controls (such as Sep's own number or `ParseFromByteSpan`) should agree within a few percent between base and head; if not, the runner was unstable and the run should be repeated.
-- **Read the full PR benchmark report before recommending or merging any PR.** A green `Run Performance Benchmarks` check only means the job did not crash — it never proves there is no regression. Whenever a PR triggers the benchmark workflow (`src/`, `benchmarks/`, build props), inspect **every table** in the PR benchmark comment (`Throughput`, `Sep`, `Sep AVX2`, `Streaming`, `PipeReader`, `Fixed-Width PipeReader`, `JSONL PipeReader`) before calling the PR merge-ready:
+- **Read the full PR benchmark report, after the merge if it isn't ready before.** A green `Run Performance Benchmarks` check only means the job did not crash — it never proves there is no regression. Merging doesn't wait for the report (see "Merging and CI" under Testing), but a PR that claims a speedup states no numbers until its report shows them. Whenever a PR triggers the benchmark workflow (`src/`, `benchmarks/`, build props), inspect **every table** in the PR benchmark comment (`Throughput`, `Sep`, `Sep AVX2`, `Streaming`, `PipeReader`, `Fixed-Width PipeReader`, `JSONL PipeReader`), and finish this before a release:
   1. Check **latency (`Mean` / `Ratio`)** regressions against base on the same runner.
   2. Check **`Allocated` bytes** on every row — treat even small fixed allocation increases (e.g., `+8 B` / `+32 B` on low-allocation span/streaming/pipe readers) or large per-row allocation spikes as findings to investigate.
   3. Check **GC generations (`Gen0` / `Gen1` / `Gen2`) and diagnoser anomalies** — unexpected `Gen1`/`Gen2` spikes, `-` / `0 B` on allocating methods, or wildly truncated `Allocated` numbers are signals of allocation pressure or `MemoryDiagnoser` corruption and must be investigated rather than ignored.
-  4. Fix any real regression or explicitly explain and document accepted trade-offs in the PR before merging.
+  4. Fix any real regression or explicitly explain and document accepted trade-offs in the PR, in a follow-up PR if this one is already merged.
 - Local laptop runs are too noisy for effects under ~20%: Sep drifted 25% between consecutive local runs while the same-runner job resolved a 3% change. The same-runner A/B caught a 14% regression that three local trials had read as an improvement.
 - Cheap way to test a per-row hypothesis: sweep the row/column split at constant cell count (50000x5, 10000x25, 2500x100). If the ratio to Sep tracks row count, the cost is per-row, not per-byte.
 
 ### What Works
 
-The timings and percentages in these implementation notes describe historical experiments, not current API guarantees. Some used the legacy count-only fixture described below, whose library options differed; they do not establish a fair current library ranking or a baseline for the corrected fixture.
+The timings and percentages in these implementation notes describe historical experiments, not current API guarantees. Some used the legacy count-only fixture described in [docs/benchmarks.md](docs/benchmarks.md), whose library options differed; they do not establish a fair current library ranking or a baseline for the corrected fixture.
 
 - **Scan-ahead row batches** (`CsvRowBatchScanner`): one SIMD pass fills a pooled `ends` buffer with many rows' column ends (ends-only encoding, absolute offsets, a sentinel per row) and `MoveNext` only advances an index. Per-row entry into the parser was ~58 ns against Sep's ~15 ns and was the entire gap at 5-25 columns.
 - **Inline "quotes but no line ending" chunk path**: most chunks in a quoted row have quotes and no newline. Handling them in the dispatch (CLMUL mask, filter, bare append, flip parity) instead of calling the state machine is what made the quoted cases win. A non-inlined call per chunk cancels per-row savings.
-- **UTF-16 pack-and-saturate**: pack two `short` vectors into one byte vector with `PackUnsignedSaturate` plus a lane permute, then reuse the byte dispatch. Halves compares per element; loads are identical either way. (An older note said this was abandoned for memory traffic; the same-runner A/B showed -20% unquoted, -15% quoted.) Requires ASCII specials so saturated chars (0xFF / 0x00) can never alias them.
+- **UTF-16 pack-and-saturate**: pack two `short` vectors into one byte vector with `PackUnsignedSaturate` plus a lane permute, then reuse the byte dispatch. Halves compares per element; loads are identical either way. (Same-runner A/B: -20% unquoted, -15% quoted.) Requires ASCII specials so saturated chars (0xFF / 0x00) can never alias them.
 - **64-element chunks on AVX2 for the quoted path** (`Avx2PairLanes`): two 256-bit vectors per chunk halve the per-chunk cost (mask extraction, dispatch, CLMUL) where chunks are dispatched one at a time. Same runner: quoted -13% UTF-16 / -10% UTF-8 on EPYC 7763 (native AVX2), -12% / -13% on EPYC 9V74 with AVX-512 disabled; unquoted unchanged. Selected per quote policy in `Scan`; see "What Doesn't Work" for why the unquoted block keeps single vectors.
 - **Vector tail scan**: the elements that do not fill a chunk are copied into a zero-padded stack buffer and scanned with the same compares as a full chunk; zero never equals a special, and the UTF-16 pack turns padding into 0x00.
 - **Bare delimiter loops on true locals, count by value**: `Unsafe.Add(ref endsBase, endsCount++) = base + bit` with the count passed *by value* into the inlined append and returned, never by `ref`. An address-taken local is kept in memory by the JIT even after inlining: the Zen 3 profile showed twelve instructions per delimiter with a stack reload, increment, store and bounds check, a memory-carried dependency that Zen 3 pays store-forwarding latency for on every delimiter while Zen 4 and the Xeons hide it. Passing the count by value made the loop register-only: Zen 3 unquoted -18% UTF-8, -12% UTF-16 (same instance, interleaved), from 1.10-1.16x Sep to 0.90-1.01x. The per-chunk reserve makes the unchecked write safe.
@@ -277,7 +280,7 @@ Attempted optimizations that caused regressions, all caught by the same-runner A
 
 3. **Batch validation with PopCount** per vector adds overhead over one check per block; the per-delimiter check in `AppendColumn` is already well optimized by the JIT.
 
-4. **Unsafe.Add for columnEnds writes**: the JIT already eliminates bounds checks it can prove.
+4. **`Unsafe.Add` for the `columnEnds` writes in `CsvRowParser.AppendColumn`**: no gain there, because the JIT already eliminates bounds checks it can prove. The scanner's `AppendDelimiters` loop is the exception and uses it on purpose (see "count by value" above).
 
 5. **Hoisting maxFieldLength checks** into a boolean costs more than the nullable check.
 
@@ -289,16 +292,7 @@ Attempted optimizations that caused regressions, all caught by the same-runner A
 
 **Key insight**: the .NET JIT is very good at simple, idiomatic code. Structure (what runs per row vs per chunk vs per byte, what stays inline) moves the numbers; micro-tricks mostly don't.
 
-### Historical Benchmark Reference (Sep 0.17.1)
-
-The [2026-10-23 CI report, Base `cba2bcd`](https://github.com/KoalaFacts/HeroParser/pull/156#issuecomment-6355972696) measured the legacy 10,000-row × 25-column count-only fixture on AMD EPYC 7763 (AVX2), Ubuntu 24.04.5, .NET 10.0.13 / SDK 10.0.402, BenchmarkDotNet 0.15.8:
-
-| Input | Unquoted mean | Quoted mean | Allocated per operation |
-|---|---:|---:|---:|
-| HeroParser UTF-8 | 588.9 µs | 746.9 µs | 176 B |
-| HeroParser UTF-16 | 666.0 µs | 853.0 µs | 176 B |
-
-Input generation and encoding occurred outside timing; the methods summed column counts without decoding every field, typed materialization, or I/O. Header defaults and unquoted quote-policy settings differed between libraries. These are historical observations, not a fair ranking or a fixed allocation promise. The corrected fixture requires a new baseline; it cannot establish a parser improvement by comparison with this table. Full scope, competitor data, and run commands are in [docs/benchmarks.md](docs/benchmarks.md).
+### Input representation
 
 UTF-8 and UTF-16 span APIs are both supported directly; UTF-16 is not deprecated. Prefer the representation already available to avoid an unnecessary encoding conversion. Typed binding, string decoding, streaming, and cold pool growth have separate allocation profiles.
 
@@ -335,9 +329,9 @@ dotnet publish src/HeroParser.Wasm/HeroParser.Wasm.csproj -c Release
 #### Compile Browser Playground Demo
 Builds the client application bundle using Vite+ and Vue 3.6 Vapor:
 ```bash
-# From workspace root
+# From the repository root
 npm install --prefix npm --legacy-peer-deps
-npm run build --workspace=browser-demo --legacy-peer-deps
+npm run build --prefix npm --workspace=browser-demo --legacy-peer-deps
 ```
 
 #### Version Synchronization
@@ -353,7 +347,7 @@ npm run sync-version --prefix npm
 
 | Skill | Use it |
 |---|---|
-| `verification-first` | Before claiming any change works: done criteria, real behaviour, evidence, independent verdict |
+| `verification-first` | Before claiming any change works: done criteria, real behaviour, evidence, and an independent verdict for risky changes |
 | `verify-heroparser` | How to exercise the CLI, the AOT binary, the Wasm package and the browser demo, and the local gate |
 | `check-ci-ready` | Run the CI-equivalent checks locally before pushing (invoked by name) |
 | `run-benchmarks` | Run the benchmark suite locally and judge it with "How to measure" above (invoked by name) |
@@ -368,10 +362,10 @@ Goal: keep `.NET` / `npm` dependencies current, preserve v3.x compatibility and 
 
 | Id | Item | Why it matters | Status | Evidence |
 |---|---|---|---|---|
-| M1 | Merging maintenance PRs | Nothing lands until a PR is merged | ongoing (`current_user_can_bypass: always` on `main` ruleset; merge when all checks and review gates pass) | [#169 comment](https://github.com/KoalaFacts/HeroParser/pull/169#issuecomment-6665774085) |
+| M1 | Merging maintenance PRs | Nothing lands until a PR is merged | ongoing (`current_user_can_bypass: always` on `main` ruleset; merge when the review gates pass and no check has failed; don't wait for running checks, see "Merging and CI") | [#169 comment](https://github.com/KoalaFacts/HeroParser/pull/169#issuecomment-6665774085) |
 | H1–H2 / L1–L4 | .NET 11 GA readiness (`net11.0`, SDK `11.0.100`), `check-docs.ts`, `check-doc-snippets.ts`, browser demo `wasm-tools-net10` CI, and `csv-pipe-history.yml` PR-trigger retirement | Baseline build, docs, and CI reliability across all 4 TFMs | done (`v2.9.0`, `#167`–`#194`) | Release build + tests across `net8.0`–`net11.0`, `check-docs.ts`, `check-doc-snippets.ts` |
 | L5 | `AnalysisLevel=latest-all` sweep plus culture, quoting, resource-key, handle-leak, and validation hardening (`L5a`–`L5p`, `C1`–`C2`, `E1`, `W1`) | Prevent analyzer obsoletions and locale/quoting regressions | done (`v2.9.0`–`v2.10.0`, `#171`–`#216`) | 0 SYSLIB/CS obsoletions. Intentionally kept diagnostics: `CA1305` on non-negative counts/indices (`XlsxWriter`, `CsvValidator`); `CA1307` on `char` overloads of `IndexOf`/`Contains`/`StartsWith`; `CA1849` `Utf8JsonWriter.Flush()` in `JsonlStreamWriter` (in-memory `ArrayBufferWriter`); `CA1065` on row indexers and `CsvColumn.ToString`; `CA2000`/`CA2213` false positives (`CreateDataReader`, `PooledColumnEnds`); Generators `CA1310`/`CA1305` |
 | R1–R2 | `v2.10.0` (ARM64/Vector128 SIMD, O(1) `PipeReader`, compression, extended types) and `v3.0.0` (cross-format API unification, `TabularMap`, AOT JSONL, generator/exporter decomposition, GitHub Release auto-publish including npm OIDC) | Core v2.10–v3.0 runtime, architecture, and release pipeline | released (`v2.10.0` `#227`; `v3.0.0` `#229`–`#259`) | Released on GitHub Releases, NuGet, npm (`heroparser@3.0.0`), Homebrew, Scoop, and WinGet |
-| R3 | `v3.1.0` preparation: pipe reader and streaming performance, CLI CSV → JSONL fixes, the `heroparser mcp` command (read-only tools plus format conversion that writes new files), then the release PR | Next release | in progress (performance and fixes merged: `#275`–`#294`, `#301`–`#303`, `#305`; `mcp` command and release PR to do, in sessions the owner started) | Owner scope decision 2026-12-24; the owner starts Create Release |
+| R3 | `v3.1.0` preparation: pipe reader and streaming performance, CLI CSV → JSONL fixes, the `heroparser mcp` command (read-only tools plus format conversion that writes new files), then the release PR | Next release | in progress (merged: performance and fixes `#275`–`#294`, `#301`–`#303`, `#305`; `mcp` command `#307`, faster pipe reader and stream reads `#308`, multi-schema comment fix `#309`. To do, in sessions the owner started: the CSV → JSONL conversion limits fix, then the release PR) | Owner scope decision 2026-12-24; the owner starts Create Release |
 | L6 | Dependency upkeep (NuGet, npm) | Security and currency | ongoing | Held back: `Microsoft.CodeAnalysis.CSharp` `5.9.0` (consumer compiler floor: SDK 10.0.403 has compiler 5.9, SDKs 11.0.100 and 11.0.101 have 5.12, and a newer reference makes the compiler skip the generator with CS9057; revisit when a released SDK ships 5.13); `System.IO.Pipelines` `10.0.16` on `net8.0`–`net10.0` (11.0.1 on `net11.0`; 11.x ships no net8/net9 assets, and on `net10.0` it would add a package dependency that replaces the shared framework's copy); `System.Text.Json` (tests and benchmarks only) `10.0.16` on `net8.0`–`net10.0` (11.0.1 on `net11.0`; `net10.0` tests use the version in its shared framework, and the `netstandard2.0` build that `net8.0`/`net9.0` would get lacks `DateOnly`/`TimeOnly` support); `Microsoft.SourceLink.GitHub` `10.0.405` (`11.0.101` pulls `System.IO.Hashing 11.0.1`, which warns on `net8.0`/`net9.0`); `onnxruntime-web` `1.20.1` (override + postinstall patches; with `1.31.1` the demo builds and passes the smoke test, but neither patch applies and the smoke test does not cover the AI feature); `TypeScript ~6.0.3` until `vue-tsc` supports `7` (`3.4.4` still cannot load TS 7: `ERR_PACKAGE_PATH_NOT_EXPORTED` for `./lib/tsc`); `BenchmarkDotNet` `0.16.0-preview.2` until stable `0.16.x` ships; `Spectre.Console` `0.57.2` (only `0.57.3-alpha` is newer) |
 | L7 | Docs accuracy audit (README, `docs/*.md`, npm README, `.github/workflows/README.md`) | Docs match the code | ongoing | Synced through `v3.0.0` (`#243`, `#257`, `#259`); keep aligned on code/workflow changes |

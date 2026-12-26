@@ -6,7 +6,7 @@ ledger: AGENTS.md#maintenance-ledger
 
 # Advance HeroParser
 
-This skill is the repo-specific half of the "HeroParser 推进计划" scheduled task; the run loop is `agent-harness/skills/autonomous-dev`. It was created from the owner's former seed `agent-harness/projects/heroparser.md`, which is retired (owner, 2026-11-25): every owner rule it held is in this file, and the scheduled task's prompt and this file are the project rules. It never relaxes the hard limits in the scheduled task's prompt.
+This skill is the repo-specific half of the "HeroParser 推进计划" scheduled task; the run loop is `agent-harness/skills/autonomous-dev`. The scheduled task's prompt and this file are the project rules. This file never relaxes the hard limits in the scheduled task's prompt.
 
 ## Goal and metric
 - HeroParser: a .NET CSV / Fixed-Width / Excel / JSONL / HTB parser library with a source generator, a console engine, a CLI, a WebAssembly npm package and a browser demo.
@@ -24,7 +24,7 @@ This skill is the repo-specific half of the "HeroParser 推进计划" scheduled 
 In order; warnings are errors.
 1. `dotnet restore HeroParser.slnx --force-evaluate`
 2. `dotnet build HeroParser.slnx -c Release`
-3. `dotnet format whitespace --verify-no-changes HeroParser.slnx`
+3. `dotnet format --verify-no-changes HeroParser.slnx` (what CI runs; `format whitespace` alone misses analyzer fixes)
 4. HeroParser.Tests, HeroParser.Generators.Tests and HeroParser.Console.Tests on net10.0 and net11.0: `dotnet test --project <proj> -c Release -f <tfm>`
 5. AotTests: `dotnet run` on net11.0, plus `dotnet publish -f net11.0 -r linux-x64` and run the native binary; no IL/trim warnings.
 6. When `npm/` or `src/HeroParser.Wasm/` changed: Wasm publish, `npm ci --prefix npm --legacy-peer-deps`, demo build, `vue-tsc -b`, `vp fmt --check`, `node npm/tests/test-wasm.js`, and a Playwright smoke test of the demo under `/HeroParser/demo/`.
@@ -36,7 +36,7 @@ The "Maintenance ledger" section of AGENTS.md (no separate ledger file exists; d
 ## Work order
 Done and kept only as ledger history: **L1**-**L4** (.NET 11 GA readiness, docs example compile, history job retirement), the **L5** analyzer sweep, and the `v2.10.0` and `v3.0.0` releases (**R1**-**R2**). Do not reopen them; a new analyzer finding is a new `fix/` PR. C# examples in README.md and docs/*.md must keep compiling; never delete an example to pass.
 
-- **R3** `3.1.0` preparation, in this order, one PR at a time: the `heroparser mcp` command within the scope above (tests first, documented in `docs/cli.md`, exercised for real as `verify-heroparser` describes), then the release PR (version, release notes, docs). Both are being done in sessions the owner started, so a scheduled run does not begin either one or open a competing PR; it works on L6 or L7 unless the owner hands R3 over. The release notes must state which .NET SDKs were tested with `[GenerateBinder]` (10.0.403 and 11.0.100 work, 10.0.116 does not). CI on `main` must be fully green before the release, with every macOS job actually run rather than cancelled. The owner starts Create Release; afterwards check that the published packages install.
+- **R3** `3.1.0` preparation, in this order, one PR at a time: the CSV → JSONL conversion limits fix, then the release PR (version, release notes, docs). The `heroparser mcp` command (`#307`) and the faster pipe reader and stream reads (`#308`) are merged. Both remaining items are being done in sessions the owner started, so a scheduled run does not begin either one or open a competing PR; it works on L6 or L7 unless the owner hands R3 over. The release notes must state which .NET SDKs were tested with `[GenerateBinder]` (10.0.403 and 11.0.100 work, 10.0.116 does not). CI on `main` must be fully green before the release, with every macOS job actually run rather than cancelled. The owner starts Create Release; afterwards check that the published packages install.
 - **L6** Dependency upkeep between PRs: `dotnet list HeroParser.slnx package --outdated` (also `--include-prerelease`) and `npm outdated --workspaces --include-workspace-root` in `npm/`. Port breaking majors in `deps/` PRs preserving behaviour; shipped packages' runtime dependencies stay stable. The versions held back, each with its reason, are in the ledger's L6 row; check the reason still holds before raising one.
 - **L7** Docs accuracy audit (README.md, docs/*.md, the npm package README, browser demo text, AGENTS.md, `.github/workflows/README.md` against the code), one area per PR. The demo must keep working under `/HeroParser/demo/`.
 - When the list is exhausted: the most valuable correctness, safety or ease-of-use gap, with the reason in the PR.

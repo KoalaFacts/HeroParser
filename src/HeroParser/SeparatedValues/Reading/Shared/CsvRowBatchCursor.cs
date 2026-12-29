@@ -192,9 +192,6 @@ internal sealed class CsvRowBatchCursor : IDisposable
         // Scan-ahead excludes escape characters, so without quotes every field is its own value.
         plainRows = !sawQuote;
         rowFlags = (plainRows ? CsvRow<T>.IS_PLAIN : 0) | (options.TrimFields ? CsvRow<T>.TRIM_FIELDS : 0);
-        QuoteInPlainRows = plainRows ? -1 : options.Quote;
-        // Text that can be part of a number or a date must not be a quote as well.
-        HasPlainRows = !options.TrimFields && (plainRows || options.Quote is '"' or '\'');
         index = 0;
         rowFlagged = errorRowStart >= 0;
         return rowCount;
@@ -281,32 +278,35 @@ internal sealed class CsvRowBatchCursor : IDisposable
             trackLineNumbers ? sourceLines![r] : rowNumber, rowStart, options, flags);
     }
 
-    /// <summary>Whether no field of the batch needs trimming, and its quotes are the only thing to decode.</summary>
-    internal bool HasPlainRows { get; private set; }
-
-    /// <summary>The quote character when a row of the batch holds it, otherwise a negative number.</summary>
-    internal int QuoteInPlainRows { get; private set; }
-
     /// <summary>
-    /// The fields of row <paramref name="r"/> of a batch with <see cref="HasPlainRows"/> that was taken with
-    /// <see cref="TakeAll"/>, or <see langword="false"/> for a row too near the start. <paramref name="buffer"/> is the
-    /// start of the UTF-8 buffer passed to <see cref="Advance{T}"/>.
+    /// The rows of a batch taken with <see cref="TakeAll"/> as plain fields. <paramref name="buffer"/> is the start of the
+    /// UTF-8 buffer passed to <see cref="Advance{T}"/>. Rows before <paramref name="first"/> can't be read that way: they
+    /// are too near the start of the buffer, or the batch needs trimming.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal bool TryGetPlainFields(ref byte buffer, int r, out CsvPlainFields fields, out int columnCount)
+    internal CsvPlainRows GetPlainRows(ref byte buffer, int count, out int first)
     {
-        int[]? e = ends;
-        if (e is null)
-            ThrowDisposed();
+        first = int.MaxValue;
+        // Text that can be part of a number or a date must not be a quote as well.
+        if (options.TrimFields || !(plainRows || options.Quote is '"' or '\''))
+            return default;
 
-        Debug.Assert((uint)r < (uint)rowCount);
-        ref int starts = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(rowStarts!), (nint)(uint)r);
-        int endsStart = starts;
-        columnCount = Unsafe.Add(ref starts, 1) - endsStart - 1;
-        ref int rowEnds = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(e), (nint)(uint)endsStart);
-        fields = new CsvPlainFields(ref Unsafe.Add(ref buffer, (nint)(uint)WindowBase), ref rowEnds);
-        return WindowBase + rowEnds + 1 >= PlainDigits.LOOK_BEHIND;
+        int[] rows = rowStarts!;
+        int[] rowEnds = ends!;
+        for (int r = 0; r < count; r++)
+        {
+            if (WindowBase + rowEnds[rows[r]] + 1 < PlainDigits.LOOK_BEHIND)
+                continue;
+            first = r;
+            break;
+        }
+
+        return new CsvPlainRows(
+            ref Unsafe.Add(ref buffer, WindowBase), ref MemoryMarshal.GetArrayDataReference(rows),
+            ref MemoryMarshal.GetArrayDataReference(rowEnds), plainRows ? -1 : options.Quote);
     }
+
+    /// <summary>Whether the arrays went back to the pool.</summary>
+    internal bool IsDisposed => ends is null;
 
     /// <summary>Returns the pooled arrays; safe to call more than once.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]

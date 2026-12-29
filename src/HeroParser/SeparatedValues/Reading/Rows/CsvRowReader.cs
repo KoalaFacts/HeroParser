@@ -37,6 +37,8 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     private int rowCount; // rows before the current batch, or all rows so far on the per-row path
     private int batchRow = -1; // current row's index in the batch; -1 when Current's own field holds the row
     private int batchRowCount;
+    private int firstPlainRow = int.MaxValue; // the first row of the batch that plainRows can give; the later ones can be given too
+    private CsvPlainRows plainRows;
     private bool rowsOverLimit; // the batch holds more rows than MaxRowCount allows
     private int sourceLineNumber; // Track source line number (1-based), only when TrackSourceLineNumbers enabled
 
@@ -122,10 +124,11 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal readonly bool TryGetPlainFields(out CsvPlainFields fields, out int columnCount, out int quote)
     {
-        if (batchRow >= 0 && cursor!.HasPlainRows)
+        if (batchRow >= firstPlainRow && !cursor!.IsDisposed)
         {
-            quote = cursor.QuoteInPlainRows;
-            return cursor.TryGetPlainFields(ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(data)), batchRow, out fields, out columnCount);
+            fields = plainRows.GetFields(batchRow, out columnCount);
+            quote = plainRows.Quote;
+            return true;
         }
 
         fields = default;
@@ -171,6 +174,7 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
         rowCount += batchRowCount;
         batchRow = -1;
         batchRowCount = 0;
+        firstPlainRow = int.MaxValue;
         while (true)
         {
             switch (cursor.Advance(data, ref position, data.Length, endOfStream: true, ref sourceLineNumber))
@@ -193,6 +197,8 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
                     rowsOverLimit = rows > allowed;
                     batchRowCount = Math.Min(rows, allowed);
                     batchRow = 0;
+                    if (typeof(T) == typeof(byte))
+                        plainRows = cursor.GetPlainRows(ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(data)), rows, out firstPlainRow);
                     return true;
 
                 case CsvBatchStep.EndOfInput:

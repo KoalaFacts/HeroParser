@@ -47,6 +47,18 @@ internal readonly ref partial struct Utf8SpanParser
         int last = length - Vector128<byte>.Count;
         int count = 0;
         int position = 0;
+        if (Vector256.IsHardwareAccelerated)
+        {
+            for (; position <= length - Vector256<byte>.Count; position += Vector256<byte>.Count)
+            {
+                var chunk = Vector256.LoadUnsafe(ref source, (nuint)position).AsSByte();
+                count += BitOperations.PopCount(Vector256.GreaterThan(chunk, Vector256.Create(LAST_CONTINUATION)).ExtractMostSignificantBits());
+            }
+
+            if (position == length)
+                return count;
+        }
+
         for (; position < last; position += Vector128<byte>.Count)
             count += BitOperations.PopCount(FindLeadBytes(ref source, position));
         return count + BitOperations.PopCount(FindLeadBytes(ref source, last) >> (position - last));
@@ -76,7 +88,16 @@ internal readonly ref partial struct Utf8SpanParser
             {
                 // Store a whole chunk, of which the characters count up to the first one that isn't ASCII.
                 int ascii;
-                if (length - position >= Vector128<byte>.Count && total - count >= Vector128<byte>.Count)
+                if (Vector256.IsHardwareAccelerated && length - position >= Vector256<byte>.Count && total - count >= Vector256<byte>.Count)
+                {
+                    var chunk = Vector256.LoadUnsafe(ref source, (nuint)position);
+                    var (low, high) = Vector256.Widen(chunk);
+                    low.StoreUnsafe(ref target, (nuint)count);
+                    high.StoreUnsafe(ref target, (nuint)(count + Vector256<ushort>.Count));
+                    uint others = chunk.ExtractMostSignificantBits();
+                    ascii = others == 0 ? Vector256<byte>.Count : BitOperations.TrailingZeroCount(others);
+                }
+                else if (length - position >= Vector128<byte>.Count && total - count >= Vector128<byte>.Count)
                 {
                     var chunk = Vector128.LoadUnsafe(ref source, (nuint)position);
                     var (low, high) = Vector128.Widen(chunk);

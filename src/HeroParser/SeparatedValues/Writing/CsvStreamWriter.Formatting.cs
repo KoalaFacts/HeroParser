@@ -163,11 +163,16 @@ public sealed partial class CsvStreamWriter
     /// </summary>
     private void WriteSpanFormattableDirectly<T>(T value, string? format) where T : ISpanFormattable
     {
-        if (buffer.Length - bufferPosition < MAX_STACK_ALLOC_SIZE)
-            FlushBuffer();
+        EnsureCapacity(MAX_STACK_ALLOC_SIZE);
 
         Span<char> destination = buffer.AsSpan(bufferPosition);
-        if (!valueFormatter.TryFormat(value, format, destination, out int charsWritten))
+        if (writesPlainNumbers && valueFormatter.TryFormatPlain(value, format, destination, out int charsWritten))
+        {
+            bufferPosition += charsWritten;
+            return;
+        }
+
+        if (!valueFormatter.TryFormat(value, format, destination, out charsWritten))
         {
             WriteFieldValue(value.ToString(format, culture).AsSpan());
             return;
@@ -219,15 +224,22 @@ public sealed partial class CsvStreamWriter
     private void EnsureCapacity(int required)
     {
         if (bufferPosition + required > buffer.Length)
-        {
-            FlushBuffer();
+            MakeRoom(required);
+    }
 
-            // If still not enough capacity after flush, grow the buffer
-            if (required > buffer.Length)
-            {
-                GrowBuffer(required);
-            }
+    private void MakeRoom(int required)
+    {
+        if (borrowsBuffer || writesRecord)
+        {
+            GrowBufferKeepingContent(required);
+            return;
         }
+
+        FlushBuffer();
+
+        // If still not enough capacity after flush, grow the buffer
+        if (required > buffer.Length)
+            GrowBuffer(required);
     }
 
     private void FlushBuffer()

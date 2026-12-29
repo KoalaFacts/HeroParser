@@ -76,18 +76,15 @@ internal readonly partial struct CsvRowBatchScanner
                 ctx.InQuotes = !ctx.InQuotes;
         }
 
-        ulong events = dm | lem;
-        while (events != 0)
+        while (lem != 0)
         {
-            int bit = BitOperations.TrailingZeroCount(events);
-            events &= events - 1;
+            int bit = BitOperations.TrailingZeroCount(lem);
+            lem &= lem - 1;
             int pos = chunkBase + bit;
 
-            if (((lem >> bit) & 1) == 0)
-            {
-                Unsafe.Add(ref endsBase, endsCount++) = pos;
-                continue;
-            }
+            ulong before = dm & ((1ul << bit) - 1);
+            dm ^= before;
+            endsCount = AppendDelimiters(before, MAX_CHUNK, chunkBase, ref endsBase, endsCount);
 
             if (typeof(TTrack) == typeof(TrackLineNumbers) && quotedNewlines != 0)
             {
@@ -108,11 +105,13 @@ internal readonly partial struct CsvRowBatchScanner
             if (ctx.RowStart == pos + 2)
             {
                 if (bit + 1 < chunkSize)
-                    events &= ~(1ul << (bit + 1));
+                    lem &= ~(1ul << (bit + 1));
                 else
                     ctx.SkipLeadingLf = true;
             }
         }
+
+        endsCount = AppendDelimiters(dm, MAX_CHUNK, chunkBase, ref endsBase, endsCount);
 
         // In-quote line endings after the last row close belong to the row still open.
         if (typeof(TTrack) == typeof(TrackLineNumbers))

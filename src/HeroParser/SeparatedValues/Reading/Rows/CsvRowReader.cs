@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Shared;
@@ -32,7 +33,10 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     private readonly bool trackLineNumbers;
     private readonly bool enableQuotedFields;
     private int position;
-    private int rowCount;
+    private int rowCount; // rows before the current batch, or all rows so far on the per-row path
+    private int batchRow = -1; // current row's index in the batch; -1 when Current's own field holds the row
+    private int batchRowCount;
+    private bool rowsOverLimit; // the batch holds more rows than MaxRowCount allows
     private int sourceLineNumber; // Track source line number (1-based), only when TrackSourceLineNumbers enabled
 
     // Shared scan-ahead cursor (null when the per-row path is in use).
@@ -62,6 +66,8 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     {
     }
 
+    // Setup stays out of the caller: inlined, it used up the JIT's inlining budget for the caller's row loop.
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private CsvRowReader(ReadOnlySpan<T> data, CsvReadOptions options, int batchEndsCapacity, bool allowBatchScan, byte[]? ownedBuffer)
     {
         this.data = data;
@@ -90,7 +96,14 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
 
     /// <summary>Gets the current row.</summary>
     /// <remarks>The value is only valid after <see cref="MoveNext"/> returns <see langword="true"/>.</remarks>
-    public CsvRow<T> Current { get; private set; }
+    public CsvRow<T> Current
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        readonly get => batchRow >= 0
+            ? cursor!.CreateRowAt(data, batchRow, rowCount + batchRow + 1)
+            : field;
+        private set;
+    }
 
     internal readonly int RemainingInputLength => data.Length - position;
 
@@ -106,28 +119,32 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool MoveNext()
     {
-        return cursor is not null ? MoveNextBatched(cursor) : MoveNextPerRow();
+        // Per-row hot path: step to an already scanned row; Current builds it on demand.
+        int next = batchRow + 1;
+        if (next < batchRowCount)
+        {
+            batchRow = next;
+            return true;
+        }
+
+        return MoveNextSlow();
     }
 
-    private bool MoveNextBatched(CsvRowBatchCursor batchCursor)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool MoveNextSlow()
     {
+        if (cursor is null)
+            return MoveNextPerRow();
+
+        if (rowsOverLimit)
+            ThrowTooManyRows();
+
+        rowCount += batchRowCount;
+        batchRow = -1;
+        batchRowCount = 0;
         while (true)
         {
-            // Per-row hot path: hand out an already scanned row without entering the protocol.
-            if (batchCursor.TryTake(out var row))
-            {
-                rowCount++;
-                Current = batchCursor.CreateRow(data, row, rowCount, rowCount);
-                if (rowCount > options.MaxRowCount)
-                {
-                    throw new CsvException(
-                        CsvErrorCode.TooManyRows,
-                        $"CSV exceeds maximum row limit of {options.MaxRowCount}");
-                }
-                return true;
-            }
-
-            switch (batchCursor.Advance(data, ref position, data.Length, endOfStream: true, ref sourceLineNumber))
+            switch (cursor.Advance(data, ref position, data.Length, endOfStream: true, ref sourceLineNumber))
             {
                 case CsvBatchStep.ParsePerRow:
                     // A flagged row (the per-row parser reproduces its exception) or the final row
@@ -135,7 +152,19 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
                     return MoveNextPerRow();
 
                 case CsvBatchStep.Continue:
-                    continue;
+                    int rows = cursor.TakeAll();
+                    if (rows == 0)
+                        continue;
+
+                    // Rows within the limit are handed out first; the step after them throws.
+                    int allowed = options.MaxRowCount - rowCount;
+                    if (allowed <= 0)
+                        ThrowTooManyRows();
+
+                    rowsOverLimit = rows > allowed;
+                    batchRowCount = Math.Min(rows, allowed);
+                    batchRow = 0;
+                    return true;
 
                 case CsvBatchStep.EndOfInput:
                 case CsvBatchStep.RefillNeeded: // cannot occur for a final block
@@ -144,6 +173,11 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
             }
         }
     }
+
+    [DoesNotReturn]
+    private readonly void ThrowTooManyRows() => throw new CsvException(
+        CsvErrorCode.TooManyRows,
+        $"CSV exceeds maximum row limit of {options.MaxRowCount}");
 
     private bool MoveNextPerRow()
     {
@@ -191,11 +225,8 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
 
             position += result.CharsConsumed;
             if (rowCount > options.MaxRowCount)
-            {
-                throw new CsvException(
-                    CsvErrorCode.TooManyRows,
-                    $"CSV exceeds maximum row limit of {options.MaxRowCount}");
-            }
+                ThrowTooManyRows();
+
             return true;
         }
     }

@@ -16,8 +16,7 @@ internal readonly ref partial struct Utf8SpanParser
     internal bool TryParseInt32(IFormatProvider? provider, out int result)
     {
         if (IsInvariant(provider) &&
-            Utf8Parser.TryParse(utf8, out result, out int consumed) &&
-            consumed == utf8.Length)
+            (TryParseShortInt32(out result) || (Utf8Parser.TryParse(utf8, out result, out int consumed) && consumed == utf8.Length)))
         {
             return true;
         }
@@ -159,6 +158,9 @@ internal readonly ref partial struct Utf8SpanParser
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryParseDecimal(IFormatProvider? provider, NumberStyles styles, out decimal result)
     {
+        if (styles == NumberStyles.Number && new PlainDecimal(provider).TryParse(utf8, out result))
+            return true;
+
         if (IsInvariant(provider) &&
             styles == NumberStyles.Number &&
             Utf8Parser.TryParse(utf8, out result, out int consumed) &&

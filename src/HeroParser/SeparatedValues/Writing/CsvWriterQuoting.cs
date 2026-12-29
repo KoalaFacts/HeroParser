@@ -16,6 +16,18 @@ internal readonly struct CsvWriterQuoting(
     internal bool IsPlain(ReadOnlySpan<char> value)
         => !IsDangerousField(value) && !AnalyzeFieldForQuoting(value).needsQuoting;
 
+    /// <summary>Whether text made of digits, points and minus signs in front of digits never needs quotes or protection.</summary>
+    internal bool AreNumbersPlain()
+    {
+        foreach (char character in "0123456789-.")
+        {
+            if (!IsPlain([character]))
+                return false;
+        }
+
+        return true;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal (bool needsQuoting, int quoteCount) AnalyzeFieldForQuoting(ReadOnlySpan<char> value)
     {

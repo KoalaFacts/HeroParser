@@ -27,6 +27,12 @@ public sealed record WritePropertyValidation(
         ? null
         : new Regex(Pattern, RegexOptions.Compiled, TimeSpan.FromMilliseconds(PatternTimeoutMs));
 
+    /// <summary>The range, if a value of the type can break no other rule and can be checked without boxing.</summary>
+    internal NumericRangeCheck? GetUnboxedRangeCheck(Type type)
+        => NumericRangeCheck.Supports(type) && !MinLength.HasValue && !MaxLength.HasValue && Pattern is null
+            ? new NumericRangeCheck(RangeMin, RangeMax)
+            : null;
+
     internal static WritePropertyValidation? FromAttribute(ValidateAttribute? validateAttr, bool requireAnyRule = false)
     {
         if (validateAttr is null)

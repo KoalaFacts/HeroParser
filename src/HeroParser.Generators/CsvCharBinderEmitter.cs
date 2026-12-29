@@ -157,7 +157,7 @@ internal readonly struct CsvCharBinderEmitter
             builder.AppendLine($"else if ({indexField} >= 0 && !_allowMissingColumns)");
             builder.AppendLine("{");
             builder.Indent();
-            builder.AppendLine($"throw new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, $\"Row has only {{columnCount}} columns but '{member.HeaderName}' expects index {{{indexField}}}.\", rowNumber, {indexField} + 1);");
+            builder.AppendLine($"throw CreateMissingColumnException(columnCount, \"{member.HeaderName}\", rowNumber, {indexField});");
             builder.Unindent();
             builder.AppendLine("}");
         }
@@ -274,7 +274,8 @@ internal readonly struct CsvCharBinderEmitter
     {
         bool anyValidation = members.Any(m => m.Validation.HasAnyRule);
 
-        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        // Inlined, its locals would join the frame of the record loop, which clears them for every record.
+        builder.AppendLine("[MethodImpl(MethodImplOptions.NoInlining)]");
         builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, List<ValidationError>? errors = null)");
         builder.AppendLine("{");
         builder.Indent();
@@ -320,14 +321,18 @@ internal readonly struct CsvCharBinderEmitter
 
     private static void EmitCharCreateParseExceptionMethod(SourceBuilder builder)
     {
-        builder.AppendLine("private static Exception CreateParseException(ReadOnlySpan<char> value, string columnName, int rowNumber, int columnIndex)");
+        builder.AppendLine($"private static Exception CreateParseException(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, string columnName, int rowNumber, int columnIndex)");
         builder.AppendLine("{");
         builder.Indent();
-        builder.AppendLine("var str = new string(value);");
+        builder.AppendLine("var str = row[columnIndex].ToString();");
         builder.AppendLine("var fieldValue = str.Length > 100 ? str[..100] + \"...\" : str;");
         builder.AppendLine($"return new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, $\"Failed to parse column '{{columnName}}'.\", rowNumber, columnIndex + 1, fieldValue);");
         builder.Unindent();
         builder.AppendLine("}");
+        builder.AppendLine();
+        // Kept apart from BindInto: the string interpolation would enlarge the stack frame that it clears for every record.
+        builder.AppendLine("private static Exception CreateMissingColumnException(int columnCount, string columnName, int rowNumber, int columnIndex)");
+        builder.AppendLine($"    => new {CsvGeneratorTypes.EXCEPTION_TYPE}({CsvGeneratorTypes.ERROR_CODE_TYPE}.ParseError, $\"Row has only {{columnCount}} columns but '{{columnName}}' expects index {{columnIndex}}.\", rowNumber, columnIndex + 1);");
         builder.AppendLine();
     }
 }

@@ -83,13 +83,24 @@ internal readonly partial struct CsvRowBatchScanner
         int position = start;
         int endsCount = endsCountRef;
 
+        bool scanFast = CanScanFast<T, TTrack>(ref ctx);
+
         while (position + n <= length)
         {
+            if (scanFast)
+            {
+                int fastEndsCount = endsCount;
+                position = ScanFast<T, TVec, TLanes, TQuotePolicy>(position, ref ctx, ref fastEndsCount);
+                endsCount = fastEndsCount;
+                if (position + n > length)
+                    break;
+            }
+
             if (endsCount + CHUNK_RESERVE > endsLength || ctx.RowCount + n > rowStartsLimit)
                 break;
 
             // Unquoted 4-chunk block: newline-free stretches take the bare path four chunks at a time.
-            if (typeof(TQuotePolicy) == typeof(QuotesDisabled)
+            if (typeof(TQuotePolicy) == typeof(QuotesDisabled) && !scanFast
                 && position + (4 * n) <= length
                 && endsCount + (4 * CHUNK_RESERVE) <= endsLength
                 && ctx.RowCount + (4 * n) <= rowStartsLimit)
@@ -106,10 +117,10 @@ internal readonly partial struct CsvRowBatchScanner
 
                 if (TLanes.Mask(TLanes.Or(TLanes.Or(le0, le1), TLanes.Or(le2, le3))) == 0)
                 {
-                    endsCount = AppendDelimiters(TLanes.Mask(TLanes.Equals(c0, delimV)), position, ref endsBase, endsCount);
-                    endsCount = AppendDelimiters(TLanes.Mask(TLanes.Equals(c1, delimV)), position + n, ref endsBase, endsCount);
-                    endsCount = AppendDelimiters(TLanes.Mask(TLanes.Equals(c2, delimV)), position + (2 * n), ref endsBase, endsCount);
-                    endsCount = AppendDelimiters(TLanes.Mask(TLanes.Equals(c3, delimV)), position + (3 * n), ref endsBase, endsCount);
+                    endsCount = AppendDelimiters(TLanes.Mask(TLanes.Equals(c0, delimV)), n, position, ref endsBase, endsCount);
+                    endsCount = AppendDelimiters(TLanes.Mask(TLanes.Equals(c1, delimV)), n, position + n, ref endsBase, endsCount);
+                    endsCount = AppendDelimiters(TLanes.Mask(TLanes.Equals(c2, delimV)), n, position + (2 * n), ref endsBase, endsCount);
+                    endsCount = AppendDelimiters(TLanes.Mask(TLanes.Equals(c3, delimV)), n, position + (3 * n), ref endsBase, endsCount);
                     position += 4 * n;
                     continue;
                 }
@@ -138,7 +149,11 @@ internal readonly partial struct CsvRowBatchScanner
         }
 
         if (!ctx.Stopped && position + n > length)
-            position = ScanTail<T, TVec, TLanes, TTrack, TQuotePolicy>(position, ref ctx, ref endsCount);
+        {
+            int tailEndsCount = endsCount;
+            position = ScanTail<T, TVec, TLanes, TTrack, TQuotePolicy>(position, ref ctx, ref tailEndsCount);
+            endsCount = tailEndsCount;
+        }
 
         endsCountRef = endsCount;
         return position;
@@ -171,7 +186,7 @@ internal readonly partial struct CsvRowBatchScanner
             ulong leDisabled = TLanes.Mask(lineEndings);
             ulong dmDisabled = TLanes.Mask(TLanes.Equals(chunk, delimV));
             if (leDisabled == 0)
-                return AppendDelimiters(dmDisabled, chunkBase, ref endsBase, endsCount);
+                return AppendDelimiters(dmDisabled, TLanes.Count, chunkBase, ref endsBase, endsCount);
 
             ulong lfm = TLanes.Mask(TLanes.Equals(chunk, lfV));
             return ProcessEventChunk<T, TTrack, TQuotePolicy>(dmDisabled, leDisabled, 0, lfm, chunkBase, TLanes.Count, ref ctx, endsCount);
@@ -181,8 +196,9 @@ internal readonly partial struct CsvRowBatchScanner
         ulong dm = TLanes.Mask(TLanes.Equals(chunk, delimV));
         ulong qm = TLanes.Mask(TLanes.Equals(chunk, quoteV));
         if ((lem | qm) == 0 && !ctx.InQuotes)
-            return AppendDelimiters(dm, chunkBase, ref endsBase, endsCount);
+            return AppendDelimiters(dm, TLanes.Count, chunkBase, ref endsBase, endsCount);
 
+        ctx.SawQuote |= qm != 0;
         ulong inQuotes = qm != 0
             ? ComputeInQuotesMask(qm, ctx.InQuotes)
             : (ctx.InQuotes ? ulong.MaxValue : 0ul);
@@ -193,7 +209,7 @@ internal readonly partial struct CsvRowBatchScanner
                 ctx.PendingCrInQuotes = false;
             if ((BitOperations.PopCount(qm) & 1) != 0)
                 ctx.InQuotes = !ctx.InQuotes;
-            return AppendDelimiters(dm & ~inQuotes, chunkBase, ref endsBase, endsCount);
+            return AppendDelimiters(dm & ~inQuotes, TLanes.Count, chunkBase, ref endsBase, endsCount);
         }
 
         ulong lfmQuoted = TLanes.Mask(TLanes.Equals(chunk, lfV));
@@ -233,9 +249,10 @@ internal readonly partial struct CsvRowBatchScanner
         ulong qm = 0;
         if (typeof(TQuotePolicy) == typeof(QuotesEnabled))
             qm = TLanes.Mask(TLanes.Equals(chunk, TLanes.Create((byte)ctx.Options.Quote))) & valid;
+        ctx.SawQuote |= qm != 0;
 
         endsCount = lem == 0 && (typeof(TQuotePolicy) == typeof(QuotesDisabled) || (qm == 0 && !ctx.InQuotes))
-            ? AppendDelimiters(dm, position, ref MemoryMarshal.GetReference(ctx.Ends), endsCount)
+            ? AppendDelimiters(dm, TLanes.Count, position, ref MemoryMarshal.GetReference(ctx.Ends), endsCount)
             : ProcessEventChunk<T, TTrack, TQuotePolicy>(dm, lem, qm, lfm, position, tail, ref ctx, endsCount);
 
         return ctx.Stopped ? position : data.Length;
@@ -254,16 +271,36 @@ internal readonly partial struct CsvRowBatchScanner
     /// entries before the chunk, so the unchecked writes cannot leave the buffer.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static int AppendDelimiters(ulong delimiterMask, int chunkBase, ref int endsBase, int endsCount)
+    private static int AppendDelimiters(ulong delimiterMask, int chunkSize, int chunkBase, ref int endsBase, int endsCount)
     {
-        while (delimiterMask != 0)
-        {
-            int bit = BitOperations.TrailingZeroCount(delimiterMask);
-            delimiterMask &= delimiterMask - 1;
-            Unsafe.Add(ref endsBase, endsCount++) = chunkBase + bit;
-        }
+        if (delimiterMask == 0)
+            return endsCount;
 
-        return endsCount;
+        // Entries past the real count are overwritten by the next append or ignored, so a fixed number of
+        // writes replaces a loop whose exit the CPU cannot predict.
+        ref int target = ref Unsafe.Add(ref endsBase, endsCount);
+        int count = BitOperations.PopCount(delimiterMask);
+        delimiterMask = Append4(delimiterMask, chunkBase, ref target);
+        if (chunkSize > 32 || count > 4)
+            delimiterMask = Append4(delimiterMask, chunkBase, ref Unsafe.Add(ref target, 4));
+
+        for (int written = APPEND_BLOCK; written < count; written += 4)
+            delimiterMask = Append4(delimiterMask, chunkBase, ref Unsafe.Add(ref target, written));
+
+        return endsCount + count;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Append4(ulong mask, int chunkBase, ref int target)
+    {
+        target = chunkBase + BitOperations.TrailingZeroCount(mask);
+        mask &= mask - 1;
+        Unsafe.Add(ref target, 1) = chunkBase + BitOperations.TrailingZeroCount(mask);
+        mask &= mask - 1;
+        Unsafe.Add(ref target, 2) = chunkBase + BitOperations.TrailingZeroCount(mask);
+        mask &= mask - 1;
+        Unsafe.Add(ref target, 3) = chunkBase + BitOperations.TrailingZeroCount(mask);
+        return mask & (mask - 1);
     }
 
 }

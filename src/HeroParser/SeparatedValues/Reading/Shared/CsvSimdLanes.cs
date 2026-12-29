@@ -26,6 +26,8 @@ internal interface ISimdLanes<TVec> where TVec : struct
     static abstract TVec Equals(TVec left, TVec right);
     static abstract TVec Or(TVec left, TVec right);
     static abstract ulong Mask(TVec vector);
+    /// <summary>Mask of the elements of <paramref name="vector"/> equal to <paramref name="first"/> or <paramref name="second"/>.</summary>
+    static abstract ulong MaskEither(TVec vector, TVec first, TVec second);
 }
 
 internal readonly struct Avx512Lanes : ISimdLanes<Vector512<byte>>
@@ -41,11 +43,8 @@ internal readonly struct Avx512Lanes : ISimdLanes<Vector512<byte>>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Vector512<byte> LoadChars(ref short source)
     {
-        var lo = Vector512.LoadUnsafe(ref Unsafe.As<short, ushort>(ref source));
-        var hi = Vector512.LoadUnsafe(ref Unsafe.Add(ref Unsafe.As<short, ushort>(ref source), 32));
-        return Avx512BW.ConvertToVector256ByteWithSaturation(lo)
-            .ToVector512Unsafe()
-            .WithUpper(Avx512BW.ConvertToVector256ByteWithSaturation(hi));
+        var packed = Avx512BW.PackUnsignedSaturate(Vector512.LoadUnsafe(ref source), Vector512.LoadUnsafe(ref Unsafe.Add(ref source, 32)));
+        return Avx512F.PermuteVar8x64(packed.AsInt64(), Vector512.Create(0L, 2, 4, 6, 1, 3, 5, 7)).AsByte();
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -56,6 +55,11 @@ internal readonly struct Avx512Lanes : ISimdLanes<Vector512<byte>>
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong Mask(Vector512<byte> vector) => vector.ExtractMostSignificantBits();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong MaskEither(Vector512<byte> vector, Vector512<byte> first, Vector512<byte> second) =>
+        // Comparisons yield mask registers here; combining them as vectors would convert back and forth.
+        Mask(Equals(vector, first)) | Mask(Equals(vector, second));
 }
 
 internal readonly struct Avx2Lanes : ISimdLanes<Vector256<byte>>
@@ -84,6 +88,10 @@ internal readonly struct Avx2Lanes : ISimdLanes<Vector256<byte>>
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong Mask(Vector256<byte> vector) => vector.ExtractMostSignificantBits();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong MaskEither(Vector256<byte> vector, Vector256<byte> first, Vector256<byte> second) =>
+        Mask(Or(Equals(vector, first), Equals(vector, second)));
 }
 
 /// <summary>Two 256-bit vectors treated as one 64-element chunk on AVX2 hardware.</summary>
@@ -128,6 +136,10 @@ internal readonly struct Avx2PairLanes : ISimdLanes<Vector256Pair>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong Mask(Vector256Pair vector) =>
         vector.Lo.ExtractMostSignificantBits() | ((ulong)vector.Hi.ExtractMostSignificantBits() << 32);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong MaskEither(Vector256Pair vector, Vector256Pair first, Vector256Pair second) =>
+        Mask(Or(Equals(vector, first), Equals(vector, second)));
 }
 
 /// <summary>
@@ -176,4 +188,8 @@ internal readonly struct Vector128Lanes : ISimdLanes<Vector128<byte>>
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong Mask(Vector128<byte> vector) => vector.ExtractMostSignificantBits();
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static ulong MaskEither(Vector128<byte> vector, Vector128<byte> first, Vector128<byte> second) =>
+        Mask(Or(Equals(vector, first), Equals(vector, second)));
 }

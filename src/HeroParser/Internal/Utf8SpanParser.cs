@@ -49,10 +49,6 @@ internal readonly ref partial struct Utf8SpanParser(ReadOnlySpan<byte> utf8)
             && encoding.DecoderFallback is DecoderReplacementFallback { DefaultString: "\uFFFD" };
     }
 
-    /// <summary>Decodes the UTF-8 span to a managed string.</summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal string Decode() => Encoding.UTF8.GetString(utf8);
-
     /// <summary>
     /// Parses the UTF-8 span using <see cref="ISpanParsable{T}"/> without allocating on typical field sizes.
     /// </summary>

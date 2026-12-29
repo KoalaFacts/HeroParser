@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using HeroParser.Internal;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Binders;
 using HeroParser.SeparatedValues.Reading.Rows;
@@ -19,8 +20,8 @@ public ref struct CsvRecordReader<TElement, T>
     private CsvRowReader<byte> byteReader;
     private readonly ICsvSourceBinder<TElement, T>? binder;
     private readonly ICsvSourceBinder<byte, T>? byteBinder;
-    // Keeps encoded text alive for byte-backed string readers.
-    private readonly byte[]? ownedBuffer;
+    // The bytes under byteReader when this reader loaded them itself.
+    private readonly PooledBytes? ownedBuffer;
     private readonly bool useByteReader;
     private readonly int skipRows;
     private readonly IProgress<CsvProgress>? progress;
@@ -57,7 +58,7 @@ public ref struct CsvRecordReader<TElement, T>
     private CsvRecordReader(
         CsvRowReader<byte> byteReader,
         ICsvSourceBinder<byte, T> byteBinder,
-        byte[] ownedBuffer,
+        PooledBytes ownedBuffer,
         int skipRows = 0,
         IProgress<CsvProgress>? progress = null,
         int progressInterval = 1000,
@@ -84,7 +85,7 @@ public ref struct CsvRecordReader<TElement, T>
     internal static CsvRecordReader<char, T> CreateByteBacked(
         CsvRowReader<byte> byteReader,
         ICsvSourceBinder<byte, T> byteBinder,
-        byte[] ownedBuffer,
+        PooledBytes ownedBuffer,
         int skipRows = 0,
         IProgress<CsvProgress>? progress = null,
         int progressInterval = 1000,
@@ -201,8 +202,6 @@ public ref struct CsvRecordReader<TElement, T>
 
     private bool MoveNextByteReader()
     {
-        _ = ownedBuffer;
-
         while (byteReader.MoveNext())
         {
             rowNumber++;
@@ -304,6 +303,7 @@ public ref struct CsvRecordReader<TElement, T>
         if (useByteReader)
         {
             byteReader.Dispose();
+            ownedBuffer?.Dispose();
         }
         else
         {

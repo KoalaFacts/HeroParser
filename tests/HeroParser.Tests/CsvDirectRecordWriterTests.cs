@@ -10,7 +10,7 @@ namespace HeroParser.Tests;
 
 /// <summary>
 /// Generated writers now run under default options, so their output must equal that of the property accessors.
-/// Setting <see cref="CsvWriteOptions.OnSerializeError"/> selects the accessors.
+/// A record writer made with its public constructor always uses the accessors.
 /// </summary>
 [Collection("AsyncWriterTests")]
 [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
@@ -118,18 +118,17 @@ public class CsvDirectRecordWriterTests
     {
         var cancellationToken = TestContext.Current.CancellationToken;
         var direct = options[name];
-        var accessors = direct with { OnSerializeError = _ => SerializeErrorAction.Throw };
 
-        string expected = await CaptureAsync(() => ValueTask.FromResult(Csv.WriteToText(records, accessors)));
+        string expected = await CaptureAsync(() => ValueTask.FromResult(WriteWithAccessors(records, direct)));
         Assert.Equal(expected, await CaptureAsync(() => ValueTask.FromResult(Csv.WriteToText(records, direct))));
 
-        string expectedAsync = await CaptureAsync(() => WriteAsync(accessors));
-        Assert.Equal(expectedAsync, await CaptureAsync(() => WriteAsync(direct)));
+        Assert.Equal(expected, await CaptureAsync(() => WriteAsync(direct)));
+        Assert.Equal(expected, await CaptureAsync(() => WriteAsync(direct with { OnSerializeError = _ => SerializeErrorAction.Throw })));
 
         async ValueTask<string> WriteAsync(CsvWriteOptions selected)
         {
             using var stream = new MemoryStream();
-            await Csv.WriteToStreamAsync(stream, records, selected, cancellationToken: cancellationToken);
+            await Csv.WriteToStreamAsync(stream, records, selected, new UTF8Encoding(false), cancellationToken: cancellationToken);
             return Encoding.UTF8.GetString(stream.ToArray());
         }
     }
@@ -167,6 +166,84 @@ public class CsvDirectRecordWriterTests
     }
 
     [Theory]
+    [InlineData(SerializeErrorAction.SkipRow, "Id,Value\r\n1,1\r\n3,3\r\n")]
+    [InlineData(SerializeErrorAction.WriteNull, "Id,Value\r\n1,1\r\n2,NULL\r\n3,3\r\n")]
+    public async Task ErrorHandler_IsCalledOnceForAFailingGetter(SerializeErrorAction action, string expected)
+    {
+        FailingGetter[] rows = [new() { Id = 1 }, new() { Id = 2 }, new() { Id = 3 }];
+        var errors = new List<(int Row, int Column, string Member)>();
+        var handled = new CsvWriteOptions
+        {
+            NullValue = "NULL",
+            OnSerializeError = context =>
+            {
+                errors.Add((context.Row, context.Column, context.MemberName));
+                return action;
+            }
+        };
+
+        Assert.Equal(expected, Csv.WriteToText(rows, handled));
+        using var stream = new MemoryStream();
+        await Csv.WriteToStreamAsync(stream, rows, handled, new UTF8Encoding(false), cancellationToken: TestContext.Current.CancellationToken);
+        Assert.Equal(expected, Encoding.UTF8.GetString(stream.ToArray()));
+        Assert.Equal([(3, 2, "Value"), (3, 2, "Value")], errors);
+    }
+
+    [GenerateBinder]
+    public class Ranges
+    {
+        [Validate(RangeMin = -5, RangeMax = 10)] public int Int { get; set; }
+        [Validate(RangeMax = 1e18)] public long Long { get; set; }
+        [Validate(RangeMin = 0.1)] public decimal Decimal { get; set; } = 1;
+        [Validate(RangeMin = -1, RangeMax = 1)] public double Double { get; set; }
+        [Validate(RangeMin = 1)] public int? Maybe { get; set; }
+        [Validate(RangeMin = 3)] public uint Other { get; set; } = 3;
+    }
+
+    [Fact]
+    public void RangeRules_GiveTheSameErrorsAsTheAccessors()
+    {
+        Ranges[] rows =
+        [
+            new(), new() { Int = -6 }, new() { Int = 11 }, new() { Long = long.MaxValue }, new() { Decimal = 0.0999999999999999999999m }, new() { Decimal = 0.1m },
+            new() { Double = 1.5 }, new() { Double = double.NaN }, new() { Maybe = 0 }, new() { Maybe = 1 }, new() { Other = 2 },
+            new() { Int = 99, Double = -2 }
+        ];
+
+        int failures = 0;
+        foreach (var row in rows)
+        {
+            string expected = Capture(() => WriteWithAccessors([new Ranges(), row], new CsvWriteOptions()), ref failures);
+            Assert.Equal(expected, Capture(() => Csv.WriteToText([new Ranges(), row]), ref failures));
+        }
+
+        Assert.Equal(16, failures);
+
+        static string Capture(Func<string> write, ref int failures)
+        {
+            try
+            {
+                return write();
+            }
+            catch (ValidationException error)
+            {
+                failures++;
+                return string.Join('\n', error.Errors);
+            }
+        }
+    }
+
+    [Fact]
+    public void ValidationError_NamesTheRow()
+    {
+        var error = Assert.Throws<ValidationException>(() => Csv.WriteToText<Checked>([new() { Name = "a" }, new()]));
+
+        var failure = Assert.Single(error.Errors);
+        Assert.Equal(3, failure.RowNumber);
+        Assert.Equal("NotEmpty", failure.Rule);
+    }
+
+    [Theory]
     [InlineData(ValidationMode.Strict)]
     [InlineData(ValidationMode.Lenient)]
     public void Map_ChoosesTheColumns(ValidationMode mode)
@@ -183,15 +260,22 @@ public class CsvDirectRecordWriterTests
     public async Task ManyRows_CrossTheBufferBoundaryUnchanged()
     {
         var rows = Enumerable.Range(0, 3000).Select(i => new EveryType { Int = i, Text = new string('é', i % 700), Day = DateTime.UnixEpoch.AddDays(i) }).ToList();
-        var accessors = new CsvWriteOptions { OnSerializeError = _ => SerializeErrorAction.Throw };
 
-        string expected = Csv.WriteToText(rows, accessors);
+        string expected = WriteWithAccessors(rows, new CsvWriteOptions());
         Assert.Equal(expected, Csv.WriteToText(rows));
 
         using var stream = new MemoryStream();
         await Csv.WriteToStreamAsync(
             stream, rows, encoding: new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken: TestContext.Current.CancellationToken);
         Assert.Equal(expected, Encoding.UTF8.GetString(stream.ToArray()));
+    }
+
+    private static string WriteWithAccessors<T>(IEnumerable<T> rows, CsvWriteOptions selected)
+    {
+        using var text = new StringWriter();
+        using (var writer = new CsvStreamWriter(text, selected, leaveOpen: true))
+            new CsvRecordWriter<T>(selected).WriteRecords(writer, rows);
+        return text.ToString();
     }
 
     private static async Task<string> CaptureAsync(Func<ValueTask<string>> write)

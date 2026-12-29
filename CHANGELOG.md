@@ -14,7 +14,7 @@ HeroParser 3.1.0 speeds up reading and writing CSV records and async CSV, JSONL,
 
 ### Performance
 
-The largest gains are in async reads of files and in reads from a `Pipe` or network body. This table shows the effect of the latest change in this release, in milliseconds before and after it:
+The largest gains are in async reads of files and in reads from a `Pipe` or network body. This table shows the effect of one change in this release, in milliseconds before and after it:
 
 | Read | 1,000 rows | 10,000 rows | 200,000 rows |
 |---|---:|---:|---:|
@@ -32,8 +32,12 @@ These are medians on one Windows 11 computer with .NET 10 and four-column rows. 
 Reading and writing CSV records with `[GenerateBinder]` is also faster, most of all for records with dates and for writes with the default options:
 
 - **Dates**: fixed-width numeric formats such as `yyyy-MM-dd`, `dd/MM/yyyy`, or `yyyy-MM-dd HH:mm:ss` are now read and written without the general .NET date parser. This is the largest part of the read gain.
-- **Reading**: a row without quotes is now searched for them once, not once for each field.
-- **Writing**: the generated writer now also runs with the default options. Before, it ran only with `ValidationMode.Lenient`, and the default boxed every value. Records with `[Validate]` rules, `OnError`, `WithNullValue`, `WithNumberFormat`, or `AlwaysQuote` still use the slower way. Synchronous writes to a file or stream also allocate less memory.
+- **Reading**: a row without quotes is now searched for them once, not once for each field. Short integers, decimals, and ASCII text take shorter paths, and synchronous reads of files and streams load the data into a reused buffer instead of a new array for each read.
+- **Writing**: the generated writer now also runs with the default options. Before, it ran only with `ValidationMode.Lenient`, and the default boxed every value. It also runs with `[Validate]` rules, `OnError`, `WithNullValue`, `WithNumberFormat`, and `AlwaysQuote`; only records with a format on an enum still use the slower way. Plain numbers and ISO dates are searched for characters that need quotes only if the delimiter or other options make that necessary. Async writes build each row without async calls and only write the full buffer asynchronously.
+
+- **Memory**: reading records allocates nothing for each row except the records and their strings. Writing them allocates nothing for each row, to files, streams, and text, sync or async. Exceptions are enums with a format, custom types that can only be formatted as strings, byte arrays, and writes that leave out empty columns.
+
+Reading CSV rows and columns directly is faster too, from UTF-8 and UTF-16: the scanner now handles most rows, with or without quotes, in one loop without calls. This also corrects a slowdown that came after 2.9.1, when the JIT compiler no longer inlined the code that steps to the next row.
 
 Earlier changes in this release, as less time than the code before each change, from the project's CI benchmarks on .NET 10:
 

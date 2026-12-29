@@ -104,6 +104,38 @@ internal readonly struct NumericRangeCheck(double? min, double? max)
     }
 
     /// <summary>
+    /// Whether a number of a built-in type lies within the bounds, without boxing it. Other types count as outside.
+    /// </summary>
+    public bool Contains<T>(T value)
+    {
+        // The casts through object do not box: the JIT removes them for these exact types.
+        bool belowMin, aboveMax;
+        if (typeof(T) == typeof(int))
+            EvaluateInt64((int)(object)value!, out belowMin, out aboveMax, out _);
+        else if (typeof(T) == typeof(long))
+            EvaluateInt64((long)(object)value!, out belowMin, out aboveMax, out _);
+        else if (typeof(T) == typeof(short))
+            EvaluateInt64((short)(object)value!, out belowMin, out aboveMax, out _);
+        else if (typeof(T) == typeof(byte))
+            EvaluateInt64((byte)(object)value!, out belowMin, out aboveMax, out _);
+        else if (typeof(T) == typeof(decimal))
+            EvaluateDecimal((decimal)(object)value!, out belowMin, out aboveMax, out _);
+        else if (typeof(T) == typeof(double))
+            EvaluateDouble((double)(object)value!, out belowMin, out aboveMax, out _);
+        else if (typeof(T) == typeof(float))
+            EvaluateDouble((float)(object)value!, out belowMin, out aboveMax, out _);
+        else
+            return false;
+
+        return !belowMin && !aboveMax;
+    }
+
+    /// <summary>Whether <see cref="Contains"/> supports the type.</summary>
+    public static bool Supports(Type type)
+        => type == typeof(int) || type == typeof(long) || type == typeof(short) || type == typeof(byte) ||
+            type == typeof(decimal) || type == typeof(double) || type == typeof(float);
+
+    /// <summary>
     /// Evaluates range bounds against a character span representing a formatted numeric field.
     /// Returns <see langword="true"/> when <paramref name="value"/> parses as a number.
     /// </summary>

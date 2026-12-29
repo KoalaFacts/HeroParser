@@ -120,7 +120,7 @@ internal readonly struct CsvByteParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(utf8))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -138,7 +138,7 @@ internal readonly struct CsvByteParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(utf8))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -166,7 +166,7 @@ internal readonly struct CsvByteParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(utf8))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -184,7 +184,7 @@ internal readonly struct CsvByteParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(utf8))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -203,7 +203,7 @@ internal readonly struct CsvByteParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(utf8))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 }

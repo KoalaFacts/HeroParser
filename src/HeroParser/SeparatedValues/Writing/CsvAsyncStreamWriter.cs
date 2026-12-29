@@ -142,20 +142,6 @@ public sealed partial class CsvAsyncStreamWriter : IAsyncDisposable
         currentRowColumnCount = 0;
     }
 
-    /// <summary>Remembers the position where the next row starts.</summary>
-    internal CsvRowMark MarkRow() => new(totalCharsWritten, charBufferPosition);
-
-    /// <summary>Drops the unfinished row that began at the mark, unless part of it has already left the buffer.</summary>
-    internal void DiscardRow(CsvRowMark mark)
-    {
-        if (disposed || totalCharsWritten != mark.FlushedChars)
-            return;
-
-        charBufferPosition = mark.BufferPosition;
-        isFirstFieldInRow = true;
-        currentRowColumnCount = 0;
-    }
-
     /// <summary>
     /// Asynchronously writes a single field value, adding delimiter if needed.
     /// </summary>

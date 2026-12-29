@@ -66,8 +66,7 @@ public sealed partial class CsvRecordReaderBuilder<T>
         var (parserOptions, recordOptions) = GetOptions();
         if (!new CompressedFile(path).IsCompressed)
             parserOptions.ValidateInputSize(new FileInfo(path).Length);
-        byte[] fileBytes = Csv.ReadFileBytes(path, parserOptions);
-        return CreateRecordReaderFromBytes(fileBytes, parserOptions, recordOptions);
+        return CreateRecordReaderFromBytes(Csv.BufferFile(path, parserOptions), parserOptions, recordOptions);
     }
 
     /// <summary>
@@ -87,8 +86,7 @@ public sealed partial class CsvRecordReaderBuilder<T>
         var (parserOptions, recordOptions) = GetOptions();
         if (stream.CanSeek)
             parserOptions.ValidateInputSize(stream.Length);
-        byte[] streamBytes = Csv.ReadStreamBytes(stream, leaveOpen, Csv.DEFAULT_MAX_BUFFERED_STREAM_BYTES);
-        return CreateRecordReaderFromBytes(streamBytes, parserOptions, recordOptions);
+        return CreateRecordReaderFromBytes(Csv.BufferStream(stream, leaveOpen, Csv.DEFAULT_MAX_BUFFERED_STREAM_BYTES), parserOptions, recordOptions);
     }
 
     /// <summary>
@@ -146,20 +144,19 @@ public sealed partial class CsvRecordReaderBuilder<T>
             cancellationToken);
 
     private CsvRecordReader<char, T> CreateRecordReaderFromBytes(
-        byte[] bytes,
+        PooledBytes bytes,
         Core.CsvReadOptions parserOptions,
         CsvRecordOptions recordOptions)
     {
         if (mapSource is not null)
         {
             parserOptions.Validate();
-            Csv.ThrowIfUtf16Bom(bytes);
             return FromTextWithMap(DecodeBufferedCsvBytes(bytes));
         }
 
         if (CsvRecordBinderFactory.TryGetByteBinder<T>(recordOptions, out var byteBinder))
         {
-            var byteReader = Csv.ReadFromByteSpan(bytes, parserOptions);
+            var byteReader = Csv.ReadFromByteSpan(bytes.Span, parserOptions);
             return CsvRecordReader<char, T>.CreateByteBacked(
                 byteReader,
                 byteBinder!,
@@ -172,7 +169,6 @@ public sealed partial class CsvRecordReaderBuilder<T>
         }
 
         parserOptions.Validate();
-        Csv.ThrowIfUtf16Bom(bytes);
         string decoded = DecodeBufferedCsvBytes(bytes);
         var charReader = Csv.ReadFromCharSpan(decoded.AsSpan(), parserOptions);
         var charBinder = CsvRecordBinderFactory.GetCharBinder<T>(recordOptions, parserOptions.Delimiter);
@@ -220,9 +216,11 @@ public sealed partial class CsvRecordReaderBuilder<T>
         }
     }
 
-    private static string DecodeBufferedCsvBytes(byte[] data)
+    private static string DecodeBufferedCsvBytes(PooledBytes data)
     {
-        ReadOnlySpan<byte> bytes = data;
+        using var owner = data;
+        ReadOnlySpan<byte> bytes = data.Span;
+        Csv.ThrowIfUtf16Bom(bytes);
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
             bytes = bytes[3..];
 

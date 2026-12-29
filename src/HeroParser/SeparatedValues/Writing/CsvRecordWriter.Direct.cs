@@ -7,6 +7,10 @@ public sealed partial class CsvRecordWriter<T>
 {
     // The generated writer, or null when it cannot reproduce what the property accessors write.
     private ICsvSourceWriter<T>? directWriter;
+    // Rules on numbers are checked while they are written, without boxing them. The other rules are checked before.
+    private NumericRangeCheck?[]? ranges;
+    private bool hasOtherRules;
+    private readonly List<ValidationError> validationErrors = [];
 
     /// <summary>
     /// Lets the generated writer write the records where it can. Only for a writer whose columns come from the
@@ -15,6 +19,13 @@ public sealed partial class CsvRecordWriter<T>
     internal CsvRecordWriter<T> PreferGeneratedWriter()
     {
         directWriter = SelectDirectWriter();
+        if (directWriter is not null && writerOptions.ValidationMode == ValidationMode.Strict)
+        {
+            hasOtherRules = accessors.Any(accessor => accessor is { Validation.HasAnyRule: true, Range: null });
+            if (accessors.Any(accessor => accessor.Range is not null))
+                ranges = [.. accessors.Select(accessor => accessor.Range)];
+        }
+
         return this;
     }
 
@@ -23,33 +34,17 @@ public sealed partial class CsvRecordWriter<T>
     /// under the current options; otherwise returns <see langword="null"/>.
     /// </summary>
     /// <remarks>
-    /// The generated writer writes null as an empty field, ignores <see cref="CsvWriteOptions.NumberFormat"/>
-    /// and enum formats, quotes booleans under <see cref="QuoteStyle.Always"/>, checks limits field by field,
-    /// and neither validates values nor reports serialize errors.
+    /// The generated writer ignores enum formats, and checks the column limit field by field. For everything else
+    /// <see cref="CsvStreamWriter.BeginRecord"/> makes it follow the options.
     /// </remarks>
     private ICsvSourceWriter<T>? SelectDirectWriter()
     {
-        const int LONGEST_BOOLEAN = 5;
-
-        if (writerOptions.OnSerializeError is not null ||
-            !string.IsNullOrEmpty(writerOptions.NullValue) ||
-            writerOptions.NumberFormat is not null ||
-            writerOptions.QuoteStyle == QuoteStyle.Always ||
-            writerOptions.MaxFieldSize < LONGEST_BOOLEAN ||
-            writerOptions.MaxColumnCount < accessors.Length)
-        {
-            return null;
-        }
-
-        // The accessors write booleans without looking for characters that need quotes or protection.
-        var quoting = new CsvWriterQuoting(writerOptions.Delimiter, writerOptions.Quote, writerOptions.AdditionalDangerousChars);
-        if (!quoting.IsPlain("True") || !quoting.IsPlain("False"))
+        if (writerOptions.MaxColumnCount < accessors.Length)
             return null;
 
-        bool validates = writerOptions.ValidationMode == ValidationMode.Strict;
         foreach (var accessor in accessors)
         {
-            if (accessor.IsFormattedEnum || (validates && accessor.Validation is { HasAnyRule: true }))
+            if (accessor.IsFormattedEnum)
                 return null;
         }
 
@@ -58,34 +53,69 @@ public sealed partial class CsvRecordWriter<T>
 
     private void WriteRecordDirect(ICsvSourceWriter<T> generated, CsvStreamWriter writer, T record, int rowNumber)
     {
+        // The accessors write the failing records, because they know the member and call the error handler.
+        if (hasOtherRules && !PassesOtherRules(record))
+        {
+            WriteRecordFromAccessors(writer, record, rowNumber);
+            return;
+        }
+
+        bool failed = false;
         var rowStart = writer.MarkRow();
+        writer.BeginRecord(ranges);
         try
         {
             generated.WriteRecord(writer, record);
+            if (writer.IsOutOfRange)
+            {
+                writer.DiscardRow(rowStart);
+                failed = true;
+            }
         }
-        catch (Exception ex) when (ex is not CsvException)
+        catch (Exception ex) when (ex is not CsvException || writerOptions.OnSerializeError is not null)
         {
             writer.DiscardRow(rowStart);
-            ThrowIfGetterFails(record, rowNumber);
-            throw;
+            if (writerOptions.OnSerializeError is null)
+            {
+                ThrowIfGetterFails(record, rowNumber);
+                throw;
+            }
+
+            failed = true;
         }
+        finally
+        {
+            writer.EndRecord();
+        }
+
+        if (failed)
+            WriteRecordFromAccessors(writer, record, rowNumber);
     }
 
-    private async ValueTask WriteRecordDirectAsync(
-        ICsvSourceWriter<T> generated, CsvAsyncStreamWriter writer, T record, int rowNumber, CancellationToken cancellationToken)
+    // Reads only the members that have rules. A getter that fails also makes the record invalid here.
+    private bool PassesOtherRules(T record)
     {
-        var rowStart = writer.MarkRow();
-        try
+        foreach (var accessor in accessors)
         {
-            await generated.WriteRecordAsync(writer, record, cancellationToken).ConfigureAwait(false);
+            if (accessor.Range is not null || accessor.Validation is not { HasAnyRule: true } rules)
+                continue;
+
+            try
+            {
+                if (rules.Validate(accessor.GetValue(record!), accessor.MemberName, 0, 0, validationErrors, writerOptions.Culture))
+                    return false;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+            finally
+            {
+                validationErrors.Clear();
+            }
         }
-        catch (Exception ex) when (ex is not CsvException)
-        {
-            writer.DiscardRow(rowStart);
-            if (!cancellationToken.IsCancellationRequested)
-                ThrowIfGetterFails(record, rowNumber);
-            throw;
-        }
+
+        return true;
     }
 
     // The generated writer does not say which member failed, so read the members again to find it.

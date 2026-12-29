@@ -143,7 +143,8 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
                 obj => template.Getter((T)obj),
                 template.Validation,
                 isFormattedEnum: template.Format is not null &&
-                    (Nullable.GetUnderlyingType(template.SourceType) ?? template.SourceType).IsEnum);
+                    (Nullable.GetUnderlyingType(template.SourceType) ?? template.SourceType).IsEnum,
+                template.Validation is { HasAnyRule: true } rules ? rules.GetUnboxedRangeCheck(template.SourceType) : null);
         }
         return result;
     }
@@ -436,7 +437,7 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
         return accessors;
     }
 
-    private sealed class PropertyAccessor(string memberName, string headerName, string? format, bool excludeFromWriteIfAllEmpty, Func<object, object?> getter, WritePropertyValidation? validation = null, bool isFormattedEnum = false)
+    private sealed class PropertyAccessor(string memberName, string headerName, string? format, bool excludeFromWriteIfAllEmpty, Func<object, object?> getter, WritePropertyValidation? validation = null, bool isFormattedEnum = false, NumericRangeCheck? range = null)
     {
         public string MemberName { get; } = memberName;
         public string HeaderName { get; } = headerName;
@@ -444,6 +445,7 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
         public bool ExcludeFromWriteIfAllEmpty { get; } = excludeFromWriteIfAllEmpty;
         public WritePropertyValidation? Validation { get; } = validation;
         public bool IsFormattedEnum { get; } = isFormattedEnum;
+        public NumericRangeCheck? Range { get; } = range;
         private readonly Func<object, object?> getter = getter;
 
         public object? GetValue(object instance) => getter(instance);

@@ -109,25 +109,13 @@ public static partial class Csv
 
         options.Validate();
 
-        // Pre-allocate capacity using an estimated average CSV row size (e.g. 64 characters)
-        int capacity = 4096;
-        if (records is System.Collections.ICollection collection)
-        {
-            capacity = collection.Count * 64;
-        }
-        else if (records is IReadOnlyCollection<T> readOnlyCollection)
-        {
-            capacity = readOnlyCollection.Count * 64;
-        }
-
-        var sb = new StringBuilder(capacity);
-        using var stringWriter = new StringWriter(sb);
-        using var writer = new CsvStreamWriter(stringWriter, options);
+        using var text = new PooledTextWriter();
+        using var writer = new CsvStreamWriter(text, options);
         var recordWriter = CsvRecordWriterFactory.GetWriter<T>(options);
         recordWriter.WriteRecords(writer, records, options.WriteHeader);
         writer.Flush();
 
-        return sb.ToString();
+        return text.ToString();
     }
 
     /// <summary>
@@ -212,15 +200,14 @@ public static partial class Csv
 
         options.Validate();
 
-        var stringWriter = new StringWriter();
-        await using var stringWriterDisposal = stringWriter.ConfigureAwait(false);
-        var writer = new CsvStreamWriter(stringWriter, options);
+        using var text = new PooledTextWriter();
+        var writer = new CsvStreamWriter(text, options);
         await using var writerDisposal = writer.ConfigureAwait(false);
         var recordWriter = CsvRecordWriterFactory.GetWriter<T>(options);
         await recordWriter.WriteRecordsAsync(writer, records, options.WriteHeader, cancellationToken).ConfigureAwait(false);
         await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
 
-        return stringWriter.ToString();
+        return text.ToString();
     }
 
     /// <summary>

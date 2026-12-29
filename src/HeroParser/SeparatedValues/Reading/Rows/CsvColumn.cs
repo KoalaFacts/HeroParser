@@ -52,7 +52,7 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
         }
         if (typeof(T) == typeof(byte))
         {
-            return Encoding.UTF8.GetString(GetByteSpan());
+            return new Utf8SpanParser(GetByteSpan()).Decode();
         }
         throw new NotSupportedException($"Element type {typeof(T)} is not supported.");
     }
@@ -161,7 +161,7 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
         MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(data)), data.Length);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private string Decode() => Encoding.UTF8.GetString(GetByteSpan());
+    private string Decode() => new Utf8SpanParser(GetByteSpan()).Decode();
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private string UnquoteToStringChar(char quote)

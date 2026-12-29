@@ -47,6 +47,8 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     // True when a field that needs neither quotes nor injection protection is written as it is.
     private readonly bool writesPlainFields;
     private readonly bool writesPlainBooleans;
+    // True when numbers and ISO dates need neither quotes nor protection, whatever their value.
+    private readonly bool writesPlainNumbers;
 
     // State tracking
     private char[] buffer;
@@ -82,6 +84,11 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     /// <param name="options">Writer options; defaults to <see cref="CsvWriteOptions.Default"/>.</param>
     /// <param name="leaveOpen">When <see langword="true"/>, the <paramref name="writer"/> is not disposed.</param>
     public CsvStreamWriter(TextWriter writer, CsvWriteOptions? options = null, bool leaveOpen = false)
+        : this(writer, options, leaveOpen, borrowsBuffer: false)
+    {
+    }
+
+    private CsvStreamWriter(TextWriter writer, CsvWriteOptions? options, bool leaveOpen, bool borrowsBuffer)
     {
         ArgumentNullException.ThrowIfNull(writer);
 
@@ -114,10 +121,12 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
         maxColumnCount = this.options.MaxColumnCount;
         writesPlainFields = quoteStyle == QuoteStyle.WhenNeeded && !maxFieldSize.HasValue;
         writesPlainBooleans = writesPlainFields && quoting.IsPlain("True") && quoting.IsPlain("False");
+        writesPlainNumbers = writesPlainFields && culture.NumberFormat.NegativeSign is "-" && quoting.AreNumbersPlain();
 
         // Use shared pool for better memory efficiency - arrays are always cleared on return
         charPool = ArrayPool<char>.Shared;
-        buffer = RentBuffer(DEFAULT_BUFFER_SIZE);
+        this.borrowsBuffer = borrowsBuffer;
+        buffer = borrowsBuffer ? [] : RentBuffer(DEFAULT_BUFFER_SIZE);
         bufferPosition = 0;
         isFirstFieldInRow = true;
         totalCharsWritten = 0;
@@ -146,7 +155,7 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     {
         if (value is null)
         {
-            WriteField([]);
+            WriteField(writesRecord ? nullValue : []);
         }
         else
         {
@@ -249,7 +258,7 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     {
         BeginField();
         ReadOnlySpan<char> text = value ? "True" : "False";
-        if (writesPlainBooleans)
+        if (writesPlainBooleans || writesRecord)
             WriteUnquotedField(text);
         else
             WriteFieldValue(text);

@@ -97,7 +97,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine($"else if (!IsAllAsciiWhiteSpace({wsVar}))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -119,7 +119,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine($"else if (!IsAllAsciiWhiteSpace({wsVar}))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -136,7 +136,7 @@ internal readonly struct CsvCharParsingEmitter
             builder.AppendLine($"else if (column.TryParseUri(out var parsed_{propertyName}))");
             builder.AppendLine($"    instance.{propertyName} = parsed_{propertyName};");
             builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
         else
         {
@@ -146,7 +146,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine($"else if (!IsAllAsciiWhiteSpace({wsVar}))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -163,7 +163,7 @@ internal readonly struct CsvCharParsingEmitter
             builder.AppendLine($"else if (column.TryParseBase64Bytes(out var parsed_{propertyName}))");
             builder.AppendLine($"    instance.{propertyName} = parsed_{propertyName};");
             builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
         else
         {
@@ -173,7 +173,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine($"else if (!IsAllAsciiWhiteSpace({wsVar}))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -196,7 +196,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine($"else if ({assignCond})");
                 builder.AppendLine($"    instance.{propertyName} = parsed_{propertyName};");
                 builder.AppendLine("else");
-                builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+                builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
             }
             else
             {
@@ -206,7 +206,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine($"if ({assignCond})");
                 builder.AppendLine($"    instance.{propertyName} = parsed_{propertyName};");
                 builder.AppendLine("else");
-                builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+                builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
                 builder.Unindent();
                 builder.AppendLine("}");
             }
@@ -219,7 +219,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine($"else if (!IsAllAsciiWhiteSpace({wsVar}))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -258,7 +258,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(span))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -276,7 +276,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(span))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -302,7 +302,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(span))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -320,7 +320,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(span))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 
@@ -339,7 +339,7 @@ internal readonly struct CsvCharParsingEmitter
                 builder.AppendLine("else if (!IsAllAsciiWhiteSpace(span))");
             else
                 builder.AppendLine("else");
-            builder.AppendLine($"    throw CreateParseException(row[{indexField}].Span, \"{member.HeaderName}\", rowNumber, {indexField});");
+            builder.AppendLine($"    throw CreateParseException(row, \"{member.HeaderName}\", rowNumber, {indexField});");
         }
     }
 }

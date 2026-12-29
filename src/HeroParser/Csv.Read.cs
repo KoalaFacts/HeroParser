@@ -98,8 +98,8 @@ public static partial class Csv
 
         if (CsvRecordBinderFactory.TryGetByteBinder<T>(recordOptions, out var byteBinder))
         {
-            var textBytes = System.Text.Encoding.UTF8.GetBytes(data);
-            var byteReader = ReadFromByteSpan(textBytes, parserOptions);
+            var textBytes = PooledBytes.FromText(data);
+            var byteReader = ReadFromByteSpan(textBytes.Span, parserOptions);
             return CsvRecordReader<char, T>.CreateByteBacked(
                 byteReader,
                 byteBinder!,
@@ -279,6 +279,41 @@ public static partial class Csv
 
         return streamBytes;
     }
+
+    /// <summary>Loads a stream for a reader that returns the bytes to the pool when it is disposed.</summary>
+    internal static PooledBytes BufferStream(Stream stream, bool leaveOpen, int maxBytesToBuffer)
+    {
+        ArgumentNullException.ThrowIfNull(stream);
+
+        // An exactly filled, exposed array is read in place.
+        if (stream is MemoryStream { Position: 0 } memory &&
+            memory.TryGetBuffer(out var exposed) &&
+            exposed.Offset == 0 &&
+            exposed.Array!.Length == exposed.Count)
+        {
+            return PooledBytes.FromArray(ReadStreamBytes(stream, leaveOpen, maxBytesToBuffer));
+        }
+
+        var bytes = PooledBytes.FromStream(stream, maxBytesToBuffer, () => CreateStreamTooLongException(maxBytesToBuffer));
+        if (!leaveOpen)
+            stream.Dispose();
+        return bytes;
+    }
+
+    /// <summary>Loads a file for a reader that returns the bytes to the pool when it is disposed.</summary>
+    internal static PooledBytes BufferFile(string path, CsvReadOptions options)
+    {
+        if (new CompressedFile(path).IsCompressed || new FileInfo(path).Length > DEFAULT_MAX_BUFFERED_STREAM_BYTES)
+            return PooledBytes.FromArray(ReadFileBytes(path, options));
+
+        using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, bufferSize: 1, FileOptions.SequentialScan);
+        return BufferStream(file, leaveOpen: true, DEFAULT_MAX_BUFFERED_STREAM_BYTES);
+    }
+
+    private static CsvException CreateStreamTooLongException(int maxBytesToBuffer) => new(
+        CsvErrorCode.ParseError,
+        string.Create(CultureInfo.InvariantCulture, $"Stream length exceeds maximum buffered size of {maxBytesToBuffer:N0} bytes. ") +
+        "Use Csv.CreateAsyncStreamReader for large inputs.");
 
     private static CsvRowReader<byte> ReadFromOwnedBytes(byte[] buffer, CsvReadOptions? options)
     {

@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -85,14 +86,22 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         if (isPlain || parserOptions is null)
             return column;
 
+        return DecodeValue(index, column);
+    }
+
+    // The rare parts below stay out of the callers, which clear their whole stack frame on every call.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private CsvColumn<T> DecodeValue(int index, CsvColumn<T> column)
+    {
+        var options = parserOptions!;
         var span = column.Span;
-        T quote = FromChar(parserOptions.Quote);
-        if (parserOptions.EnableQuotedFields)
+        T quote = FromChar(options.Quote);
+        if (options.EnableQuotedFields)
             span = column.Unquote(quote);
 
-        T escape = parserOptions.EscapeCharacter is char escapeChar ? FromChar(escapeChar) : default;
-        bool hasSpecialCharacters = (parserOptions.EscapeCharacter.HasValue && span.Contains(escape)) ||
-            (parserOptions.EnableQuotedFields && span.Contains(quote));
+        T escape = options.EscapeCharacter is char escapeChar ? FromChar(escapeChar) : default;
+        bool hasSpecialCharacters = (options.EscapeCharacter.HasValue && span.Contains(escape)) ||
+            (options.EnableQuotedFields && span.Contains(quote));
         return hasSpecialCharacters ? UnescapeValue(index, span, quote, escape) : new CsvColumn<T>(span);
     }
 
@@ -152,7 +161,13 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         if (isPlain || parserOptions is null)
             return column.ToString();
 
-        var span = column.Span;
+        return DecodeValueString(column.Span);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private string DecodeValueString(ReadOnlySpan<T> span)
+    {
+        var parserOptions = this.parserOptions!;
         if (typeof(T) == typeof(byte))
         {
             var bytes = MemoryMarshal.CreateReadOnlySpan(
@@ -168,6 +183,10 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         }
         throw new NotSupportedException($"Element type {typeof(T)} is not supported.");
     }
+
+    [DoesNotReturn]
+    private void ThrowColumnOutOfRange(int index) => throw new IndexOutOfRangeException(
+        $"Column index {index} is out of range. Column count is {columnCount}.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromChar(char value)
@@ -213,10 +232,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         get
         {
             if ((uint)index >= (uint)columnCount)
-            {
-                throw new IndexOutOfRangeException(
-                    $"Column index {index} is out of range. Column count is {columnCount}.");
-            }
+                ThrowColumnOutOfRange(index);
 
             // compute start and length from ends
             var start = columnEnds[index] + 1 - baseOffset;
@@ -316,10 +332,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public string GetString(int index)
     {
         if ((uint)index >= (uint)columnCount)
-        {
-            throw new IndexOutOfRangeException(
-                $"Column index {index} is out of range. Column count is {columnCount}.");
-        }
+            ThrowColumnOutOfRange(index);
 
         var start = columnEnds[index] + 1 - baseOffset;
         var end = columnEnds[index + 1] - baseOffset;

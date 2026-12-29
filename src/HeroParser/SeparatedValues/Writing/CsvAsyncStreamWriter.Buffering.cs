@@ -74,7 +74,7 @@ public sealed partial class CsvAsyncStreamWriter
             }
 
             // Convert chars to bytes
-            int byteCount = encoding.GetByteCount(charBuffer.AsSpan(0, charBufferPosition));
+            int byteCount = encoding.GetMaxByteCount(charBufferPosition);
 
             // Ensure byte buffer is large enough
             if (byteCount > byteBuffer.Length)

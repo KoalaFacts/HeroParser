@@ -4,7 +4,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [Unreleased]
 
-## [3.1.0] - 2026-12-27
+## [3.1.0] - 2026-12-30
 
 HeroParser 3.1.0 speeds up async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
 

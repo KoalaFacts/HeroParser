@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Collections.Generic;
 using HeroParser.Internal;
 using HeroParser.SeparatedValues.Core;
@@ -31,6 +32,10 @@ public ref struct CsvRecordReader<TElement, T>
     private int rowNumber;
     private int skippedCount;
     private int dataRowCount;
+    // Set once the rows to skip and the header are behind the reader.
+    private bool pastLeadingRows;
+    // Set with pastLeadingRows when the binder can take the fields of simple rows without a row object.
+    private bool bindsPlainFields;
     private readonly List<ValidationError> errors = [];
 
     internal CsvRecordReader(CsvRowReader<TElement> reader, ICsvSourceBinder<TElement, T> binder, int skipRows = 0,
@@ -146,50 +151,28 @@ public ref struct CsvRecordReader<TElement, T>
         while (reader.MoveNext())
         {
             rowNumber++;
-            var row = reader.Current;
-
-            // Skip rows if requested
-            if (skippedCount < skipRows)
-            {
-                skippedCount++;
-                continue;
-            }
-
-            if (binder!.NeedsHeaderResolution)
-            {
-                binder.BindHeader(row, rowNumber);
-                continue;
-            }
-
             bool bound;
-            T? result;
-            if (onDeserializeError is not null)
+            if (typeof(TElement) == typeof(byte) && bindsPlainFields && reader.TryGetPlainFields(out var fields, out int columnCount, out int quote) &&
+                binder!.TryBindPlainFields(fields, columnCount, quote, out T? result))
             {
-                try
-                {
-                    bound = binder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
-                }
-                catch (Exception ex)
-                {
-                    var action = onDeserializeError(BuildErrorContext(row, ex), ex);
-                    if (action == CsvDeserializeErrorAction.SkipRecord)
-                        continue;
-                    throw;
-                }
+                bound = true;
+            }
+            else if (pastLeadingRows && onDeserializeError is null)
+            {
+                var row = reader.CurrentForBinding;
+                bound = binder!.TryBindByReference(in row, rowNumber, out result, errors);
             }
             else
             {
-                bound = binder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
+                bound = BindRowWithChecks(out result);
             }
 
             if (!bound)
-            {
-                // Row was skipped due to error handling
-                continue;
-            }
+                continue; // skipped, a header, or dropped by validation or the error handler
 
             dataRowCount++;
-            ReportProgress();
+            if (progress is not null)
+                ReportProgress();
 
             Current = result!;
             return true;
@@ -200,53 +183,60 @@ public ref struct CsvRecordReader<TElement, T>
         return false;
     }
 
+    // Leading rows and error handling stay out of the loop above, which would clear stack space for them on every row.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool BindRowWithChecks(out T? result)
+    {
+        result = default;
+        var row = reader.Current;
+        if (!pastLeadingRows)
+        {
+            if (skippedCount < skipRows)
+            {
+                skippedCount++;
+                return false;
+            }
+
+            if (binder!.NeedsHeaderResolution)
+            {
+                binder.BindHeader(row, rowNumber);
+                return false;
+            }
+
+            pastLeadingRows = true;
+            bindsPlainFields = typeof(TElement) == typeof(byte) && onDeserializeError is null && binder!.BindsPlainFields;
+        }
+
+        if (onDeserializeError is null)
+            return binder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
+
+        try
+        {
+            return binder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
+        }
+        catch (Exception ex)
+        {
+            if (onDeserializeError(BuildErrorContext(row, ex), ex) == CsvDeserializeErrorAction.SkipRecord)
+                return false;
+            throw;
+        }
+    }
+
     private bool MoveNextByteReader()
     {
         while (byteReader.MoveNext())
         {
             rowNumber++;
-            var row = byteReader.Current;
-
-            if (skippedCount < skipRows)
+            if (!(bindsPlainFields && byteReader.TryGetPlainFields(out var fields, out int columnCount, out int quote) &&
+                    byteBinder!.TryBindPlainFields(fields, columnCount, quote, out T? result)) &&
+                !BindByteRow(out result))
             {
-                skippedCount++;
-                continue;
-            }
-
-            if (byteBinder!.NeedsHeaderResolution)
-            {
-                byteBinder.BindHeader(row, rowNumber);
-                continue;
-            }
-
-            bool bound;
-            T? result;
-            if (onDeserializeError is not null)
-            {
-                try
-                {
-                    bound = byteBinder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
-                }
-                catch (Exception ex)
-                {
-                    var action = onDeserializeError(BuildErrorContext(row, ex), ex);
-                    if (action == CsvDeserializeErrorAction.SkipRecord)
-                        continue;
-                    throw;
-                }
-            }
-            else
-            {
-                bound = byteBinder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
-            }
-
-            if (!bound)
-            {
-                continue;
+                continue; // skipped, a header, or dropped by validation or the error handler
             }
 
             dataRowCount++;
-            ReportProgress();
+            if (progress is not null)
+                ReportProgress();
 
             Current = result!;
             return true;
@@ -255,6 +245,55 @@ public ref struct CsvRecordReader<TElement, T>
         ReportFinalProgress();
         Current = default!;
         return false;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool BindByteRow(out T? result)
+    {
+        if (!pastLeadingRows || onDeserializeError is not null)
+            return BindByteRowWithChecks(out result);
+
+        var row = byteReader.CurrentForBinding;
+        return byteBinder!.TryBindByReference(in row, rowNumber, out result, errors);
+    }
+
+    // Leading rows and error handling stay out of the loop above, which would clear stack space for them on every row.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool BindByteRowWithChecks(out T? result)
+    {
+        result = default;
+        var row = byteReader.Current;
+        if (!pastLeadingRows)
+        {
+            if (skippedCount < skipRows)
+            {
+                skippedCount++;
+                return false;
+            }
+
+            if (byteBinder!.NeedsHeaderResolution)
+            {
+                byteBinder.BindHeader(row, rowNumber);
+                return false;
+            }
+
+            pastLeadingRows = true;
+            bindsPlainFields = onDeserializeError is null && byteBinder.BindsPlainFields;
+        }
+
+        if (onDeserializeError is null)
+            return byteBinder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
+
+        try
+        {
+            return byteBinder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
+        }
+        catch (Exception ex)
+        {
+            if (onDeserializeError(BuildErrorContext(row, ex), ex) == CsvDeserializeErrorAction.SkipRecord)
+                return false;
+            throw;
+        }
     }
 
     private static CsvDeserializeErrorContext BuildErrorContext<TRow>(CsvRow<TRow> row, Exception ex)
@@ -273,9 +312,9 @@ public ref struct CsvRecordReader<TElement, T>
 
     private void ReportProgress()
     {
-        if (progress is not null && dataRowCount % progressInterval == 0)
+        if (dataRowCount % progressInterval == 0)
         {
-            progress.Report(new CsvProgress
+            progress!.Report(new CsvProgress
             {
                 RowsProcessed = dataRowCount,
                 BytesProcessed = 0, // Not available for span-based parsing

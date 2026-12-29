@@ -10,7 +10,9 @@ internal readonly struct CsvWriterEmitter
     internal static void EmitInlineSourceWriterClass(SourceBuilder builder, string fullyQualifiedName, string safeClassName, IReadOnlyList<CsvMemberDescriptor> members, bool isValueType)
     {
         var writerClassName = $"CsvInlineSourceWriter_{safeClassName}";
-        builder.AppendLine($"internal sealed class {writerClassName} : global::HeroParser.SeparatedValues.Writing.ICsvSourceWriter<{fullyQualifiedName}>");
+        bool writesPlainRows = CsvPlainRowEmitter.CoversRecord(members);
+        string plainRows = writesPlainRows ? $", global::HeroParser.SeparatedValues.Writing.ICsvPlainRowWriter<{fullyQualifiedName}>" : "";
+        builder.AppendLine($"internal sealed class {writerClassName} : global::HeroParser.SeparatedValues.Writing.ICsvSourceWriter<{fullyQualifiedName}>{plainRows}");
         builder.AppendLine("{");
         builder.Indent();
 
@@ -33,6 +35,9 @@ internal readonly struct CsvWriterEmitter
         builder.Unindent();
         builder.AppendLine("}");
         builder.AppendLine();
+
+        if (writesPlainRows)
+            CsvPlainRowEmitter.EmitWritePlainRecords(builder, fullyQualifiedName, members, isValueType);
 
         // WriteRecordAsync
         builder.AppendLine($"public async global::System.Threading.Tasks.ValueTask WriteRecordAsync(global::HeroParser.SeparatedValues.Writing.CsvAsyncStreamWriter writer, {fullyQualifiedName} record, global::System.Threading.CancellationToken cancellationToken)");

@@ -55,13 +55,16 @@ internal readonly partial struct CsvRowBatchScanner
         ulong quoteState = ctx.InQuotes ? ulong.MaxValue : 0ul; // all ones while the scan is inside quotes
 
         ulong anyQuote = 0;
+        ulong skippedLf = ctx.SkipLeadingLf ? 1ul : 0; // the LF of a CRLF whose CR ended the previous chunk
+        ulong allLanes = ulong.MaxValue >> (MAX_CHUNK - n);
 
         while (position <= lastChunk && endsCount <= endsLimit)
         {
             var chunk = Load<T, TVec, TLanes>(ref dataRef, position);
-            ulong lem = TLanes.MaskEither(chunk, lfV, crV);
+            ulong lem = TLanes.MaskEither(chunk, lfV, crV) & ~skippedLf;
             ulong dm = TLanes.Mask(TLanes.Equals(chunk, delimV));
             ulong nextQuoteState = 0;
+            ulong nextSkippedLf = 0;
 
             if (typeof(TQuotePolicy) == typeof(QuotesEnabled))
             {
@@ -84,13 +87,17 @@ internal readonly partial struct CsvRowBatchScanner
             {
                 ulong lfm = TLanes.Mask(TLanes.Equals(chunk, lfV)) & lem;
                 ulong afterCr = (lem ^ lfm) << 1;
-                // Every CR must have its LF in this chunk, and no LF may belong to the previous chunk's CR.
-                if ((afterCr & ~lfm) != 0 || BitOperations.PopCount(lem) != BitOperations.PopCount(lfm) + BitOperations.PopCount(afterCr) || ctx.SkipLeadingLf)
+                // Every CR must have its LF, which can be the first element after this chunk.
+                if ((afterCr & ~lfm & allLanes) != 0)
+                    break;
+
+                nextSkippedLf = (lem ^ lfm) >> (n - 1);
+                if (nextSkippedLf != 0 && (position + n >= ctx.Data.Length || !IsLineFeed(Unsafe.Add(ref dataRef, position + n))))
                     break;
 
                 bool overLimit = false;
                 int chunkRowStart = rowStart, chunkEndsStart = rowEndsStart, chunkRowCount = rowCount, chunkEndsCount = endsCount;
-                do
+                while (lfm != 0)
                 {
                     int bit = BitOperations.TrailingZeroCount(lfm);
                     lfm &= lfm - 1;
@@ -112,7 +119,24 @@ internal readonly partial struct CsvRowBatchScanner
                     endsCount = rowEndsStart + 1;
                     rowStart = lineFeed + 1;
                 }
-                while (lfm != 0);
+
+                if (nextSkippedLf != 0)
+                {
+                    endsCount = AppendDelimiters(dm, MAX_CHUNK, position, ref endsBase, endsCount);
+                    dm = 0;
+                    int lineFeed = position + n;
+                    if (lineFeed - 1 != rowStart)
+                    {
+                        overLimit |= endsCount - rowEndsStart > maxColumnCount;
+                        Unsafe.Add(ref endsBase, endsCount) = lineFeed - 1;
+                        Unsafe.Add(ref rowStartsBase, rowCount++) = rowEndsStart;
+                        rowEndsStart = endsCount + 1;
+                    }
+
+                    Unsafe.Add(ref endsBase, rowEndsStart) = lineFeed;
+                    endsCount = rowEndsStart + 1;
+                    rowStart = lineFeed + 1;
+                }
 
                 if (overLimit)
                 {
@@ -123,6 +147,7 @@ internal readonly partial struct CsvRowBatchScanner
 
             endsCount = AppendDelimiters(dm, MAX_CHUNK, position, ref endsBase, endsCount);
             quoteState = nextQuoteState;
+            skippedLf = nextSkippedLf;
             position += n;
         }
 
@@ -130,10 +155,16 @@ internal readonly partial struct CsvRowBatchScanner
         ctx.CurRowEndsStart = rowEndsStart;
         ctx.RowCount = rowCount;
         ctx.InQuotes = quoteState != 0;
+        ctx.SkipLeadingLf = skippedLf != 0;
         ctx.SawQuote |= anyQuote != 0;
         endsCountRef = endsCount;
         return position;
     }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool IsLineFeed<T>(T element)
+        where T : unmanaged, IEquatable<T>
+        => typeof(T) == typeof(byte) ? Unsafe.BitCast<T, byte>(element) == (byte)'\n' : Unsafe.BitCast<T, char>(element) == '\n';
 
     /// <summary>Bit i of the result is the parity of bits 0 to i of <paramref name="mask"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

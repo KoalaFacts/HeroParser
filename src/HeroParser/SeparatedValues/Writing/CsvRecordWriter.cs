@@ -185,28 +185,32 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
             rowNumber++;
         }
 
-        foreach (var record in records)
+        if (TryGetSpan(records, out var span))
         {
-            rowNumber++;
-            dataRowCount++;
-
-            // Check MaxRowCount before writing
-            if (maxRows.HasValue && dataRowCount > maxRows.Value)
+            WriteRecordsFromSpan(writer, span, rowNumber + 1);
+            dataRowCount = span.Length;
+        }
+        else
+        {
+            foreach (var record in records)
             {
-                throw new CsvException(
-                    CsvErrorCode.TooManyRows,
-                    $"Exceeded maximum row count of {maxRows.Value}");
-            }
+                rowNumber++;
+                dataRowCount++;
 
-            WriteRecordInternal(writer, record, rowNumber);
+                // Check MaxRowCount before writing
+                if (maxRows.HasValue && dataRowCount > maxRows.Value)
+                    throw CreateTooManyRowsException(maxRows.Value);
 
-            if (progress is not null && dataRowCount % progressInterval == 0)
-            {
-                progress.Report(new CsvWriteProgress
+                WriteRecordInternal(writer, record, rowNumber);
+
+                if (progress is not null && dataRowCount % progressInterval == 0)
                 {
-                    RowsWritten = dataRowCount,
-                    BytesWritten = writer.CharsWritten,
-                });
+                    progress.Report(new CsvWriteProgress
+                    {
+                        RowsWritten = dataRowCount,
+                        BytesWritten = writer.CharsWritten,
+                    });
+                }
             }
         }
 
@@ -253,11 +257,7 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
 
             // Check MaxRowCount before writing
             if (maxRows.HasValue && dataRowCount > maxRows.Value)
-            {
-                throw new CsvException(
-                    CsvErrorCode.TooManyRows,
-                    $"Exceeded maximum row count of {maxRows.Value}");
-            }
+                throw CreateTooManyRowsException(maxRows.Value);
 
             WriteRecordInternal(writer, record, rowNumber);
 
@@ -314,11 +314,7 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
 
             // Check MaxRowCount before writing
             if (maxRows.HasValue && dataRowCount > maxRows.Value)
-            {
-                throw new CsvException(
-                    CsvErrorCode.TooManyRows,
-                    $"Exceeded maximum row count of {maxRows.Value}");
-            }
+                throw CreateTooManyRowsException(maxRows.Value);
 
             await WriteRecordInternalAsync(writer, record, rowNumber, cancellationToken).ConfigureAwait(false);
 
@@ -368,29 +364,32 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
             rowNumber++;
         }
 
-        foreach (var record in records)
+        if (TryGetSpan(records, out _))
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            rowNumber++;
-            dataRowCount++;
-
-            // Check MaxRowCount before writing
-            if (maxRows.HasValue && dataRowCount > maxRows.Value)
+            dataRowCount = await WriteRecordsFromSpanAsync(writer, records, rowNumber + 1, cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            foreach (var record in records)
             {
-                throw new CsvException(
-                    CsvErrorCode.TooManyRows,
-                    $"Exceeded maximum row count of {maxRows.Value}");
-            }
+                cancellationToken.ThrowIfCancellationRequested();
+                rowNumber++;
+                dataRowCount++;
 
-            await WriteRecordInternalAsync(writer, record, rowNumber, cancellationToken).ConfigureAwait(false);
+                // Check MaxRowCount before writing
+                if (maxRows.HasValue && dataRowCount > maxRows.Value)
+                    throw CreateTooManyRowsException(maxRows.Value);
 
-            if (progress is not null && dataRowCount % progressInterval == 0)
-            {
-                progress.Report(new CsvWriteProgress
+                await WriteRecordInternalAsync(writer, record, rowNumber, cancellationToken).ConfigureAwait(false);
+
+                if (progress is not null && dataRowCount % progressInterval == 0)
                 {
-                    RowsWritten = dataRowCount,
-                    BytesWritten = writer.CharsWritten,
-                });
+                    progress.Report(new CsvWriteProgress
+                    {
+                        RowsWritten = dataRowCount,
+                        BytesWritten = writer.CharsWritten,
+                    });
+                }
             }
         }
 

@@ -181,7 +181,7 @@ internal readonly struct CsvCharBinderEmitter
         builder.Unindent();
         builder.AppendLine("}");
         builder.AppendLine();
-        builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
+        builder.AppendLine("[MethodImpl(MethodImplOptions.NoInlining)]");
         builder.AppendLine("private static bool IsNullValue(ReadOnlySpan<char> value, char[][] nullValues)");
         builder.AppendLine("{");
         builder.Indent();
@@ -260,13 +260,19 @@ internal readonly struct CsvCharBinderEmitter
     private static void EmitCharBindMethod(SourceBuilder builder, string fullyQualifiedName)
     {
         builder.AppendLine("[MethodImpl(MethodImplOptions.AggressiveInlining)]");
-        builder.AppendLine($"public bool TryBind(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, out {fullyQualifiedName} result, List<ValidationError>? errors = null)");
+        builder.AppendLine($"public bool TryBindByReference(ref readonly global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, out {fullyQualifiedName} result, List<ValidationError>? errors)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine($"result = new {fullyQualifiedName}();");
-        builder.AppendLine("return BindInto(ref result, row, rowNumber, errors);");
+        builder.AppendLine("return BindFields(ref result, in row, rowNumber, errors);");
         builder.Unindent();
         builder.AppendLine("}");
+        builder.AppendLine();
+        builder.AppendLine($"public bool TryBind(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, out {fullyQualifiedName} result, List<ValidationError>? errors = null)");
+        builder.AppendLine("    => TryBindByReference(in row, rowNumber, out result, errors);");
+        builder.AppendLine();
+        builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, List<ValidationError>? errors = null)");
+        builder.AppendLine("    => BindFields(ref instance, in row, rowNumber, errors);");
         builder.AppendLine();
     }
 
@@ -276,7 +282,7 @@ internal readonly struct CsvCharBinderEmitter
 
         // Inlined, its locals would join the frame of the record loop, which clears them for every record.
         builder.AppendLine("[MethodImpl(MethodImplOptions.NoInlining)]");
-        builder.AppendLine($"public bool BindInto(ref {fullyQualifiedName} instance, global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, List<ValidationError>? errors = null)");
+        builder.AppendLine($"private bool BindFields(ref {fullyQualifiedName} instance, ref readonly global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, int rowNumber, List<ValidationError>? errors)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("var columnCount = row.ColumnCount;");
@@ -321,7 +327,7 @@ internal readonly struct CsvCharBinderEmitter
 
     private static void EmitCharCreateParseExceptionMethod(SourceBuilder builder)
     {
-        builder.AppendLine($"private static Exception CreateParseException(global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, string columnName, int rowNumber, int columnIndex)");
+        builder.AppendLine($"private static Exception CreateParseException(in global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<char> row, string columnName, int rowNumber, int columnIndex)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("var str = row[columnIndex].ToString();");

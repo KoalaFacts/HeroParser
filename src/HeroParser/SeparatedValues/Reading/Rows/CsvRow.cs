@@ -1,8 +1,10 @@
 using System.Buffers;
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using HeroParser.Internal;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Shared;
 
@@ -25,18 +27,17 @@ namespace HeroParser.SeparatedValues.Reading.Rows;
 /// </remarks>
 public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
 {
-    private readonly ReadOnlySpan<T> line;
-    private readonly int columnCount;
-    private readonly ReadOnlySpan<int> columnEnds;
-    private readonly int lineNumber;
-    private readonly int sourceLineNumber;
-    private readonly bool trimFields;
-    // Offset subtracted from every entry in columnEnds to make it relative to `line`. Zero for the
-    // per-row parser (row-relative ends); the row start for scan-ahead batches (absolute ends).
-    private readonly int baseOffset;
+    // A row is copied for every record, right after it is built. A copy moves eight bytes at a time and has to wait
+    // when they came from two smaller writes, so every field is eight bytes wide and written at once.
+    private readonly ref readonly T firstElement;
+    private readonly ref readonly int firstEnd;
     private readonly CsvReadOptions? parserOptions;
-    // True when the line is known to hold no quote or escape character, so its fields need no decoding.
-    private readonly bool isPlain;
+    private readonly ulong lengths; // line length, column count
+    private readonly ulong lineNumbers; // logical, source
+    private readonly ulong offsetAndFlags; // base offset, flags
+
+    internal const ulong TRIM_FIELDS = 1ul << 32;
+    internal const ulong IS_PLAIN = 1ul << 33;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal CsvRow(
@@ -50,24 +51,52 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         CsvReadOptions? parserOptions = null,
         bool isPlain = false)
     {
-        this.line = line;
-        this.columnCount = columnCount;
-        this.lineNumber = lineNumber;
-        this.sourceLineNumber = sourceLineNumber;
-        this.trimFields = trimFields;
-        this.baseOffset = baseOffset;
-        this.parserOptions = parserOptions;
-        this.isPlain = isPlain;
         // columnEnds has columnCount + 1 entries (including the leading sentinel)
-        columnEnds = columnEndsBuffer.Length == columnCount + 1
-            ? columnEndsBuffer
-            : columnEndsBuffer[..(columnCount + 1)];
+        if ((uint)columnCount >= (uint)columnEndsBuffer.Length)
+            ThrowTooFewColumnEnds();
+
+        firstElement = ref MemoryMarshal.GetReference(line);
+        firstEnd = ref MemoryMarshal.GetReference(columnEndsBuffer);
+        this.parserOptions = parserOptions;
+        lengths = Pack(line.Length, columnCount);
+        lineNumbers = Pack(lineNumber, sourceLineNumber);
+        offsetAndFlags = (uint)baseOffset | (trimFields ? TRIM_FIELDS : 0) | (isPlain ? IS_PLAIN : 0);
     }
 
-    /// <summary>Gets the number of parsed columns in the row.</summary>
-    public int ColumnCount => columnCount;
+    /// <summary>Wraps a scanned row without checking it; <paramref name="flags"/> combines the constants above.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal CsvRow(ref readonly T line, int lineLength, ref readonly int columnEnds, int columnCount,
+        int lineNumber, int sourceLineNumber, int baseOffset, CsvReadOptions parserOptions, ulong flags)
+    {
+        firstElement = ref line;
+        firstEnd = ref columnEnds;
+        this.parserOptions = parserOptions;
+        lengths = Pack(lineLength, columnCount);
+        lineNumbers = Pack(lineNumber, sourceLineNumber);
+        offsetAndFlags = (uint)baseOffset | flags;
+    }
 
-    internal ReadOnlySpan<T> Line => line;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Pack(int low, int high) => (uint)low | ((ulong)(uint)high << 32);
+
+    [DoesNotReturn]
+    private static void ThrowTooFewColumnEnds() => throw new ArgumentException("A row needs one more column end than it has columns.");
+
+    /// <summary>Gets the number of parsed columns in the row.</summary>
+    public int ColumnCount => (int)(lengths >> 32);
+
+    internal ReadOnlySpan<T> Line => MemoryMarshal.CreateReadOnlySpan(in firstElement, (int)lengths);
+
+    private ReadOnlySpan<int> ColumnEnds => MemoryMarshal.CreateReadOnlySpan(in firstEnd, ColumnCount + 1);
+
+    // Offset subtracted from every entry in ColumnEnds to make it relative to Line. Zero for the
+    // per-row parser (row-relative ends); the row start for scan-ahead batches (absolute ends).
+    private int BaseOffset => (int)offsetAndFlags;
+
+    private bool TrimFields => (offsetAndFlags & TRIM_FIELDS) != 0;
+
+    // True when the line is known to hold no quote or escape character, so its fields need no decoding.
+    private bool IsPlain => (offsetAndFlags & IS_PLAIN) != 0;
 
     internal CsvReadOptions? ParserOptions => parserOptions;
 
@@ -83,7 +112,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public CsvColumn<T> GetValue(int index)
     {
         var column = this[index];
-        if (isPlain || parserOptions is null)
+        if (IsPlain || parserOptions is null)
             return column;
 
         return DecodeValue(index, column);
@@ -110,17 +139,36 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     /// the search that each field would otherwise need.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal CsvRow<T> ForBinding()
+    internal CsvRow<T> ForBinding() => new(Line, ColumnEnds, ColumnCount, LineNumber, SourceLineNumber, TrimFields, BaseOffset, parserOptions,
+        isPlain: IsPlain || (parserOptions is not null && IsPlainLine(Line, parserOptions)));
+
+    /// <summary>
+    /// Gets direct access to the fields for a source-generated binder when none of them needs trimming or decoding.
+    /// </summary>
+    /// <param name="lastIndex">The highest column index that the binder reads.</param>
+    /// <param name="fields">The fields.</param>
+    /// <returns><see langword="true"/> when the row has that column and only plain fields, and isn't at the start of its buffer.</returns>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryGetPlainFields(int lastIndex, out CsvPlainFields fields)
     {
-        if (isPlain || parserOptions is null ||
-            (parserOptions.EnableQuotedFields && line.Contains(FromChar(parserOptions.Quote))) ||
-            (parserOptions.EscapeCharacter is char escape && line.Contains(FromChar(escape))))
+        if (typeof(T) != typeof(byte) || (offsetAndFlags & (TRIM_FIELDS | IS_PLAIN)) != IS_PLAIN ||
+            BaseOffset < PlainDigits.LOOK_BEHIND || (uint)lastIndex >= (uint)ColumnCount)
         {
-            return this;
+            fields = default;
+            return false;
         }
 
-        return new CsvRow<T>(line, columnEnds, columnCount, lineNumber, sourceLineNumber, trimFields, baseOffset, parserOptions, isPlain: true);
+        // The buffer starts BaseOffset before the line; copies of a row have no offset.
+        ref byte line = ref Unsafe.As<T, byte>(ref Unsafe.AsRef(in firstElement));
+        fields = new CsvPlainFields(ref Unsafe.Subtract(ref line, BaseOffset), in firstEnd);
+        return true;
     }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static bool IsPlainLine(ReadOnlySpan<T> line, CsvReadOptions options)
+        => !(options.EnableQuotedFields && line.Contains(FromChar(options.Quote))) &&
+            !(options.EscapeCharacter is char escape && line.Contains(FromChar(escape)));
 
     private CsvColumn<T> UnescapeValue(int index, ReadOnlySpan<T> span, T quote, T escape)
     {
@@ -158,7 +206,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public string GetValueString(int index)
     {
         var column = this[index];
-        if (isPlain || parserOptions is null)
+        if (IsPlain || parserOptions is null)
             return column.ToString();
 
         return DecodeValueString(column.Span);
@@ -186,7 +234,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
 
     [DoesNotReturn]
     private void ThrowColumnOutOfRange(int index) => throw new IndexOutOfRangeException(
-        $"Column index {index} is out of range. Column count is {columnCount}.");
+        $"Column index {index} is out of range. Column count is {ColumnCount}.");
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static T FromChar(char value)
@@ -210,7 +258,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     /// For multi-line quoted fields, this counts the entire field as one row.
     /// Use <see cref="SourceLineNumber"/> for the physical line number in the source file.
     /// </remarks>
-    public int LineNumber => lineNumber;
+    public int LineNumber => (int)lineNumbers;
 
     /// <summary>
     /// Gets the 1-based source line number where this row starts in the original CSV file.
@@ -220,7 +268,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     /// For rows with multi-line quoted fields, this points to the line where the row starts,
     /// not where it ends. This is useful for debugging, error reporting, and logging.
     /// </remarks>
-    public int SourceLineNumber => sourceLineNumber;
+    public int SourceLineNumber => (int)(lineNumbers >> 32);
 
     /// <summary>Gets a column by zero-based index.</summary>
     /// <param name="index">Zero-based column index.</param>
@@ -231,22 +279,22 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get
         {
-            if ((uint)index >= (uint)columnCount)
+            if ((uint)index >= (uint)ColumnCount)
                 ThrowColumnOutOfRange(index);
 
-            // compute start and length from ends
-            var start = columnEnds[index] + 1 - baseOffset;
-            var end = columnEnds[index + 1] - baseOffset;
-
-            if (trimFields)
-            {
-                // Apply trimming at read time
-                (start, end) = TrimBounds(start, end);
-            }
-
-            var length = end - start;
-            return new CsvColumn<T>(line.Slice(start, length));
+            // The constructors ensure one more end than there are columns, so the index covers both.
+            ref int ends = ref Unsafe.Add(ref Unsafe.AsRef(in firstEnd), (nint)(uint)index);
+            int start = ends + 1 - BaseOffset;
+            int end = Unsafe.Add(ref ends, 1) - BaseOffset;
+            return TrimFields ? TrimColumn(start, end) : new CsvColumn<T>(Line[start..end]);
         }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private CsvColumn<T> TrimColumn(int start, int end)
+    {
+        (start, end) = TrimBounds(start, end);
+        return new CsvColumn<T>(Line[start..end]);
     }
 
     /// <summary>
@@ -260,17 +308,17 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryGetColumnFirstChar(int index, out int firstChar, out int length)
     {
-        if ((uint)index >= (uint)columnCount)
+        if ((uint)index >= (uint)ColumnCount)
         {
             firstChar = 0;
             length = 0;
             return false;
         }
 
-        var start = columnEnds[index] + 1 - baseOffset;
-        var end = columnEnds[index + 1] - baseOffset;
+        var start = ColumnEnds[index] + 1 - BaseOffset;
+        var end = ColumnEnds[index + 1] - BaseOffset;
 
-        if (trimFields)
+        if (TrimFields)
         {
             (start, end) = TrimBounds(start, end);
         }
@@ -284,8 +332,8 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
 
         // Get first character directly - JIT eliminates dead branch
         firstChar = typeof(T) == typeof(char)
-            ? Unsafe.As<T, char>(ref Unsafe.AsRef(in line[start]))
-            : Unsafe.As<T, byte>(ref Unsafe.AsRef(in line[start]));
+            ? Unsafe.As<T, char>(ref Unsafe.AsRef(in Line[start]))
+            : Unsafe.As<T, byte>(ref Unsafe.AsRef(in Line[start]));
         return true;
     }
 
@@ -296,21 +344,21 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryGetColumnSpan(int index, out ReadOnlySpan<T> span)
     {
-        if ((uint)index >= (uint)columnCount)
+        if ((uint)index >= (uint)ColumnCount)
         {
             span = default;
             return false;
         }
 
-        var start = columnEnds[index] + 1 - baseOffset;
-        var end = columnEnds[index + 1] - baseOffset;
+        var start = ColumnEnds[index] + 1 - BaseOffset;
+        var end = ColumnEnds[index + 1] - BaseOffset;
 
-        if (trimFields)
+        if (TrimFields)
         {
             (start, end) = TrimBounds(start, end);
         }
 
-        span = line[start..end];
+        span = Line[start..end];
         return true;
     }
 
@@ -331,19 +379,19 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public string GetString(int index)
     {
-        if ((uint)index >= (uint)columnCount)
+        if ((uint)index >= (uint)ColumnCount)
             ThrowColumnOutOfRange(index);
 
-        var start = columnEnds[index] + 1 - baseOffset;
-        var end = columnEnds[index + 1] - baseOffset;
+        var start = ColumnEnds[index] + 1 - BaseOffset;
+        var end = ColumnEnds[index + 1] - BaseOffset;
 
-        if (trimFields)
+        if (TrimFields)
         {
             (start, end) = TrimBounds(start, end);
         }
 
         var length = end - start;
-        var slice = line.Slice(start, length);
+        var slice = Line.Slice(start, length);
 
         if (typeof(T) == typeof(char))
         {
@@ -356,7 +404,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         {
             var bytes = MemoryMarshal.CreateReadOnlySpan(
                 ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(slice)), length);
-            return Encoding.UTF8.GetString(bytes);
+            return new Utf8SpanParser(bytes).Decode();
         }
 
         throw new NotSupportedException($"Element type {typeof(T)} is not supported.");
@@ -365,20 +413,20 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     /// <summary>Materializes the row into a string array by copying the underlying data.</summary>
     public string[] ToStringArray()
     {
-        var result = new string[columnCount];
-        for (int i = 0; i < columnCount; i++)
+        var result = new string[ColumnCount];
+        for (int i = 0; i < ColumnCount; i++)
         {
             // compute start and length from ends
-            var start = columnEnds[i] + 1 - baseOffset;
-            var end = columnEnds[i + 1] - baseOffset;
+            var start = ColumnEnds[i] + 1 - BaseOffset;
+            var end = ColumnEnds[i + 1] - BaseOffset;
 
-            if (trimFields)
+            if (TrimFields)
             {
                 (start, end) = TrimBounds(start, end);
             }
 
             var length = end - start;
-            var slice = line.Slice(start, length);
+            var slice = Line.Slice(start, length);
 
             if (typeof(T) == typeof(char))
             {
@@ -390,7 +438,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
             {
                 var bytes = MemoryMarshal.CreateReadOnlySpan(
                     ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(slice)), length);
-                result[i] = Encoding.UTF8.GetString(bytes);
+                result[i] = new Utf8SpanParser(bytes).Decode();
             }
         }
         return result;
@@ -417,7 +465,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     private (int start, int end) TrimBoundsChar(int start, int end)
     {
         var charLine = MemoryMarshal.CreateReadOnlySpan(
-            ref Unsafe.As<T, char>(ref MemoryMarshal.GetReference(line)), line.Length);
+            ref Unsafe.As<T, char>(ref MemoryMarshal.GetReference(Line)), Line.Length);
 
         char quote = parserOptions?.Quote ?? '"';
         const char space = ' ';
@@ -448,7 +496,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     private (int start, int end) TrimBoundsByte(int start, int end)
     {
         var byteLine = MemoryMarshal.CreateReadOnlySpan(
-            ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(line)), line.Length);
+            ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(Line)), Line.Length);
 
         byte quote = (byte)(parserOptions?.Quote ?? '"');
         const byte space = (byte)' ';
@@ -485,9 +533,11 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     /// </remarks>
     public CsvRow<T> Clone()
     {
-        var newLine = line.ToArray();
-        var newEnds = columnEnds.ToArray();
-        return new CsvRow<T>(newLine, newEnds, columnCount, lineNumber, sourceLineNumber, trimFields, baseOffset, parserOptions, isPlain);
+        var newLine = Line.ToArray();
+        int[] newEnds = ColumnEnds.ToArray();
+        foreach (ref int end in newEnds.AsSpan())
+            end -= BaseOffset; // the copy starts with this row
+        return new CsvRow<T>(newLine, newEnds, ColumnCount, LineNumber, SourceLineNumber, TrimFields, baseOffset: 0, parserOptions, IsPlain);
     }
 
     /// <summary>
@@ -517,9 +567,9 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public bool HasDangerousFields()
     {
         // For small column counts, direct iteration is faster than SIMD overhead
-        if (columnCount <= 4)
+        if (ColumnCount <= 4)
         {
-            for (int i = 0; i < columnCount; i++)
+            for (int i = 0; i < ColumnCount; i++)
             {
                 if (IsDangerousColumn(i))
                     return true;
@@ -533,13 +583,13 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         if (typeof(T) == typeof(char))
         {
             var charLine = MemoryMarshal.CreateReadOnlySpan(
-                ref Unsafe.As<T, char>(ref MemoryMarshal.GetReference(line)), line.Length);
+                ref Unsafe.As<T, char>(ref MemoryMarshal.GetReference(Line)), Line.Length);
             hasDangerous = charLine.ContainsAny(allDangerousChars);
         }
         else if (typeof(T) == typeof(byte))
         {
             var byteLine = MemoryMarshal.CreateReadOnlySpan(
-                ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(line)), line.Length);
+                ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(Line)), Line.Length);
             hasDangerous = byteLine.ContainsAny(allDangerousBytes);
         }
         else
@@ -551,7 +601,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
             return false;
 
         // Slow path: Check each column's first character
-        for (int i = 0; i < columnCount; i++)
+        for (int i = 0; i < ColumnCount; i++)
         {
             if (IsDangerousColumn(i))
                 return true;
@@ -568,10 +618,10 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public bool IsDangerousColumn(int index)
     {
         // compute start and length from ends
-        var start = columnEnds[index] + 1 - baseOffset;
-        var end = columnEnds[index + 1] - baseOffset;
+        var start = ColumnEnds[index] + 1 - BaseOffset;
+        var end = ColumnEnds[index + 1] - BaseOffset;
 
-        if (trimFields)
+        if (TrimFields)
         {
             (start, end) = TrimBounds(start, end);
         }
@@ -595,7 +645,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     private bool IsDangerousColumnChar(int start, int length)
     {
         var charLine = MemoryMarshal.CreateReadOnlySpan(
-            ref Unsafe.As<T, char>(ref MemoryMarshal.GetReference(line)), line.Length);
+            ref Unsafe.As<T, char>(ref MemoryMarshal.GetReference(Line)), Line.Length);
 
         char first = charLine[start];
 
@@ -624,7 +674,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     private bool IsDangerousColumnByte(int start, int length)
     {
         var byteLine = MemoryMarshal.CreateReadOnlySpan(
-            ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(line)), line.Length);
+            ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(Line)), Line.Length);
 
         byte first = byteLine[start];
 

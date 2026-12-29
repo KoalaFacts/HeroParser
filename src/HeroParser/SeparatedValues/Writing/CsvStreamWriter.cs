@@ -49,6 +49,9 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     private readonly bool writesPlainBooleans;
     // True when numbers and ISO dates need neither quotes nor protection, whatever their value.
     private readonly bool writesPlainNumbers;
+    private readonly bool writesPlainGuids;
+    // Text that starts with a character up to this one, other than a digit, can need protection.
+    private readonly char lastCheckedCharacter;
 
     // State tracking
     private char[] buffer;
@@ -121,7 +124,11 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
         maxColumnCount = this.options.MaxColumnCount;
         writesPlainFields = quoteStyle == QuoteStyle.WhenNeeded && !maxFieldSize.HasValue;
         writesPlainBooleans = writesPlainFields && quoting.IsPlain("True") && quoting.IsPlain("False");
+        writesPlainGuids = quoting.AreCharactersPlain("0123456789abcdef-");
+        lastCheckedCharacter = this.options.AdditionalDangerousChars is { Count: > 0 } ? char.MaxValue : '@';
         writesPlainNumbers = writesPlainFields && culture.NumberFormat.NegativeSign is "-" && quoting.AreNumbersPlain();
+
+        writesPlainRows = writesPlainNumbers && numberFormat is null && culture.NumberFormat.NumberDecimalSeparator is "." && maxColumnCount is null;
 
         // Use shared pool for better memory efficiency - arrays are always cleared on return
         charPool = ArrayPool<char>.Shared;

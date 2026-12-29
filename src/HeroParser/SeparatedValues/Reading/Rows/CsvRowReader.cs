@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Shared;
 
@@ -103,6 +104,34 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
             ? cursor!.CreateRowAt(data, batchRow, rowCount + batchRow + 1)
             : field;
         private set;
+    }
+
+    /// <summary>
+    /// <see cref="Current"/> prepared with <see cref="CsvRow{T}.ForBinding"/>, built once: copying a row right after
+    /// writing its small fields makes the processor wait for those writes.
+    /// </summary>
+    internal readonly CsvRow<T> CurrentForBinding
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => batchRow >= 0
+            ? cursor!.CreateRowAt(data, batchRow, rowCount + batchRow + 1, forBinding: true)
+            : Current.ForBinding();
+    }
+
+    /// <summary>Gets the fields of the current row when they need no trimming, and the quote character when they can hold it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly bool TryGetPlainFields(out CsvPlainFields fields, out int columnCount, out int quote)
+    {
+        if (batchRow >= 0 && cursor!.HasPlainRows)
+        {
+            quote = cursor.QuoteInPlainRows;
+            return cursor.TryGetPlainFields(ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(data)), batchRow, out fields, out columnCount);
+        }
+
+        fields = default;
+        columnCount = 0;
+        quote = -1;
+        return false;
     }
 
     internal readonly int RemainingInputLength => data.Length - position;

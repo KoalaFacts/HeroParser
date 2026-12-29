@@ -64,7 +64,29 @@ public readonly ref struct FixedWidthCharSpanRow
     /// <param name="alignment">The alignment determining which side to trim.</param>
     /// <returns>A <see cref="FixedWidthCharSpanColumn"/> representing the trimmed field.</returns>
     /// <exception cref="ArgumentOutOfRangeException">Thrown when <paramref name="start"/> or <paramref name="length"/> is negative.</exception>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public FixedWidthCharSpanColumn GetField(int start, int length, char padChar, FieldAlignment alignment)
+    {
+        // The unsigned comparisons also send negative positions and lengths to the checks.
+        var span = (uint)start <= (uint)line.Length && (uint)length <= (uint)(line.Length - start)
+            ? line.Slice(start, length)
+            : SliceShortRow(start, length);
+
+        // Callers mostly pass a constant alignment, which leaves only one of these calls after inlining.
+        span = alignment switch
+        {
+            FieldAlignment.Left => span.TrimEnd(padChar),
+            FieldAlignment.Right => span.TrimStart(padChar),
+            FieldAlignment.Center => span.Trim(padChar),
+            _ => span
+        };
+
+        return new FixedWidthCharSpanColumn(span);
+    }
+
+    // Returns the part of the field that the row has, if the options allow short rows.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ReadOnlySpan<char> SliceShortRow(int start, int length)
     {
         if (start < 0)
             throw new ArgumentOutOfRangeException(nameof(start), start, "Start position cannot be negative.");
@@ -89,24 +111,11 @@ public readonly ref struct FixedWidthCharSpanRow
 
             // AllowShortRows is true - handle gracefully
             if (start >= line.Length)
-                return new FixedWidthCharSpanColumn([]);
+                return [];
         }
 
         // Calculate actual length available
-        var actualLength = Math.Min(length, line.Length - start);
-        var span = line.Slice(start, actualLength);
-
-        // Apply trimming based on alignment
-        span = alignment switch
-        {
-            FieldAlignment.Left => span.TrimEnd(padChar),
-            FieldAlignment.Right => span.TrimStart(padChar),
-            FieldAlignment.Center => span.Trim(padChar),
-            FieldAlignment.None => span,
-            _ => span
-        };
-
-        return new FixedWidthCharSpanColumn(span);
+        return line.Slice(start, Math.Min(length, line.Length - start));
     }
 
     /// <summary>

@@ -73,7 +73,55 @@ public static class FixedWidthUtf8BindingHelper
     /// </summary>
     public static bool TryParseNumber<TNumber>(ReadOnlySpan<char> chars, NumberStyles styles, IFormatProvider? provider, out TNumber value)
         where TNumber : System.Numerics.INumberBase<TNumber>
-        => new CultureNumberParser(provider).TryParse(chars, styles, out value);
+    {
+        // The casts through object do not box: the JIT removes them for this exact type.
+        if (typeof(TNumber) == typeof(decimal) && styles == NumberStyles.Number &&
+            new PlainDecimal(provider).TryParse(chars, out decimal number))
+        {
+            value = (TNumber)(object)number;
+            return true;
+        }
+
+        return new CultureNumberParser(provider).TryParse(chars, styles, out value);
+    }
+
+    /// <summary>
+    /// Parses a date and time from chars as <see cref="DateTime.TryParseExact(ReadOnlySpan{char}, ReadOnlySpan{char}, IFormatProvider?, DateTimeStyles, out DateTime)"/>
+    /// does, or as <see cref="DateTime.TryParse(ReadOnlySpan{char}, IFormatProvider?, DateTimeStyles, out DateTime)"/> without a format.
+    /// </summary>
+    public static bool TryParseDateTime(ReadOnlySpan<char> chars, CultureInfo culture, string? format, out DateTime value)
+    {
+        if (format is null)
+        {
+            return (ReferenceEquals(culture, CultureInfo.InvariantCulture) &&
+                    new FixedDateTimeFormat(IsoFormat(chars), culture).TryParse(chars, out value)) ||
+                DateTime.TryParse(chars, culture, DateTimeStyles.None, out value);
+        }
+
+        return new FixedDateTimeFormat(format, culture).TryParse(chars, out value) ||
+            DateTime.TryParseExact(chars, format, culture, DateTimeStyles.None, out value);
+    }
+
+    /// <summary>
+    /// Parses a date from chars as <see cref="DateOnly.TryParseExact(ReadOnlySpan{char}, ReadOnlySpan{char}, IFormatProvider?, DateTimeStyles, out DateOnly)"/>
+    /// does, or as <see cref="DateOnly.TryParse(ReadOnlySpan{char}, IFormatProvider?, DateTimeStyles, out DateOnly)"/> without a format.
+    /// </summary>
+    public static bool TryParseDateOnly(ReadOnlySpan<char> chars, CultureInfo culture, string? format, out DateOnly value)
+    {
+        if (format is null)
+        {
+            return (ReferenceEquals(culture, CultureInfo.InvariantCulture) &&
+                    new FixedDateTimeFormat("yyyy-MM-dd", culture).TryParse(chars, out value)) ||
+                DateOnly.TryParse(chars, culture, DateTimeStyles.None, out value);
+        }
+
+        return new FixedDateTimeFormat(format, culture).TryParse(chars, out value) ||
+            DateOnly.TryParseExact(chars, format, culture, DateTimeStyles.None, out value);
+    }
+
+    // The ISO 8601 shape that a field of this length can have; the parser then checks it.
+    private static string IsoFormat(ReadOnlySpan<char> chars)
+        => chars.Length != 19 ? "yyyy-MM-dd" : chars[10] == 'T' ? "yyyy-MM-ddTHH:mm:ss" : "yyyy-MM-dd HH:mm:ss";
 
     public static bool TryParseBoolean(ReadOnlySpan<byte> utf8, out bool value)
         => new Utf8SpanParser(utf8).TryParseBoolean(out value);

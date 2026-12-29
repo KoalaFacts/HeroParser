@@ -126,11 +126,18 @@ public ref struct FixedWidthCharSpanReader
             return remaining / fixedLength;
         }
 
-        // For line-delimited, estimate based on typical row length
-        // Use 40 chars as a conservative default for fixed-width data
-        // This errs on the side of slightly over-allocating to avoid resizes
-        const int estimatedRowLength = 40;
-        return Math.Max(1, remaining / estimatedRowLength);
+        int lineEnd = new FixedWidthLineScanner().FindLineEnd(chars[position..]);
+        if (lineEnd < 0) return 1;
+
+        // Lines of a fixed-width file have the same length, so the first one gives the count. The minimum keeps
+        // a blank first line from asking for one record per character.
+        const int minimumLineLength = 16;
+        int nextLine = position + lineEnd + 1;
+        bool endsWithCrLf = nextLine < chars.Length && chars[nextLine - 1] == '\r' && chars[nextLine] == '\n';
+        int lineLength = Math.Max(minimumLineLength, lineEnd + (endsWithCrLf ? 2 : 1));
+
+        // Rounded up, because the last line may have no line ending.
+        return (int)(((long)remaining + lineLength - 1) / lineLength);
     }
 
     /// <summary>Returns this instance as an enumerator.</summary>

@@ -250,7 +250,16 @@ internal readonly struct FixedWidthWriterEmitter
         // 1. Enums
         if (member.IsEnum)
         {
-            builder.AppendLine($"writer.WriteField({valueExpr}.ToString(), {length}, {alignmentArg}, {padCharArg});");
+            // Enum.TryFormat writes the same text as ToString(), without boxing the value.
+            builder.AppendLine("{");
+            builder.Indent();
+            builder.AppendLine("global::System.Span<char> name = stackalloc char[64];");
+            builder.AppendLine($"if (global::System.Enum.TryFormat({valueExpr}, name, out int written))");
+            builder.AppendLine($"    writer.WriteField(name[..written], {length}, {alignmentArg}, {padCharArg});");
+            builder.AppendLine("else");
+            builder.AppendLine($"    writer.WriteField({valueExpr}.ToString(), {length}, {alignmentArg}, {padCharArg});");
+            builder.Unindent();
+            builder.AppendLine("}");
             return;
         }
 

@@ -182,6 +182,22 @@ public static partial class FixedWidth
         return reader.ReadToEnd();
     }
 
+    /// <summary>Reads a file like <see cref="ReadFileText"/>, for callers that finish with the text before they return.</summary>
+    internal static PooledText ReadFilePooledText(string path, FixedWidthReadOptions options, Encoding encoding)
+    {
+        var file = new CompressedFile(path);
+        if (!file.IsCompressed)
+        {
+            options.ValidateInputSize(new FileInfo(path).Length);
+            using var plainStream = file.OpenRead(bufferSize: 0, FileOptions.SequentialScan);
+            return PooledText.FromStream(plainStream, encoding);
+        }
+
+        using var stream = file.OpenRead(bufferSize: 4096, FileOptions.SequentialScan);
+        using var reader = CreateBufferedTextReader(stream, options, encoding, leaveOpen: true);
+        return PooledText.FromReader(reader);
+    }
+
     internal static async Task<string> ReadFileTextAsync(
         string path,
         FixedWidthReadOptions options,

@@ -173,6 +173,48 @@ public ref partial struct JsonlLineCursor
             && bytes.Length == 36 && Utf8Parser.TryParse(bytes, out value, out int consumed, 'D') && consumed == 36;
     }
 
+    /// <summary>Reads a date in the form the serializer writes.</summary>
+    internal bool TryReadDateOnly(out DateOnly value)
+    {
+        value = default;
+        if (!TryReadPlainText(out ReadOnlySpan<byte> bytes) || bytes.Length != 10 || bytes[4] != (byte)'-' || bytes[7] != (byte)'-')
+            return false;
+        uint year = (TwoDigits(bytes, 0) * 100) + TwoDigits(bytes, 2);
+        uint month = TwoDigits(bytes, 5);
+        uint day = TwoDigits(bytes, 8);
+        if (year is < 1 or > 9999 || month is < 1 or > 12 || day < 1 || day > (uint)DateTime.DaysInMonth((int)year, (int)month))
+            return false;
+        value = new DateOnly((int)year, (int)month, (int)day);
+        return true;
+    }
+
+    /// <summary>Reads a time of day in the forms the serializer writes.</summary>
+    internal bool TryReadTimeOnly(out TimeOnly value)
+    {
+        value = default;
+        if (!TryReadPlainText(out ReadOnlySpan<byte> bytes) || bytes.Length is not (8 or 16) || !IsDigit(bytes[0]) || bytes[2] != (byte)':' || bytes[5] != (byte)':'
+            || !TryParseTime(bytes, out TimeSpan time) || time.Ticks > TimeOnly.MaxValue.Ticks)
+        {
+            return false;
+        }
+        value = new TimeOnly(time.Ticks);
+        return true;
+    }
+
+    /// <summary>Reads a time interval in the constant format.</summary>
+    internal bool TryReadTimeSpan(out TimeSpan value)
+    {
+        value = default;
+        return TryReadPlainText(out ReadOnlySpan<byte> bytes) && bytes.Length is >= 8 and <= 26 && TryParseTime(bytes, out value);
+    }
+
+    private static bool TryParseTime(ReadOnlySpan<byte> bytes, out TimeSpan value)
+    {
+        value = default;
+        return (IsDigit(bytes[0]) || bytes[0] == (byte)'-')
+            && Utf8Parser.TryParse(bytes, out value, out int consumed, 'c') && consumed == bytes.Length;
+    }
+
     private static bool TryCreateStringReader(ReadOnlySpan<byte> bytes, out Utf8JsonReader reader)
     {
         reader = new Utf8JsonReader(IncludeQuotes(bytes));

@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Text.Encodings.Web;
 using System.Text.Json;
+using System.Text.Json.Serialization.Metadata;
 using System.Text.Unicode;
 
 namespace HeroParser.JsonLines.Writing.Binders;
@@ -20,11 +21,15 @@ public ref partial struct JsonlLineWriter
 {
     private const int STACK_BYTES = 256;
 
+    // The serializer's default limit. It reports deeper records itself.
+    private const int MAX_DEPTH = 64;
+
     private readonly JsonlOutputBuffer output;
     private readonly JavaScriptEncoder encoder;
     private readonly bool usesDefaultEncoder;
     private Span<byte> free;
     private int written;
+    private int depth;
 
     internal JsonlLineWriter(JsonlOutputBuffer output, JavaScriptEncoder? encoder)
     {
@@ -79,6 +84,52 @@ public ref partial struct JsonlLineWriter
             return;
         }
         WriteEncodedString(value);
+    }
+
+    /// <summary>Makes sure that <see cref="WriteReserved"/> has enough space.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void Reserve(int size)
+    {
+        if (free.Length - written < size)
+            Grow(size);
+    }
+
+    /// <summary>Writes part of a constant token into reserved space. Padding after the token is overwritten later.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly void WriteReserved(long bytes, int offset)
+        => Unsafe.WriteUnaligned(ref Unsafe.Add(ref MemoryMarshal.GetReference(free), written + offset), bytes);
+
+    /// <summary>Counts the bytes of a token written with <see cref="WriteReserved"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void CommitReserved(int length) => written += length;
+
+    /// <summary>Counts an object or array that starts here.</summary>
+    /// <returns><see langword="false"/> when the nesting is too deep.</returns>
+    internal bool TryEnterContainer() => ++depth < MAX_DEPTH;
+
+    /// <summary>Returns to the object or array around the one that has ended.</summary>
+    internal void LeaveContainer() => depth--;
+
+    /// <summary>Writes a value with <see cref="JsonSerializer"/>, which also reports its errors.</summary>
+    /// <returns><see langword="false"/> when a converter did not write exactly one value.</returns>
+    internal bool TryWriteSerialized<TValue>(TValue value, JsonTypeInfo<TValue> typeInfo, bool mustCheck)
+    {
+        output.Advance(written);
+        written = 0;
+        int start = output.Length;
+        output.Serialize(value, typeInfo, encoder, depth);
+        bool isComplete = !mustCheck || IsOneValue(output.WrittenMemory.Span[start..]);
+        free = output.GetSpan();
+        return isComplete;
+    }
+
+    /// <summary>Checks the output of a converter. For invalid JSON the reader throws, which also declines the record.</summary>
+    private static bool IsOneValue(ReadOnlySpan<byte> json)
+    {
+        var reader = new Utf8JsonReader(json, new JsonReaderOptions { MaxDepth = int.MaxValue });
+        reader.Read();
+        reader.Skip();
+        return !reader.Read();
     }
 
     /// <summary>Hands the written bytes to the output.</summary>

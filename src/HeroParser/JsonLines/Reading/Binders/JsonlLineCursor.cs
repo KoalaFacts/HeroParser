@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
@@ -27,6 +28,7 @@ public ref partial struct JsonlLineCursor
     private readonly ReadOnlySpan<byte> line;
     private int position;
     private bool started;
+    private int depth;
 
     /// <summary>Creates a cursor at the start of a line.</summary>
     /// <param name="line">The UTF-8 encoded JSON line.</param>
@@ -99,8 +101,10 @@ public ref partial struct JsonlLineCursor
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool TryReadNull()
     {
+        if ((uint)position >= (uint)line.Length || line[position] is not ((byte)'n' or <= (byte)' '))
+            return false;
         SkipWhitespace();
-        return (uint)position < (uint)line.Length && line[position] == (byte)'n' && TryReadToken("null"u8);
+        return TryReadToken("null"u8);
     }
 
     /// <summary>Reads <c>true</c> or <c>false</c>.</summary>
@@ -181,7 +185,7 @@ public ref partial struct JsonlLineCursor
             position = start;
         }
 
-        reader = new Utf8JsonReader(line[start..end], new JsonReaderOptions { MaxDepth = MAX_NESTED_DEPTH });
+        reader = new Utf8JsonReader(line[start..end], new JsonReaderOptions { MaxDepth = MAX_NESTED_DEPTH - depth });
         return reader.Read();
     }
 
@@ -189,8 +193,82 @@ public ref partial struct JsonlLineCursor
     /// <param name="reader">The reader, on the last token of the value.</param>
     public void Advance(scoped in Utf8JsonReader reader) => position += (int)reader.BytesConsumed;
 
+    /// <summary>Gets whether <see cref="TryReadName"/> stopped because the object ended.</summary>
+    internal bool IsObjectEnd { get; private set; }
+
+    /// <summary>Compares part of a constant token with the bytes that follow. Needs eight bytes, or says no.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly bool IsNext(long expected, long mask, int offset)
+    {
+        int start = position + offset;
+        return start <= line.Length - sizeof(long)
+            && (Unsafe.ReadUnaligned<long>(ref Unsafe.Add(ref MemoryMarshal.GetReference(line), start)) & mask) == expected;
+    }
+
+    /// <summary>Moves past a token that <see cref="IsNext"/> has found.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void SkipToken(int length)
+    {
+        position += length;
+        started = true;
+    }
+
+    /// <summary>Prepares for an object or array inside the current one.</summary>
+    /// <returns><see langword="false"/> when the nesting is too deep.</returns>
+    internal bool TryEnterContainer()
+    {
+        started = false;
+        IsObjectEnd = false;
+        return ++depth < MAX_NESTED_DEPTH;
+    }
+
+    /// <summary>Returns to the object or array around the one that has ended.</summary>
+    internal void LeaveContainer()
+    {
+        started = true;
+        IsObjectEnd = false;
+        depth--;
+    }
+
+    /// <summary>Reads the next property name as a dictionary key.</summary>
+    /// <returns><see langword="false"/> at the end of the object (see <see cref="IsObjectEnd"/>) or on unusual input.</returns>
+    internal bool TryReadKey([NotNullWhen(true)] out string? key)
+    {
+        key = null;
+        if (!TryReadName(out ReadOnlySpan<byte> name) || !Utf8.IsValid(name))
+            return false;
+        key = Encoding.UTF8.GetString(name);
+        return true;
+    }
+
+    /// <summary>Reads a string without escape sequences that is not decoded.</summary>
+    internal bool TryReadPlainText(out ReadOnlySpan<byte> bytes)
+        => TryReadStringBytes(out bytes, out bool hasEscapes, out bool isAscii) && !hasEscapes && isAscii;
+
+    /// <summary>Moves to the next element of an array entered with <see cref="TryEnterContainer"/>.</summary>
+    /// <param name="hasElement">Whether an element follows. If not, the closing bracket was read.</param>
+    /// <returns><see langword="false"/> on unusual input.</returns>
+    internal bool TryReadElement(out bool hasElement)
+    {
+        SkipWhitespace();
+        bool isFirst = !started;
+        hasElement = false;
+        if (isFirst)
+        {
+            if (!TryReadByte((byte)'['))
+                return false;
+            started = true;
+            SkipWhitespace();
+        }
+        if (TryReadByte((byte)']'))
+            return true;
+        hasElement = isFirst || TryReadByte((byte)',');
+        return hasElement;
+    }
+
     private bool Complete()
     {
+        IsObjectEnd = true;
         SkipWhitespace();
         IsComplete = position == line.Length;
         return false;
@@ -198,7 +276,7 @@ public ref partial struct JsonlLineCursor
 
     private bool TrySkipContainer()
     {
-        var reader = new Utf8JsonReader(line[position..], new JsonReaderOptions { MaxDepth = MAX_NESTED_DEPTH });
+        var reader = new Utf8JsonReader(line[position..], new JsonReaderOptions { MaxDepth = MAX_NESTED_DEPTH - depth });
         try
         {
             if (!reader.Read() || !reader.TrySkip())

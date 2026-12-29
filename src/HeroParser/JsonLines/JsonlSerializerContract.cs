@@ -25,6 +25,36 @@ internal readonly struct JsonlSerializerContract
         IReadOnlyList<JsonlMemberContract> members, out JsonlNameMatching names, out bool declineUnknown)
     {
         names = JsonlNameMatching.Declared;
+        if (!AllowsReads(out declineUnknown) || !HasNoConverters())
+            return false;
+
+        var settable = new Dictionary<string, JsonPropertyInfo>(StringComparer.Ordinal);
+        foreach (JsonPropertyInfo property in typeInfo.Properties)
+        {
+            // The serializer can fill a collection that has no setter.
+            if (property.ObjectCreationHandling is not null)
+                return false;
+            if (property.Set is null)
+                continue;
+            if (!IsPlainProperty(property) || property.IsRequired || !HasPlainEnum(property))
+                return false;
+            settable.Add(property.Name, property);
+        }
+        if (settable.Count != members.Count)
+            return false;
+
+        if (MatchesAll(members, settable, static member => member.DeclaredName))
+            return true;
+        names = JsonlNameMatching.CamelCase;
+        return MatchesAll(members, settable, static member => member.CamelCaseName);
+    }
+
+    /// <summary>
+    /// Checks everything about reading that does not depend on single properties.
+    /// </summary>
+    /// <param name="declineUnknown">Whether a line with a name that matches no property needs the serializer.</param>
+    public bool AllowsReads(out bool declineUnknown)
+    {
         declineUnknown = false;
         if (!IsPlainObject()
             || typeInfo.OnDeserializing is not null
@@ -46,23 +76,7 @@ internal readonly struct JsonlSerializerContract
         // Names that match only when case is ignored, and names that must be reported, are left to the serializer.
         declineUnknown = typeInfo.Options.PropertyNameCaseInsensitive
             || (typeInfo.UnmappedMemberHandling ?? typeInfo.Options.UnmappedMemberHandling) != JsonUnmappedMemberHandling.Skip;
-
-        var settable = new Dictionary<string, JsonPropertyInfo>(StringComparer.Ordinal);
-        foreach (JsonPropertyInfo property in typeInfo.Properties)
-        {
-            if (property.Set is null)
-                continue;
-            if (!IsPlainProperty(property) || property.IsRequired || property.ObjectCreationHandling is not null)
-                return false;
-            settable.Add(property.Name, property);
-        }
-        if (settable.Count != members.Count)
-            return false;
-
-        if (MatchesAll(members, settable, static member => member.DeclaredName))
-            return true;
-        names = JsonlNameMatching.CamelCase;
-        return MatchesAll(members, settable, static member => member.CamelCaseName);
+        return true;
     }
 
     /// <summary>
@@ -71,21 +85,8 @@ internal readonly struct JsonlSerializerContract
     public bool AllowsGeneratedWrites(IReadOnlyList<JsonlMemberContract> members, out JsonlNameMatching names)
     {
         names = JsonlNameMatching.Declared;
-        JsonSerializerOptions options = typeInfo.Options;
-        if (!IsPlainObject()
-            || typeInfo.OnSerializing is not null
-            || typeInfo.OnSerialized is not null
-            || options.DefaultIgnoreCondition != JsonIgnoreCondition.Never
-            || options.IgnoreReadOnlyProperties
-            || options.IgnoreReadOnlyFields
-            || (options.NumberHandling & ~JsonNumberHandling.AllowReadingFromString) != 0)
-        {
+        if (!AllowsWrites() || !HasNoConverters() || typeInfo.Options.DefaultIgnoreCondition != JsonIgnoreCondition.Never)
             return false;
-        }
-#if NET9_0_OR_GREATER
-        if (options.RespectNullableAnnotations)
-            return false;
-#endif
 
         int index = 0;
         bool declared = true;
@@ -95,7 +96,7 @@ internal readonly struct JsonlSerializerContract
             if (property.Get is null)
                 continue;
             if (index == members.Count || property.ShouldSerialize is not null || property.Order != 0
-                || property.PropertyType != members[index].MemberType || !IsPlainProperty(property))
+                || property.PropertyType != members[index].MemberType || !IsPlainProperty(property) || !HasPlainEnum(property))
             {
                 return false;
             }
@@ -108,6 +109,28 @@ internal readonly struct JsonlSerializerContract
         if (!declared)
             names = JsonlNameMatching.CamelCase;
         return declared || camelCase;
+    }
+
+    /// <summary>
+    /// Checks everything about writing that does not depend on single properties or <see cref="JsonSerializerOptions.DefaultIgnoreCondition"/>.
+    /// </summary>
+    public bool AllowsWrites()
+    {
+        JsonSerializerOptions options = typeInfo.Options;
+        if (!IsPlainObject()
+            || typeInfo.OnSerializing is not null
+            || typeInfo.OnSerialized is not null
+            || options.IgnoreReadOnlyProperties
+            || options.IgnoreReadOnlyFields
+            || (options.NumberHandling & ~JsonNumberHandling.AllowReadingFromString) != 0)
+        {
+            return false;
+        }
+#if NET9_0_OR_GREATER
+        if (options.RespectNullableAnnotations)
+            return false;
+#endif
+        return true;
     }
 
     private bool MatchesAll(
@@ -138,15 +161,19 @@ internal readonly struct JsonlSerializerContract
             return false;
         }
 
-        foreach (JsonConverter converter in options.Converters)
+        // A caller can edit the metadata of a type info it created, but not of the one the options hand out.
+        return options.TryGetTypeInfo(typeInfo.Type, out JsonTypeInfo? official) && ReferenceEquals(official, typeInfo);
+    }
+
+    private bool HasNoConverters()
+    {
+        foreach (JsonConverter converter in typeInfo.Options.Converters)
         {
             // HeroParser adds this one itself. No generated fast path covers BigInteger members.
             if (converter is not BigIntegerJsonConverter)
                 return false;
         }
-
-        // A caller can edit the metadata of a type info it created, but not of the one the options hand out.
-        return options.TryGetTypeInfo(typeInfo.Type, out JsonTypeInfo? official) && ReferenceEquals(official, typeInfo);
+        return true;
     }
 
     // Obsolete, but it still works, and DefaultIgnoreCondition does not show it.
@@ -161,14 +188,44 @@ internal readonly struct JsonlSerializerContract
         _ => false
     };
 
-    private bool IsPlainProperty(JsonPropertyInfo property)
-        => property.CustomConverter is null
-            && property.NumberHandling is null
-            && !property.IsExtensionData
-            && (!(Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType).IsEnum || IsNumericEnum(property.PropertyType));
+    /// <summary>Whether the property itself changes nothing about how its value is read and written.</summary>
+    public static bool IsPlainProperty(JsonPropertyInfo property)
+        => property.CustomConverter is null && property.NumberHandling is null && !property.IsExtensionData;
+
+    /// <summary>Whether the serializer handles the type itself, without a converter from elsewhere or number settings.</summary>
+    public static bool HasBuiltInConverter(JsonTypeInfo typeInfo)
+        => typeInfo.Converter.GetType().Assembly == typeof(JsonSerializer).Assembly && typeInfo.NumberHandling is null;
+
+    /// <summary>Whether <see cref="List{T}"/> can stand for a collection type, so that the serializer creates one for it.</summary>
+    public static bool IsListOrInterface(Type type)
+    {
+        if (!type.IsGenericType)
+            return false;
+        Type definition = type.GetGenericTypeDefinition();
+        return definition == typeof(List<>)
+            || definition == typeof(IList<>) || definition == typeof(ICollection<>) || definition == typeof(IEnumerable<>)
+            || definition == typeof(IReadOnlyList<>) || definition == typeof(IReadOnlyCollection<>);
+    }
+
+    /// <summary>Whether a type is a <see cref="Dictionary{TKey, TValue}"/> with text keys that no converter changes.</summary>
+    public static bool IsTextDictionary(Type type, JsonSerializerOptions options)
+        => type.IsGenericType && type.GetGenericTypeDefinition() == typeof(Dictionary<,>) && type.GetGenericArguments()[0] == typeof(string)
+            && HasBuiltInConverter(options.GetTypeInfo(typeof(string)));
+
+    /// <summary>Whether the serializer chooses the contract of a value by the type of the value itself.</summary>
+    public static bool IsPolymorphic(JsonTypeInfo typeInfo) => typeInfo.Type == typeof(object) || typeInfo.PolymorphismOptions is not null;
+
+    /// <summary>
+    /// Whether compiled code is worth it. A value that goes to the serializer alone costs more than it does as part of
+    /// a whole line, which the other members have to make up for.
+    /// </summary>
+    public static bool IsWorthCompiling(int memberCount, int serializedCount) => serializedCount * 3 <= memberCount;
+
+    private bool HasPlainEnum(JsonPropertyInfo property)
+        => !(Nullable.GetUnderlyingType(property.PropertyType) ?? property.PropertyType).IsEnum || IsNumericEnum(property.PropertyType);
 
     /// <summary>Whether the serializer writes the enum as a number. A context can choose text without a visible converter.</summary>
-    private bool IsNumericEnum(Type propertyType)
+    public bool IsNumericEnum(Type propertyType)
     {
         Type enumType = Nullable.GetUnderlyingType(propertyType) ?? propertyType;
         Array values = Enum.GetValuesAsUnderlyingType(enumType);

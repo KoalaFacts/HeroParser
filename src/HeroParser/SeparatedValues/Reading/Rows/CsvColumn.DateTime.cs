@@ -56,7 +56,8 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
         }
         if (typeof(T) == typeof(char))
         {
-            return DateTime.TryParseExact(GetCharSpan(), format, provider, styles, out result);
+            return (styles == DateTimeStyles.None && new FixedDateTimeFormat(format, provider).TryParse(GetCharSpan(), out result)) ||
+                DateTime.TryParseExact(GetCharSpan(), format, provider, styles, out result);
         }
         result = default;
         return false;
@@ -142,7 +143,8 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
         }
         if (typeof(T) == typeof(char))
         {
-            return DateOnly.TryParseExact(GetCharSpan(), format, provider, styles, out result);
+            return (styles == DateTimeStyles.None && new FixedDateTimeFormat(format, provider).TryParse(GetCharSpan(), out result)) ||
+                DateOnly.TryParseExact(GetCharSpan(), format, provider, styles, out result);
         }
         result = default;
         return false;

@@ -37,6 +37,7 @@ public sealed partial class CsvAsyncStreamWriter : IAsyncDisposable
     private readonly ReadOnlyMemory<char> newLineMemory;
     private readonly QuoteStyle quoteStyle;
     private readonly CultureInfo culture;
+    private readonly CsvValueFormatter valueFormatter;
     private readonly string nullValue;
     private readonly string? dateTimeFormat;
     private readonly string? timeSpanFormat;
@@ -52,6 +53,8 @@ public sealed partial class CsvAsyncStreamWriter : IAsyncDisposable
     private readonly long? maxOutputSize;
     private readonly int? maxFieldSize;
     private readonly int? maxColumnCount;
+    // True when a field that needs neither quotes nor injection protection is written as it is.
+    private readonly bool writesPlainFields;
 
     private readonly ArrayPool<char> charPool;
     private readonly ArrayPool<byte> bytePool;
@@ -108,6 +111,7 @@ public sealed partial class CsvAsyncStreamWriter : IAsyncDisposable
         newLineMemory = this.options.NewLine.AsMemory();
         quoteStyle = this.options.QuoteStyle;
         culture = this.options.Culture;
+        valueFormatter = new(culture);
         nullValue = this.options.NullValue;
         dateTimeFormat = this.options.DateTimeFormat;
         timeSpanFormat = this.options.TimeSpanFormat;
@@ -123,6 +127,7 @@ public sealed partial class CsvAsyncStreamWriter : IAsyncDisposable
         maxOutputSize = this.options.MaxOutputSize;
         maxFieldSize = this.options.MaxFieldSize;
         maxColumnCount = this.options.MaxColumnCount;
+        writesPlainFields = quoteStyle == QuoteStyle.WhenNeeded && !maxFieldSize.HasValue;
 
         // Use shared pool for better memory efficiency - arrays are always cleared on return
         charPool = ArrayPool<char>.Shared;
@@ -137,25 +142,27 @@ public sealed partial class CsvAsyncStreamWriter : IAsyncDisposable
         currentRowColumnCount = 0;
     }
 
+    /// <summary>Remembers the position where the next row starts.</summary>
+    internal CsvRowMark MarkRow() => new(totalCharsWritten, charBufferPosition);
+
+    /// <summary>Drops the unfinished row that began at the mark, unless part of it has already left the buffer.</summary>
+    internal void DiscardRow(CsvRowMark mark)
+    {
+        if (disposed || totalCharsWritten != mark.FlushedChars)
+            return;
+
+        charBufferPosition = mark.BufferPosition;
+        isFirstFieldInRow = true;
+        currentRowColumnCount = 0;
+    }
+
     /// <summary>
     /// Asynchronously writes a single field value, adding delimiter if needed.
     /// </summary>
     /// <param name="value">The field value to write.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-#if NET6_0_OR_GREATER
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-#endif
-    public async ValueTask WriteFieldAsync(string? value, CancellationToken cancellationToken = default)
-    {
-        if (value is null)
-        {
-            await WriteFieldAsync(ReadOnlyMemory<char>.Empty, cancellationToken).ConfigureAwait(false);
-        }
-        else
-        {
-            await WriteFieldAsync(value.AsMemory(), cancellationToken).ConfigureAwait(false);
-        }
-    }
+    public ValueTask WriteFieldAsync(string? value, CancellationToken cancellationToken = default)
+        => WriteFieldCoreAsync(value.AsMemory(), cancellationToken);
 
     /// <summary>
     /// Asynchronously writes a single field value from a span, adding delimiter if needed.
@@ -192,14 +199,41 @@ public sealed partial class CsvAsyncStreamWriter : IAsyncDisposable
             : b64;
     }
 
-#if NET6_0_OR_GREATER
-    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
-#endif
-    private async ValueTask WriteFieldCoreAsync(ReadOnlyMemory<char> value, CancellationToken cancellationToken)
+    private ValueTask WriteFieldCoreAsync(ReadOnlyMemory<char> value, CancellationToken cancellationToken)
     {
         ThrowIfDisposed();
         cancellationToken.ThrowIfCancellationRequested();
 
+        return TryWritePlainField(value.Span) ? ValueTask.CompletedTask : WriteFieldSlowAsync(value, cancellationToken);
+    }
+
+    /// <summary>Writes a field that fits in the buffer as it is, which needs no async work.</summary>
+    private bool TryWritePlainField(ReadOnlySpan<char> value)
+    {
+        if (!writesPlainFields ||
+            currentRowColumnCount >= maxColumnCount ||
+            charBuffer.Length - charBufferPosition <= value.Length ||
+            (injectionProtection != CsvInjectionProtection.None && quoting.IsDangerousField(value)) ||
+            quoting.AnalyzeFieldForQuoting(value).needsQuoting)
+        {
+            return false;
+        }
+
+        currentRowColumnCount++;
+        if (!isFirstFieldInRow)
+            charBuffer[charBufferPosition++] = delimiter;
+        isFirstFieldInRow = false;
+
+        value.CopyTo(charBuffer.AsSpan(charBufferPosition));
+        charBufferPosition += value.Length;
+        return true;
+    }
+
+#if NET6_0_OR_GREATER
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+#endif
+    private async ValueTask WriteFieldSlowAsync(ReadOnlyMemory<char> value, CancellationToken cancellationToken)
+    {
         // Check column count limit
         currentRowColumnCount++;
         if (maxColumnCount.HasValue && currentRowColumnCount > maxColumnCount.Value)

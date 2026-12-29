@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
@@ -201,30 +202,12 @@ public sealed partial class CsvStreamWriter
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void WriteSpanFormattableField<T>(T value, string? format, int stackAllocSize = 32)
+    private void WriteSpanFormattableField<T>(T value, string? format)
         where T : ISpanFormattable
     {
-        ThrowIfDisposed();
-        currentRowColumnCount++;
-        if (maxColumnCount.HasValue && currentRowColumnCount > maxColumnCount.Value)
-        {
-            throw new CsvException(
-                CsvErrorCode.TooManyColumnsWritten,
-                $"Row exceeds maximum column count of {maxColumnCount.Value}");
-        }
+        BeginField();
 
-        if (!isFirstFieldInRow) WriteDelimiter();
-        isFirstFieldInRow = false;
-
-        Span<char> stackBuffer = stackalloc char[stackAllocSize];
-        if (value.TryFormat(stackBuffer, out int charsWritten, format, culture))
-        {
-            WriteFieldValue(stackBuffer[..charsWritten]);
-        }
-        else
-        {
-            WriteFieldValue(value.ToString(format, culture).AsSpan());
-        }
+        WriteSpanFormattableDirectly(value, format);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -277,4 +260,28 @@ public sealed partial class CsvStreamWriter
             buffer[bufferPosition++] = c;
         }
     }
+
+    /// <summary>Counts the next field against the column limit and separates it from the previous one.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void BeginField()
+    {
+        ThrowIfDisposed();
+
+        // Check column count limit
+        currentRowColumnCount++;
+        if (maxColumnCount.HasValue && currentRowColumnCount > maxColumnCount.Value)
+            ThrowTooManyColumns(maxColumnCount.Value);
+
+        if (!isFirstFieldInRow)
+        {
+            WriteDelimiter();
+        }
+        isFirstFieldInRow = false;
+    }
+
+    [DoesNotReturn]
+    private static void ThrowTooManyColumns(int maximum)
+        => throw new CsvException(
+            CsvErrorCode.TooManyColumnsWritten,
+            $"Row exceeds maximum column count of {maximum}");
 }

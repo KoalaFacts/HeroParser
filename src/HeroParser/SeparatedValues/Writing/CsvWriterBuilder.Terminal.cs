@@ -78,7 +78,7 @@ public sealed partial class CsvWriterBuilder<T>
 
         var options = GetOptions();
         using var fileStream = new CompressedFile(path).OpenWrite();
-        using var streamWriter = new StreamWriter(fileStream, encoding);
+        using var streamWriter = new CsvStreamTextWriter(fileStream, encoding, leaveOpen: false);
         using var writer = new CsvStreamWriter(streamWriter, options, leaveOpen: true);
         var recordWriter = GetRecordWriter(options);
         recordWriter.WriteRecords(writer, records, writeHeader);
@@ -96,7 +96,7 @@ public sealed partial class CsvWriterBuilder<T>
         ArgumentNullException.ThrowIfNull(records);
 
         var options = GetOptions();
-        using var streamWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
+        using var streamWriter = new CsvStreamTextWriter(stream, encoding, leaveOpen);
         using var writer = new CsvStreamWriter(streamWriter, options, leaveOpen: true);
         var recordWriter = GetRecordWriter(options);
         recordWriter.WriteRecords(writer, records, writeHeader);

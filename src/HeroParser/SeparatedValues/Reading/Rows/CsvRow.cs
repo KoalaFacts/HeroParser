@@ -34,6 +34,8 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     // per-row parser (row-relative ends); the row start for scan-ahead batches (absolute ends).
     private readonly int baseOffset;
     private readonly CsvReadOptions? parserOptions;
+    // True when the line is known to hold no quote or escape character, so its fields need no decoding.
+    private readonly bool isPlain;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal CsvRow(
@@ -44,7 +46,8 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         int sourceLineNumber,
         bool trimFields = false,
         int baseOffset = 0,
-        CsvReadOptions? parserOptions = null)
+        CsvReadOptions? parserOptions = null,
+        bool isPlain = false)
     {
         this.line = line;
         this.columnCount = columnCount;
@@ -53,6 +56,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         this.trimFields = trimFields;
         this.baseOffset = baseOffset;
         this.parserOptions = parserOptions;
+        this.isPlain = isPlain;
         // columnEnds has columnCount + 1 entries (including the leading sentinel)
         columnEnds = columnEndsBuffer.Length == columnCount + 1
             ? columnEndsBuffer
@@ -78,7 +82,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public CsvColumn<T> GetValue(int index)
     {
         var column = this[index];
-        if (parserOptions is null)
+        if (isPlain || parserOptions is null)
             return column;
 
         var span = column.Span;
@@ -90,6 +94,23 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         bool hasSpecialCharacters = (parserOptions.EscapeCharacter.HasValue && span.Contains(escape)) ||
             (parserOptions.EnableQuotedFields && span.Contains(quote));
         return hasSpecialCharacters ? UnescapeValue(index, span, quote, escape) : new CsvColumn<T>(span);
+    }
+
+    /// <summary>
+    /// Returns this row prepared for reading most of its fields: one search of the whole line replaces
+    /// the search that each field would otherwise need.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal CsvRow<T> ForBinding()
+    {
+        if (isPlain || parserOptions is null ||
+            (parserOptions.EnableQuotedFields && line.Contains(FromChar(parserOptions.Quote))) ||
+            (parserOptions.EscapeCharacter is char escape && line.Contains(FromChar(escape))))
+        {
+            return this;
+        }
+
+        return new CsvRow<T>(line, columnEnds, columnCount, lineNumber, sourceLineNumber, trimFields, baseOffset, parserOptions, isPlain: true);
     }
 
     private CsvColumn<T> UnescapeValue(int index, ReadOnlySpan<T> span, T quote, T escape)
@@ -128,7 +149,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public string GetValueString(int index)
     {
         var column = this[index];
-        if (parserOptions is null)
+        if (isPlain || parserOptions is null)
             return column.ToString();
 
         var span = column.Span;
@@ -453,7 +474,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     {
         var newLine = line.ToArray();
         var newEnds = columnEnds.ToArray();
-        return new CsvRow<T>(newLine, newEnds, columnCount, lineNumber, sourceLineNumber, trimFields, baseOffset, parserOptions);
+        return new CsvRow<T>(newLine, newEnds, columnCount, lineNumber, sourceLineNumber, trimFields, baseOffset, parserOptions, isPlain);
     }
 
     /// <summary>

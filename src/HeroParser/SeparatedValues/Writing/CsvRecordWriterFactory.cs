@@ -75,7 +75,7 @@ public static partial class CsvRecordWriterFactory
         // Try generated writer first
         if (generatedFactories.TryGetValue(typeof(T), out var factory))
         {
-            return (CsvRecordWriter<T>)factory(options);
+            return ((CsvRecordWriter<T>)factory(options)).PreferGeneratedWriter();
         }
 
         // Fall back to reflection-based writer (property accessors are cached internally)
@@ -94,7 +94,7 @@ public static partial class CsvRecordWriterFactory
         if (generatedFactories.TryGetValue(typeof(T), out var factory))
         {
             options ??= CsvWriteOptions.Default;
-            writer = (CsvRecordWriter<T>)factory(options);
+            writer = ((CsvRecordWriter<T>)factory(options)).PreferGeneratedWriter();
             return true;
         }
 

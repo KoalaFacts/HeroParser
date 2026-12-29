@@ -453,7 +453,7 @@ public sealed partial class CsvAsyncStreamWriter
         }
 
         var targetSpan = charBuffer.AsSpan(charBufferPosition, MAX_STACK_ALLOC_SIZE);
-        if (!value.TryFormat(targetSpan, out int charsWritten, format, culture))
+        if (!valueFormatter.TryFormat(value, format, targetSpan, out int charsWritten))
         {
             return false;
         }

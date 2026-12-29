@@ -28,6 +28,7 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     private readonly string newLine;
     private readonly QuoteStyle quoteStyle;
     private readonly CultureInfo culture;
+    private readonly CsvValueFormatter valueFormatter;
     private readonly string nullValue;
     private readonly string? dateTimeFormat;
     private readonly string? timeSpanFormat;
@@ -43,6 +44,9 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     private readonly long? maxOutputSize;
     private readonly int? maxFieldSize;
     private readonly int? maxColumnCount;
+    // True when a field that needs neither quotes nor injection protection is written as it is.
+    private readonly bool writesPlainFields;
+    private readonly bool writesPlainBooleans;
 
     // State tracking
     private char[] buffer;
@@ -92,6 +96,7 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
         newLine = this.options.NewLine;
         quoteStyle = this.options.QuoteStyle;
         culture = this.options.Culture;
+        valueFormatter = new(culture);
         nullValue = this.options.NullValue;
         dateTimeFormat = this.options.DateTimeFormat;
         timeSpanFormat = this.options.TimeSpanFormat;
@@ -107,6 +112,8 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
         maxOutputSize = this.options.MaxOutputSize;
         maxFieldSize = this.options.MaxFieldSize;
         maxColumnCount = this.options.MaxColumnCount;
+        writesPlainFields = quoteStyle == QuoteStyle.WhenNeeded && !maxFieldSize.HasValue;
+        writesPlainBooleans = writesPlainFields && quoting.IsPlain("True") && quoting.IsPlain("False");
 
         // Use shared pool for better memory efficiency - arrays are always cleared on return
         charPool = ArrayPool<char>.Shared;
@@ -114,6 +121,20 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
         bufferPosition = 0;
         isFirstFieldInRow = true;
         totalCharsWritten = 0;
+        currentRowColumnCount = 0;
+    }
+
+    /// <summary>Remembers the position where the next row starts.</summary>
+    internal CsvRowMark MarkRow() => new(totalCharsWritten, bufferPosition);
+
+    /// <summary>Drops the unfinished row that began at the mark, unless part of it has already left the buffer.</summary>
+    internal void DiscardRow(CsvRowMark mark)
+    {
+        if (disposed || totalCharsWritten != mark.FlushedChars)
+            return;
+
+        bufferPosition = mark.BufferPosition;
+        isFirstFieldInRow = true;
         currentRowColumnCount = 0;
     }
 
@@ -139,43 +160,14 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     /// <param name="value">The field value to write.</param>
     public void WriteField(ReadOnlySpan<char> value)
     {
-        ThrowIfDisposed();
-
-        // Check column count limit
-        currentRowColumnCount++;
-        if (maxColumnCount.HasValue && currentRowColumnCount > maxColumnCount.Value)
-        {
-            throw new CsvException(
-                CsvErrorCode.TooManyColumnsWritten,
-                $"Row exceeds maximum column count of {maxColumnCount.Value}");
-        }
-
-        if (!isFirstFieldInRow)
-        {
-            WriteDelimiter();
-        }
-        isFirstFieldInRow = false;
+        BeginField();
 
         WriteFieldValue(value);
     }
 
     internal void WriteQuotedEmptyField()
     {
-        ThrowIfDisposed();
-
-        currentRowColumnCount++;
-        if (maxColumnCount.HasValue && currentRowColumnCount > maxColumnCount.Value)
-        {
-            throw new CsvException(
-                CsvErrorCode.TooManyColumnsWritten,
-                $"Row exceeds maximum column count of {maxColumnCount.Value}");
-        }
-
-        if (!isFirstFieldInRow)
-        {
-            WriteDelimiter();
-        }
-        isFirstFieldInRow = false;
+        BeginField();
 
         EnsureCapacity(2);
         buffer[bufferPosition++] = quote;
@@ -184,21 +176,7 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
 
     internal void WriteUnquotedEmptyField()
     {
-        ThrowIfDisposed();
-
-        currentRowColumnCount++;
-        if (maxColumnCount.HasValue && currentRowColumnCount > maxColumnCount.Value)
-        {
-            throw new CsvException(
-                CsvErrorCode.TooManyColumnsWritten,
-                $"Row exceeds maximum column count of {maxColumnCount.Value}");
-        }
-
-        if (!isFirstFieldInRow)
-        {
-            WriteDelimiter();
-        }
-        isFirstFieldInRow = false;
+        BeginField();
     }
 
     /// <summary>
@@ -213,21 +191,7 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
             return;
         }
 
-        ThrowIfDisposed();
-
-        currentRowColumnCount++;
-        if (maxColumnCount.HasValue && currentRowColumnCount > maxColumnCount.Value)
-        {
-            throw new CsvException(
-                CsvErrorCode.TooManyColumnsWritten,
-                $"Row exceeds maximum column count of {maxColumnCount.Value}");
-        }
-
-        if (!isFirstFieldInRow)
-        {
-            WriteDelimiter();
-        }
-        isFirstFieldInRow = false;
+        BeginField();
 
         WriteBase64FieldValue(value);
     }
@@ -248,55 +212,63 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Writes an Int32 field directly to the CSV output without boxing.</summary>
-    public void WriteField(int value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 32);
+    public void WriteField(int value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes an Int64 field directly to the CSV output without boxing.</summary>
-    public void WriteField(long value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 32);
+    public void WriteField(long value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes an Int16 field directly to the CSV output without boxing.</summary>
-    public void WriteField(short value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 16);
+    public void WriteField(short value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes a UInt16 field directly to the CSV output without boxing.</summary>
-    public void WriteField(ushort value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 16);
+    public void WriteField(ushort value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes a Byte field directly to the CSV output without boxing.</summary>
-    public void WriteField(byte value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 16);
+    public void WriteField(byte value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes an SByte field directly to the CSV output without boxing.</summary>
-    public void WriteField(sbyte value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 16);
+    public void WriteField(sbyte value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes a UInt32 field directly to the CSV output without boxing.</summary>
-    public void WriteField(uint value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 32);
+    public void WriteField(uint value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes a UInt64 field directly to the CSV output without boxing.</summary>
-    public void WriteField(ulong value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 32);
+    public void WriteField(ulong value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes a Double field directly to the CSV output without boxing.</summary>
-    public void WriteField(double value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 64);
+    public void WriteField(double value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes a Float field directly to the CSV output without boxing.</summary>
-    public void WriteField(float value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 32);
+    public void WriteField(float value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes a Decimal field directly to the CSV output without boxing.</summary>
-    public void WriteField(decimal value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 64);
+    public void WriteField(decimal value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>Writes a Boolean field directly to the CSV output.</summary>
-    public void WriteField(bool value) => WriteField(value ? "True".AsSpan() : "False".AsSpan());
+    public void WriteField(bool value)
+    {
+        BeginField();
+        ReadOnlySpan<char> text = value ? "True" : "False";
+        if (writesPlainBooleans)
+            WriteUnquotedField(text);
+        else
+            WriteFieldValue(text);
+    }
 
     /// <summary>Writes a DateTime field directly to the CSV output without boxing.</summary>
-    public void WriteField(DateTime value) => WriteSpanFormattableField(value, format: dateTimeFormat, stackAllocSize: 64);
+    public void WriteField(DateTime value) => WriteSpanFormattableField(value, format: dateTimeFormat);
 
     /// <summary>Writes a DateTimeOffset field directly to the CSV output without boxing.</summary>
-    public void WriteField(DateTimeOffset value) => WriteSpanFormattableField(value, format: dateTimeFormat, stackAllocSize: 64);
+    public void WriteField(DateTimeOffset value) => WriteSpanFormattableField(value, format: dateTimeFormat);
 
     /// <summary>Writes a DateOnly field directly to the CSV output without boxing.</summary>
-    public void WriteField(DateOnly value) => WriteSpanFormattableField(value, format: dateOnlyFormat, stackAllocSize: 32);
+    public void WriteField(DateOnly value) => WriteSpanFormattableField(value, format: dateOnlyFormat);
 
     /// <summary>Writes a TimeOnly field directly to the CSV output without boxing.</summary>
-    public void WriteField(TimeOnly value) => WriteSpanFormattableField(value, format: timeOnlyFormat, stackAllocSize: 32);
+    public void WriteField(TimeOnly value) => WriteSpanFormattableField(value, format: timeOnlyFormat);
 
     /// <summary>Writes a TimeSpan field directly to the CSV output without boxing.</summary>
-    public void WriteField(TimeSpan value) => WriteSpanFormattableField(value, format: timeSpanFormat, stackAllocSize: 64);
+    public void WriteField(TimeSpan value) => WriteSpanFormattableField(value, format: timeSpanFormat);
 
     /// <summary>Writes a Char field directly to the CSV output without boxing.</summary>
     public void WriteField(char value)
@@ -333,16 +305,16 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     }
 
     /// <summary>Writes a Half field directly to the CSV output without boxing.</summary>
-    public void WriteField(Half value) => WriteSpanFormattableField(value, format: numberFormat, stackAllocSize: 32);
+    public void WriteField(Half value) => WriteSpanFormattableField(value, format: numberFormat);
 
     /// <summary>Writes an Int128 field directly to the CSV output without boxing.</summary>
-    public void WriteField(Int128 value) => WriteSpanFormattableField(value, format: numberFormat, stackAllocSize: 64);
+    public void WriteField(Int128 value) => WriteSpanFormattableField(value, format: numberFormat);
 
     /// <summary>Writes a UInt128 field directly to the CSV output without boxing.</summary>
-    public void WriteField(UInt128 value) => WriteSpanFormattableField(value, format: numberFormat, stackAllocSize: 64);
+    public void WriteField(UInt128 value) => WriteSpanFormattableField(value, format: numberFormat);
 
     /// <summary>Writes a Guid field directly to the CSV output without boxing.</summary>
-    public void WriteField(Guid value) => WriteSpanFormattableField(value, format: null, stackAllocSize: 40);
+    public void WriteField(Guid value) => WriteSpanFormattableField(value, format: null);
 
     /// <summary>
     /// Writes an <see cref="ISpanFormattable"/> field directly to the CSV output with an explicit format string without boxing.
@@ -351,7 +323,7 @@ public sealed partial class CsvStreamWriter : IDisposable, IAsyncDisposable
     /// <param name="value">The value to write.</param>
     /// <param name="format">Optional format string; when <see langword="null"/>, default formatting is used.</param>
     public void WriteField<T>(T value, string? format) where T : ISpanFormattable
-        => WriteSpanFormattableField(value, format, stackAllocSize: 128);
+        => WriteSpanFormattableField(value, format);
 
     internal void WriteFormattedField(object? value)
     {

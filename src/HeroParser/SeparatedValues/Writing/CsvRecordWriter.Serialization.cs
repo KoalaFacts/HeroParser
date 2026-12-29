@@ -19,9 +19,9 @@ public sealed partial class CsvRecordWriter<T>
             return;
         }
 
-        if (directWriter is not null && writerOptions.ValidationMode != ValidationMode.Strict)
+        if (directWriter is not null)
         {
-            directWriter.WriteRecord(writer, record);
+            WriteRecordDirect(directWriter, writer, record, rowNumber);
             return;
         }
 
@@ -62,10 +62,7 @@ public sealed partial class CsvRecordWriter<T>
                     }
                 }
 
-                throw new CsvException(
-                    CsvErrorCode.ParseError,
-                    $"Row {rowNumber}, Column {i + 1}: Failed to get value for member '{accessor.MemberName}': {ex.Message}",
-                    ex);
+                throw CreateGetterException(accessor, i, rowNumber, ex);
             }
         }
 
@@ -90,21 +87,21 @@ public sealed partial class CsvRecordWriter<T>
         writer.WriteRowWithFormats(valuesBuffer, formatsBuffer);
     }
 
-    private async ValueTask WriteRecordInternalAsync(CsvAsyncStreamWriter writer, T record, int rowNumber, CancellationToken cancellationToken)
+    private ValueTask WriteRecordInternalAsync(CsvAsyncStreamWriter writer, T record, int rowNumber, CancellationToken cancellationToken)
     {
         if (record is null)
         {
             // Write empty row for null record
-            await writer.EndRowAsync(cancellationToken).ConfigureAwait(false);
-            return;
+            return writer.EndRowAsync(cancellationToken);
         }
 
-        if (directWriter is not null && writerOptions.ValidationMode != ValidationMode.Strict)
-        {
-            await directWriter.WriteRecordAsync(writer, record, cancellationToken).ConfigureAwait(false);
-            return;
-        }
+        return directWriter is not null
+            ? WriteRecordDirectAsync(directWriter, writer, record, rowNumber, cancellationToken)
+            : WriteRecordFromAccessorsAsync(writer, record, rowNumber, cancellationToken);
+    }
 
+    private async ValueTask WriteRecordFromAccessorsAsync(CsvAsyncStreamWriter writer, [DisallowNull] T record, int rowNumber, CancellationToken cancellationToken)
+    {
         // Use pre-allocated buffers instead of allocating per-record
         for (int i = 0; i < accessors.Length; i++)
         {
@@ -142,10 +139,7 @@ public sealed partial class CsvRecordWriter<T>
                     }
                 }
 
-                throw new CsvException(
-                    CsvErrorCode.ParseError,
-                    $"Row {rowNumber}, Column {i + 1}: Failed to get value for member '{accessor.MemberName}': {ex.Message}",
-                    ex);
+                throw CreateGetterException(accessor, i, rowNumber, ex);
             }
         }
 

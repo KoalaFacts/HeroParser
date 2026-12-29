@@ -241,7 +241,7 @@ public static partial class Csv
         options.Validate();
 
         using var stream = new CompressedFile(path).OpenWrite();
-        using var textWriter = new StreamWriter(stream, encoding);
+        using var textWriter = new CsvStreamTextWriter(stream, encoding, leaveOpen: false);
         using var writer = new CsvStreamWriter(textWriter, options);
         var recordWriter = CsvRecordWriterFactory.GetWriter<T>(options);
         recordWriter.WriteRecords(writer, records, options.WriteHeader);
@@ -353,7 +353,7 @@ public static partial class Csv
 
         options.Validate();
 
-        using var textWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
+        using var textWriter = new CsvStreamTextWriter(stream, encoding, leaveOpen);
         using var writer = new CsvStreamWriter(textWriter, options);
         var recordWriter = CsvRecordWriterFactory.GetWriter<T>(options);
         recordWriter.WriteRecords(writer, records, options.WriteHeader);

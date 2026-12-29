@@ -67,6 +67,13 @@ internal readonly ref partial struct Utf8SpanParser
     /// <summary>Attempts to parse the UTF-8 span as a <see cref="DateTime"/>.</summary>
     internal bool TryParseDateTime(IFormatProvider? provider, DateTimeStyles styles, out DateTime result)
     {
+        if (styles == DateTimeStyles.None &&
+            ReferenceEquals(provider, CultureInfo.InvariantCulture) &&
+            new FixedDateTimeFormat(IsoFormat(), provider).TryParse(utf8, out result))
+        {
+            return true;
+        }
+
         if (IsInvariant(provider) &&
             styles == DateTimeStyles.None &&
             Utf8Parser.TryParse(utf8, out result, out int consumed) &&
@@ -88,13 +95,18 @@ internal readonly ref partial struct Utf8SpanParser
         IFormatProvider? provider,
         DateTimeStyles styles,
         out DateTime result)
-        => TryParseDecodedExact(
+    {
+        if (styles == DateTimeStyles.None && new FixedDateTimeFormat(format, provider).TryParse(utf8, out result))
+            return true;
+
+        return TryParseDecodedExact(
             utf8,
             format,
             provider,
             styles,
             static (chars, fmt, p, st, out parsed) => DateTime.TryParseExact(chars, fmt, p, st, out parsed),
             out result);
+    }
 
     /// <summary>Attempts to parse the UTF-8 span as a <see cref="DateTimeOffset"/>.</summary>
     internal bool TryParseDateTimeOffset(
@@ -126,11 +138,20 @@ internal readonly ref partial struct Utf8SpanParser
         IFormatProvider? provider,
         DateTimeStyles styles,
         out DateOnly result)
-        => TryParseDecoded(
+    {
+        if (styles == DateTimeStyles.None &&
+            ReferenceEquals(provider, CultureInfo.InvariantCulture) &&
+            new FixedDateTimeFormat("yyyy-MM-dd", provider).TryParse(utf8, out result))
+        {
+            return true;
+        }
+
+        return TryParseDecoded(
             utf8,
             (Styles: styles, Provider: provider),
             static (chars, state, out parsed) => DateOnly.TryParse(chars, state.Provider, state.Styles, out parsed),
             out result);
+    }
 
     /// <summary>Attempts to parse the UTF-8 span as a <see cref="DateOnly"/> using an exact format.</summary>
     internal bool TryParseDateOnlyExact(
@@ -138,13 +159,18 @@ internal readonly ref partial struct Utf8SpanParser
         IFormatProvider? provider,
         DateTimeStyles styles,
         out DateOnly result)
-        => TryParseDecodedExact(
+    {
+        if (styles == DateTimeStyles.None && new FixedDateTimeFormat(format, provider).TryParse(utf8, out result))
+            return true;
+
+        return TryParseDecodedExact(
             utf8,
             format,
             provider,
             styles,
             static (chars, fmt, p, st, out parsed) => DateOnly.TryParseExact(chars, fmt, p, st, out parsed),
             out result);
+    }
 
     /// <summary>Attempts to parse the UTF-8 span as a <see cref="TimeOnly"/>.</summary>
     internal bool TryParseTimeOnly(
@@ -201,4 +227,7 @@ internal readonly ref partial struct Utf8SpanParser
             static (chars, fmt, p, _, out parsed) => TimeSpan.TryParseExact(chars, fmt, p, out parsed),
             out result);
 
+    // The ISO 8601 shape that a field of this length can have; the parser then checks it.
+    private ReadOnlySpan<char> IsoFormat()
+        => utf8.Length != 19 ? "yyyy-MM-dd" : utf8[10] == (byte)'T' ? "yyyy-MM-ddTHH:mm:ss" : "yyyy-MM-dd HH:mm:ss";
 }

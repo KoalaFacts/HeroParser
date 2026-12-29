@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Text;
+using HeroParser.Internal;
 
 namespace HeroParser.SeparatedValues.Reading.Shared;
 
@@ -76,7 +77,7 @@ internal readonly struct CsvPipeColumnText
             (enableQuotedFields && value.Contains(quoteByte));
         if (!hasSpecialCharacters)
         {
-            return Encoding.UTF8.GetString(value);
+            return new Utf8SpanParser(value).Decode();
         }
 
         return DecodeEscaped(value);

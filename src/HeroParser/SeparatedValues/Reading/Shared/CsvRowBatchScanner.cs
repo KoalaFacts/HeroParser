@@ -57,7 +57,10 @@ internal readonly partial struct CsvRowBatchScanner(CsvReadOptions options)
     /// Writes a chunk can add at worst: one entry per event plus one extra per row close, so
     /// <c>2 * chunk</c>, plus the final row close at end of data. Reserved before every chunk.
     /// </summary>
-    private const int CHUNK_RESERVE = (2 * MAX_CHUNK) + 2;
+    private const int CHUNK_RESERVE = (2 * MAX_CHUNK) + 2 + APPEND_BLOCK;
+
+    /// <summary>Entries one append may write past the real count; see <c>AppendDelimiters</c>.</summary>
+    private const int APPEND_BLOCK = 8;
 
     /// <summary>
     /// Smallest <c>ends</c> capacity that guarantees any row within <paramref name="maxColumns"/> fits
@@ -121,6 +124,7 @@ internal readonly partial struct CsvRowBatchScanner(CsvReadOptions options)
         internal int CurRowStartLine;     // SourceLine when the current row started
         internal int ErrorRowStart;       // -1, or the start of a row the per-row parser must re-parse
         internal bool InQuotes;
+        internal bool SawQuote;           // a quote character was scanned, in a complete row or not
         internal bool PendingCrInQuotes;
         internal bool SkipLeadingLf;      // previous chunk closed a row on a CR whose LF is the next chunk's first element
         internal bool SingleRow;          // stop after the first line terminator (per-row parser mode)
@@ -149,7 +153,8 @@ internal readonly partial struct CsvRowBatchScanner(CsvReadOptions options)
         out int nextPosition,
         out int nextSourceLine,
         out int errorRowStart,
-        out bool rewoundTrailingCr)
+        out bool rewoundTrailingCr,
+        out bool sawQuote)
         where T : unmanaged, IEquatable<T>
         where TTrack : struct
         where TQuotePolicy : struct
@@ -177,16 +182,16 @@ internal readonly partial struct CsvRowBatchScanner(CsvReadOptions options)
         ends[0] = start - 1;
         int endsCount = 1;
 
-        // AVX2 width choice by quote policy: the quoted path dispatches one chunk at a time, so 64-element
-        // pairs halve its per-chunk cost (measured -12% quoted, same runner, AVX-512 disabled). The unquoted
-        // 4-chunk block already holds four chunks and their line-ending compares; with pairs that is more
+        // AVX2 width choice: ScanFast and the quoted path dispatch one chunk at a time, so 64-element
+        // pairs halve its per-chunk cost (measured -12% quoted, same runner, AVX-512 disabled). ScanCore's
+        // unquoted 4-chunk block already holds four chunks and their line-ending compares; with pairs that is more
         // than the sixteen 256-bit registers and it spilled (+41-49% unquoted), so it keeps single vectors.
         // ARM64 AdvSimd and other 128-bit SIMD targets fall back to 16-element Vector128 lanes.
         var capabilities = HardwareCapabilities.Current;
         int position = capabilities.Avx512BWIsSupported
             ? ScanCore<T, Vector512<byte>, Avx512Lanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount)
             : capabilities.Avx2IsSupported
-                ? typeof(TQuotePolicy) == typeof(QuotesEnabled)
+                ? typeof(TQuotePolicy) == typeof(QuotesEnabled) || CanScanFast<T, TTrack>(ref ctx)
                     ? ScanCore<T, Vector256Pair, Avx2PairLanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount)
                     : ScanCore<T, Vector256<byte>, Avx2Lanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount)
                 : ScanCore<T, Vector128<byte>, Vector128Lanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount);
@@ -227,6 +232,7 @@ internal readonly partial struct CsvRowBatchScanner(CsvReadOptions options)
         // Drop a partial row (batch full or error row) so the next call re-scans it from its start.
         rowStarts[ctx.RowCount] = ctx.CurRowEndsStart;
 
+        sawQuote = ctx.SawQuote;
         errorRowStart = ctx.ErrorRowStart;
         if (errorRowStart >= 0)
         {

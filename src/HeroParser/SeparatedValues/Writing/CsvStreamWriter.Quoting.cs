@@ -207,6 +207,13 @@ public sealed partial class CsvStreamWriter
     {
         BeginField();
 
+        if (IsNumber<T>())
+        {
+            format ??= recordNumberFormat;
+            if (recordRanges is not null)
+                CheckRange(value);
+        }
+
         WriteSpanFormattableDirectly(value, format);
     }
 

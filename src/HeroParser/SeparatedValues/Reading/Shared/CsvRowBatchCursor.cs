@@ -63,6 +63,7 @@ internal sealed class CsvRowBatchCursor : IDisposable
     private int[]? sourceLines;
     private int rowCount;
     private int index;
+    private bool plainRows;         // no row of the batch holds a quote character
     private bool pendingPerRow;     // a flagged row follows the batch and must be parsed per-row once it drains
 
     private CsvRowBatchCursor(CsvReadOptions options, int endsCapacity)
@@ -79,6 +80,7 @@ internal sealed class CsvRowBatchCursor : IDisposable
     /// Creates a cursor when the options allow scan-ahead (see <see cref="CsvRowBatchScanner.IsSupported"/>),
     /// otherwise <see langword="null"/> so the caller stays on the per-row parser.
     /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public static CsvRowBatchCursor? TryCreate(CsvReadOptions options, int endsCapacity = CsvRowBatchScanner.DEFAULT_ENDS_CAPACITY)
     {
         if (!new CsvRowBatchScanner(options).IsSupported())
@@ -177,12 +179,14 @@ internal sealed class CsvRowBatchCursor : IDisposable
         var scanner = new CsvRowBatchScanner(options);
         rowCount = !trackLineNumbers
             ? (quotes
-                ? scanner.Scan<T, NoTrackLineNumbers, QuotesEnabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out int errorRowStart, out rewoundTrailingCr)
-                : scanner.Scan<T, NoTrackLineNumbers, QuotesDisabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr))
+                ? scanner.Scan<T, NoTrackLineNumbers, QuotesEnabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out int errorRowStart, out rewoundTrailingCr, out bool sawQuote)
+                : scanner.Scan<T, NoTrackLineNumbers, QuotesDisabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr, out sawQuote))
             : (quotes
-                ? scanner.Scan<T, TrackLineNumbers, QuotesEnabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr)
-                : scanner.Scan<T, TrackLineNumbers, QuotesDisabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr));
+                ? scanner.Scan<T, TrackLineNumbers, QuotesEnabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr, out sawQuote)
+                : scanner.Scan<T, TrackLineNumbers, QuotesDisabled>(window, 0, sourceLine, isFinalBlock, singleRow: false, endsSpan, rowStartsSpan, sourceLinesSpan, out consumed, out nextSourceLine, out errorRowStart, out rewoundTrailingCr, out sawQuote));
 
+        // Scan-ahead excludes escape characters, so without quotes every field is its own value.
+        plainRows = !sawQuote;
         index = 0;
         rowFlagged = errorRowStart >= 0;
         return rowCount;
@@ -222,10 +226,52 @@ internal sealed class CsvRowBatchCursor : IDisposable
             trackLineNumbers ? row.SourceLine : sourceLineFallback,
             options.TrimFields,
             baseOffset: row.RowStart,
-            parserOptions: options);
+            parserOptions: options,
+            isPlain: plainRows);
+    }
+
+    /// <summary>
+    /// Hands every pending row of the batch to a reader that steps through them itself with
+    /// <see cref="CreateRowAt{T}"/>. Returns their number.
+    /// </summary>
+    internal int TakeAll()
+    {
+        int rows = rowCount - index;
+        index = rowCount;
+        return rows;
+    }
+
+    /// <summary>
+    /// Builds row <paramref name="r"/> of a batch taken with <see cref="TakeAll"/>. <paramref name="buffer"/>
+    /// must be the buffer that was passed to <see cref="Advance{T}"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal CsvRow<T> CreateRowAt<T>(ReadOnlySpan<T> buffer, int r, int rowNumber)
+        where T : unmanaged, IEquatable<T>
+    {
+        int[]? e = ends;
+        if (e is null)
+            ThrowDisposed();
+
+        int[] starts = rowStarts!;
+        int endsStart = starts[r];
+        int endsLength = starts[r + 1] - endsStart;
+        var rowEnds = e.AsSpan(endsStart, endsLength);
+        int rowStart = rowEnds[0] + 1;
+        return new CsvRow<T>(
+            buffer.Slice(WindowBase + rowStart, rowEnds[^1] - rowStart),
+            rowEnds,
+            endsLength - 1,
+            rowNumber,
+            trackLineNumbers ? sourceLines![r] : rowNumber,
+            options.TrimFields,
+            baseOffset: rowStart,
+            parserOptions: options,
+            isPlain: plainRows);
     }
 
     /// <summary>Returns the pooled arrays; safe to call more than once.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
     public void Dispose()
     {
         var e = ends;

@@ -169,6 +169,20 @@ internal readonly struct CsvWriterEmitter
         }
     }
 
+    // Enum.TryFormat writes the same text as ToString(), without boxing the value.
+    private static void EmitEnumField(SourceBuilder builder, string valueExpr)
+    {
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("global::System.Span<char> name = stackalloc char[64];");
+        builder.AppendLine($"if (global::System.Enum.TryFormat({valueExpr}, name, out int length))");
+        builder.AppendLine("    writer.WriteField(name[..length]);");
+        builder.AppendLine("else");
+        builder.AppendLine($"    writer.WriteField({valueExpr}.ToString());");
+        builder.Unindent();
+        builder.AppendLine("}");
+    }
+
     private static void EmitCsvWriteFieldCore(SourceBuilder builder, string valueExpr, string baseType, bool isEnum, bool isCustomSpanFormattable, bool isCustomFormattable, string? format, bool isAsync)
     {
         // 1. Enums
@@ -177,7 +191,7 @@ internal readonly struct CsvWriterEmitter
             if (isAsync)
                 builder.AppendLine($"await writer.WriteFieldAsync({valueExpr}.ToString(), cancellationToken).ConfigureAwait(false);");
             else
-                builder.AppendLine($"writer.WriteField({valueExpr}.ToString());");
+                EmitEnumField(builder, valueExpr);
             return;
         }
 

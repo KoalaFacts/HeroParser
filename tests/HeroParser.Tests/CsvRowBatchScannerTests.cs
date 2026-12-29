@@ -472,8 +472,8 @@ public class CsvRowBatchScannerTests
         var lines = new int[1];
         var scanner = new CsvRowBatchScanner(options);
         int rows = options.EnableQuotedFields
-            ? scanner.Scan<byte, TrackLineNumbers, QuotesEnabled>(utf8, 0, 0, true, true, ends, rowStarts, lines, out int next, out int line, out int error, out _)
-            : scanner.Scan<byte, TrackLineNumbers, QuotesDisabled>(utf8, 0, 0, true, true, ends, rowStarts, lines, out next, out line, out error, out _);
+            ? scanner.Scan<byte, TrackLineNumbers, QuotesEnabled>(utf8, 0, 0, true, true, ends, rowStarts, lines, out int next, out int line, out int error, out _, out _)
+            : scanner.Scan<byte, TrackLineNumbers, QuotesDisabled>(utf8, 0, 0, true, true, ends, rowStarts, lines, out next, out line, out error, out _, out _);
         return new SingleScan(rows, next, line, error, ends, rowStarts);
     }
 
@@ -574,7 +574,7 @@ public class CsvRowBatchScannerTests
     {
         // Callers that own a per-row buffer (span reader, streaming readers, PipeReader) size it with this,
         // so ParseRow's SIMD path is taken. A buffer of MaxColumnCount + 1 would fall to the scalar loop.
-        Assert.Equal(100 + 2 + 130, CsvRowBatchScanner.MinEndsCapacity(100));
+        Assert.Equal(100 + 2 + 138, CsvRowBatchScanner.MinEndsCapacity(100));
         Assert.True(CsvRowBatchScanner.MinEndsCapacity(1) > 1 + 1);
     }
 

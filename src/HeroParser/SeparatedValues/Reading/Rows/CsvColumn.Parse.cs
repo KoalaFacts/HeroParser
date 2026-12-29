@@ -79,7 +79,8 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
     {
         if (typeof(T) == typeof(byte))
         {
-            return Utf8Parser.TryParse(GetByteSpan(), out result, out int consumed) && consumed == data.Length;
+            return new Utf8SpanParser(GetByteSpan()).TryParseShortInt32(out result) ||
+                (Utf8Parser.TryParse(GetByteSpan(), out result, out int consumed) && consumed == data.Length);
         }
         if (typeof(T) == typeof(char))
         {
@@ -239,7 +240,8 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
     {
         if (typeof(T) == typeof(byte))
         {
-            return Utf8Parser.TryParse(GetByteSpan(), out result, out int consumed) && consumed == data.Length;
+            return new PlainDecimal(CultureInfo.InvariantCulture).TryParse(GetByteSpan(), out result) ||
+                (Utf8Parser.TryParse(GetByteSpan(), out result, out int consumed) && consumed == data.Length);
         }
         if (typeof(T) == typeof(char))
         {

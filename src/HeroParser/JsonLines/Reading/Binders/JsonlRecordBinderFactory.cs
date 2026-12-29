@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
+using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
+using HeroParser.JsonLines.Writing.Binders;
 
 namespace HeroParser.JsonLines.Reading.Binders;
 
@@ -10,6 +12,7 @@ public static class JsonlRecordBinderFactory
 {
     private static readonly ConcurrentDictionary<Type, object> charBinders = new();
     private static readonly ConcurrentDictionary<Type, object> byteBinders = new();
+    private static readonly ConcurrentDictionary<Type, object> recordWriters = new();
     private static readonly ConcurrentDictionary<Type, object> validators = new();
     private static readonly ConcurrentDictionary<Type, (string ClrName, string? CustomJsonName)[]> requiredValueFields = new();
 
@@ -69,6 +72,24 @@ public static class JsonlRecordBinderFactory
 
         binder = null;
         return false;
+    }
+
+    /// <summary>
+    /// Registers a generated record writer for the specified record type.
+    /// </summary>
+    /// <typeparam name="T">The record type the writer handles.</typeparam>
+    /// <param name="writer">The writer instance.</param>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    public static void RegisterRecordWriter<T>(IJsonlRecordWriter<T> writer)
+    {
+        ArgumentNullException.ThrowIfNull(writer);
+        recordWriters[typeof(T)] = writer;
+    }
+
+    internal static bool TryGetRecordWriter<T>([NotNullWhen(true)] out IJsonlRecordWriter<T>? writer)
+    {
+        writer = recordWriters.TryGetValue(typeof(T), out object? registered) ? (IJsonlRecordWriter<T>)registered : null;
+        return writer is not null;
     }
 
     /// <summary>

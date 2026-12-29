@@ -94,7 +94,7 @@ await foreach (ChatExample example in Jsonl.Read<ChatExample>().FromFileAsync("t
 }
 ```
 
-Deserialization is performed by `System.Text.Json`. JSONL is line-delimited: HeroParser splits on `\n`, transparently strips `\r` from `\r\n`, removes any UTF-8 BOM, and enforces a per-line size cap (default 1 MiB).
+Records are read as `System.Text.Json` reads them. For types with `[GenerateBinder]`, generated code reads and writes common lines itself, which is faster, and leaves unusual input and custom serializer settings to `System.Text.Json`. JSONL is line-delimited: HeroParser splits on `\n`, transparently strips `\r` from `\r\n`, removes any UTF-8 BOM, and enforces a per-line size cap (default 1 MiB).
 
 > **.NET 8 and .NET 9:** if you reference `System.Text.Json` directly, stay on 10.0.x. Version 11 has no build for these targets, and the fallback build does not support `DateOnly` and `TimeOnly`. Such values can be written in the wrong format without an error, and reading them without `[GenerateBinder]` fails.
 

@@ -1,8 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
 using System.IO.Pipelines;
-using System.Runtime.CompilerServices;
-using System.Text;
-using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using HeroParser.Internal;
 
@@ -85,8 +82,7 @@ public sealed partial class JsonlRecordReaderBuilder<T>
     public JsonlRecordReader<T> FromText(string jsonl)
     {
         ArgumentNullException.ThrowIfNull(jsonl);
-        byte[] utf8 = Encoding.UTF8.GetBytes(jsonl);
-        return CreateReader(new MemoryStream(utf8, writable: false), leaveOpen: false);
+        return CreateReader(new Utf8TextStream(jsonl), leaveOpen: false);
     }
 
     /// <summary>
@@ -116,48 +112,13 @@ public sealed partial class JsonlRecordReaderBuilder<T>
     /// </summary>
     [RequiresUnreferencedCode("JSONL deserialization without a JsonTypeInfo<T> uses reflection. Call WithTypeInfo for AOT/trimming support.")]
     [RequiresDynamicCode("JSONL deserialization without a JsonTypeInfo<T> uses runtime code generation.")]
-    public async IAsyncEnumerable<T> FromFileAsync(
-        string path,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public IAsyncEnumerable<T> FromFileAsync(string path, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(path);
-
-        Stream stream = new CompressedFile(path).OpenRead(
-            bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await using var streamDisposal = stream.ConfigureAwait(false);
-
-        PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: JsonlPipeLineReader.STREAM_READ_SIZE));
-        bool bodyFaulted = false;
-        try
-        {
-            var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
-            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
-            while (true)
-            {
-                bool hasNext;
-                try
-                {
-                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    bodyFaulted = true;
-                    throw;
-                }
-
-                if (!hasNext)
-                {
-                    break;
-                }
-
-                yield return enumerator.Current;
-            }
-        }
-        finally
-        {
-            await CompletePipeOnExitAsync(pipe, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
-        }
+        // As before, a missing path is reported when enumeration starts.
+        return EnumerateStreamAsync(
+            () => new CompressedFile(path ?? throw new ArgumentNullException(nameof(path))).OpenAsyncSequentialRead(),
+            leaveOpen: false,
+            cancellationToken);
     }
 
     /// <summary>
@@ -165,48 +126,10 @@ public sealed partial class JsonlRecordReaderBuilder<T>
     /// </summary>
     [RequiresUnreferencedCode("JSONL deserialization without a JsonTypeInfo<T> uses reflection. Call WithTypeInfo for AOT/trimming support.")]
     [RequiresDynamicCode("JSONL deserialization without a JsonTypeInfo<T> uses runtime code generation.")]
-    public async IAsyncEnumerable<T> FromStreamAsync(
-        Stream stream,
-        bool leaveOpen = true,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public IAsyncEnumerable<T> FromStreamAsync(Stream stream, bool leaveOpen = true, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(stream);
-
-        PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: JsonlPipeLineReader.STREAM_READ_SIZE, leaveOpen: leaveOpen));
-        bool bodyFaulted = false;
-        try
-        {
-            var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
-            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
-            while (true)
-            {
-                bool hasNext;
-                try
-                {
-                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    bodyFaulted = true;
-                    throw;
-                }
-
-                if (!hasNext)
-                {
-                    break;
-                }
-
-                yield return enumerator.Current;
-            }
-        }
-        finally
-        {
-            await CompletePipeOnExitAsync(pipe, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
-        }
+        return EnumerateStreamAsync(() => stream ?? throw new ArgumentNullException(nameof(stream)), leaveOpen, cancellationToken);
     }
-
-    private static ValueTask CompletePipeOnExitAsync(PipeReader pipe, bool suppressCleanupFailure)
-        => PipeAbandonedReadRegistry.CompletePipeSafelyAsync(pipe, suppressCleanupFailure);
 
     /// <summary>
     /// Asynchronously reads records from a <see cref="PipeReader"/>.
@@ -219,80 +142,25 @@ public sealed partial class JsonlRecordReaderBuilder<T>
         return EnumeratePipeAsync(reader, cancellationToken);
     }
 
+    [RequiresUnreferencedCode("JSONL deserialization without a JsonTypeInfo<T> uses reflection. Call WithTypeInfo for AOT/trimming support.")]
+    [RequiresDynamicCode("JSONL deserialization without a JsonTypeInfo<T> uses runtime code generation.")]
     private IAsyncEnumerable<T> EnumeratePipeAsync(
         PipeReader reader,
         CancellationToken cancellationToken)
     {
         JsonlReadOptions options = BuildOptions();
-        Binders.IJsonlSourceBinder<byte, T>? binder = null;
-        if (options.SerializerOptions is null)
-            Binders.JsonlRecordBinderFactory.TryGetByteBinder<T>(out binder);
-        Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out var validator);
-        JsonSerializerOptions? effectiveSerializerOptions = binder is null || binder is Binders.IJsonlTryByteBinder<T>
-            ? BigIntegerJsonConverter.ResolveOptions(options.SerializerOptions)
-            : null;
-        JsonTypeInfo? activeTypeInfo = null;
-
-        return new JsonlPipeRecordEnumerator<T>(
-            reader,
-            options,
-            (bytes, lineNumber) => DeserializeLine(
-                bytes,
-                lineNumber,
-                binder,
-                validator,
-                effectiveSerializerOptions,
-                ref activeTypeInfo,
-                options.ValidationMode))
-            .EnumerateAsync(cancellationToken);
+        return new JsonlPipeRecordEnumerator<T>(reader, options, new JsonlLineDeserializer<T>(options)).EnumerateAsync(cancellationToken);
     }
 
-    private static T? DeserializeLine(
-        ReadOnlySpan<byte> bytes,
-        long lineNumber,
-        Binders.IJsonlSourceBinder<byte, T>? binder,
-        Binders.IJsonlRecordValidator<T>? validator,
-        JsonSerializerOptions? effectiveSerializerOptions,
-        ref JsonTypeInfo? activeTypeInfo,
-        Validation.ValidationMode validationMode)
+    [RequiresUnreferencedCode("JSONL deserialization without a JsonTypeInfo<T> uses reflection. Call WithTypeInfo for AOT/trimming support.")]
+    [RequiresDynamicCode("JSONL deserialization without a JsonTypeInfo<T> uses runtime code generation.")]
+    private IAsyncEnumerable<T> EnumerateStreamAsync(Func<Stream> openStream, bool leaveOpen, CancellationToken cancellationToken)
     {
-        if (binder is not null && default(T) is null && new JsonlValidationHelper().IsJsonNullLiteral(bytes))
+        // The settings of the builder count when enumeration starts.
+        return new JsonlStreamRecordEnumerator<T>(openStream, leaveOpen, () =>
         {
-            return default;
-        }
-
-        if (binder is Binders.IJsonlTryByteBinder<T> tryBinder && tryBinder.TryBind(bytes, out var bound))
-        {
-            return bound;
-        }
-
-        if (binder is not null && binder is not Binders.IJsonlTryByteBinder<T>)
-        {
-            return binder.Bind(bytes);
-        }
-
-        T? value = DeserializeReflectionInstance(bytes, effectiveSerializerOptions);
-        if (value is not null)
-        {
-            activeTypeInfo ??= TryGetReflectionTypeInfo(effectiveSerializerOptions);
-            JsonlReadContractValidator.Instance.ValidateDeserialized(
-                value,
-                bytes,
-                activeTypeInfo,
-                validator,
-                (int)Math.Min(lineNumber, int.MaxValue),
-                validationMode);
-        }
-        return value;
+            JsonlReadOptions options = BuildOptions();
+            return (options, new JsonlLineDeserializer<T>(options));
+        }).EnumerateAsync(cancellationToken);
     }
-
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Reflection path is gated by [RequiresUnreferencedCode] on the public async terminals; callers using WithTypeInfo never reach this branch.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Reflection path is gated by [RequiresDynamicCode] on the public async terminals; callers using WithTypeInfo never reach this branch.")]
-    private static T? DeserializeReflectionInstance(ReadOnlySpan<byte> utf8, JsonSerializerOptions? options)
-        => JsonSerializer.Deserialize<T>(utf8, options);
-
-    [UnconditionalSuppressMessage("Trimming", "IL2026", Justification = "Reflection path is gated by [RequiresUnreferencedCode] on the public async terminals; callers using WithTypeInfo never reach this branch.")]
-    [UnconditionalSuppressMessage("AOT", "IL3050", Justification = "Reflection path is gated by [RequiresDynamicCode] on the public async terminals; callers using WithTypeInfo never reach this branch.")]
-    private static JsonTypeInfo? TryGetReflectionTypeInfo(JsonSerializerOptions? options)
-        => options is null ? null : JsonlReadContractValidator.TryGetTypeInfo<T>(options);
 }

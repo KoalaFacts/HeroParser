@@ -20,6 +20,21 @@ internal sealed class JsonlReadContractValidator
     public static JsonTypeInfo? TryGetTypeInfo<T>(JsonSerializerOptions options)
         => options.TryGetTypeInfo(typeof(T), out JsonTypeInfo? typeInfo) ? typeInfo : null;
 
+    /// <summary>
+    /// Whether <see cref="ValidateDeserialized"/> has nothing left to check for records of exactly this type, once generated
+    /// code has checked the rules of <paramref name="checkedRuleCount"/> members.
+    /// </summary>
+    public static bool HasNoRulesBeyond(int checkedRuleCount, JsonTypeInfo typeInfo)
+    {
+        JsonlReadValidationContract contract = contractCache.GetValue(typeInfo, static ti => default(JsonlReadValidationContractBuilder).Resolve(ti));
+        return typeInfo.Properties.Count > 0
+            && !contract.HasTrimmedMetadata
+            && contract.UnenforceableRuleError is null
+            && contract.PayloadValueRules.Length == 0
+            && (contract.ValueRules.Length == checkedRuleCount
+                || (contract.ValueRules.Length == 0 && contract.RequiredFields.Length == 0));
+    }
+
     public void ValidateDeserialized<T>(
         T value,
         ReadOnlySpan<byte> utf8,

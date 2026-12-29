@@ -12,6 +12,7 @@ internal sealed record JsonlTypeDescriptor(
     bool IsValueType,
     bool CanGenerateBinder,
     bool CanRegisterValidator,
+    bool CanGenerateWriter,
     IReadOnlyList<JsonlMemberDescriptor> Members,
     IReadOnlyList<Diagnostic> Diagnostics);
 
@@ -32,7 +33,8 @@ internal sealed record JsonlMemberDescriptor(
     bool HasSetter,
     bool HasGetter,
     string? ParseFormat,
-    ParsedValidationRules Validation);
+    ParsedValidationRules Validation,
+    bool IsWritten = false);
 
 /// <summary>
 /// Shared constants and descriptor helpers for JSONL source generation.
@@ -183,16 +185,16 @@ internal readonly struct JsonlRecordDescriptorBuilder
         var diagnostics = new List<Diagnostic>();
         bool canGenerateBinder = true;
         bool canRegisterValidator = true;
+        bool canGenerateWriter = true;
 
         foreach (var iface in type.AllInterfaces)
         {
             ct.ThrowIfCancellationRequested();
             var ifaceName = iface.ToDisplayString();
             if (ifaceName is "System.Text.Json.Serialization.IJsonOnDeserializing" or "System.Text.Json.Serialization.IJsonOnDeserialized")
-            {
                 canGenerateBinder = false;
-                break;
-            }
+            if (ifaceName is "System.Text.Json.Serialization.IJsonOnSerializing" or "System.Text.Json.Serialization.IJsonOnSerialized")
+                canGenerateWriter = false;
         }
 
         bool hasPublicParameterlessCtor = type.IsValueType;
@@ -216,7 +218,10 @@ internal readonly struct JsonlRecordDescriptorBuilder
         {
             ct.ThrowIfCancellationRequested();
             if (new SymbolAttributes(current).FindFirst(jsonTypeContractAttributeNames) is not null)
+            {
                 canGenerateBinder = false;
+                canGenerateWriter = false;
+            }
 
             bool sameAssembly = SymbolEqualityComparer.Default.Equals(current.ContainingAssembly, type.ContainingAssembly);
             foreach (var rawMember in current.GetMembers())
@@ -228,6 +233,7 @@ internal readonly struct JsonlRecordDescriptorBuilder
                     new SymbolAttributes(rawMember).FindFirst(jsonMemberContractAttributeNames) is not null)
                 {
                     canGenerateBinder = false;
+                    canGenerateWriter = false;
                 }
             }
 
@@ -374,6 +380,14 @@ internal readonly struct JsonlRecordDescriptorBuilder
 
                 bool binderSetter = !isJsonIgnoredOnRead && hasSetter;
                 var typeMeta = new TypeMetadata(property.Type);
+                bool isWritten = hasGetter;
+                if (isWritten &&
+                    (hasAsymmetricIgnore
+                        || attrs.FindFirst(jsonPropertyContractAttributeNames) is not null
+                        || HasTypeJsonConverterAttribute(typeMeta.UnderlyingSymbol)))
+                {
+                    canGenerateWriter = false;
+                }
                 if (!isJsonIgnoredOnRead && HasTypeJsonConverterAttribute(typeMeta.UnderlyingSymbol))
                 {
                     canGenerateBinder = false;
@@ -384,6 +398,8 @@ internal readonly struct JsonlRecordDescriptorBuilder
 
                 if (!IsJsonlSupportedType(typeMeta))
                 {
+                    if (isWritten)
+                        canGenerateWriter = false;
                     if (propertyValidation.HasAnyRule)
                         canRegisterValidator = false;
 
@@ -421,14 +437,15 @@ internal readonly struct JsonlRecordDescriptorBuilder
                     binderSetter,
                     hasAccessibleGetter,
                     parsedAttrs.ParseFormat,
-                    propertyValidation));
+                    propertyValidation,
+                    isWritten));
             }
         }
 
         if (members.Count == 0 && diagnostics.Count == 0 && canRegisterValidator)
             return null;
 
-        return new JsonlTypeDescriptor(target.FullyQualifiedName, target.SafeClassName, type.IsValueType, canGenerateBinder, canRegisterValidator, members, diagnostics);
+        return new JsonlTypeDescriptor(target.FullyQualifiedName, target.SafeClassName, type.IsValueType, canGenerateBinder, canRegisterValidator, canGenerateWriter, members, diagnostics);
     }
 
     private static (string? HeaderName, string? CustomJsonName) ExtractMemberNames(SymbolAttributes attrs)

@@ -1,5 +1,4 @@
 using System.Diagnostics.CodeAnalysis;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using HeroParser.JsonLines.Reading;
@@ -27,8 +26,7 @@ public static partial class Jsonl
     public static IEnumerable<T> DeserializeRecords<T>(string jsonl, JsonlReadOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(jsonl);
-        byte[] bytes = Encoding.UTF8.GetBytes(jsonl);
-        using var stream = new MemoryStream(bytes, writable: false);
+        using var stream = new Utf8TextStream(jsonl);
         using var reader = new JsonlRecordReader<T>(stream, options);
         foreach (T record in reader)
             yield return record;
@@ -41,8 +39,7 @@ public static partial class Jsonl
     {
         ArgumentNullException.ThrowIfNull(jsonl);
         ArgumentNullException.ThrowIfNull(typeInfo);
-        byte[] bytes = Encoding.UTF8.GetBytes(jsonl);
-        return DeserializeRecordsFromBytes(bytes, typeInfo, options);
+        return EnumerateAndDispose(new JsonlRecordReader<T>(new Utf8TextStream(jsonl), typeInfo, options));
     }
 
     /// <summary>

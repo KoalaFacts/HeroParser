@@ -40,6 +40,12 @@ internal readonly struct JsonlBinderCodeEmitter
                 builder.AppendLine($"{JsonlGeneratorTypes.BINDER_FACTORY_TYPE}.RegisterCharBinder<{descriptor.FullyQualifiedName}>({charBinderClassName}.Instance);");
             }
 
+            if (JsonlRecordWriterEmitter.CanEmit(descriptor))
+            {
+                var writerClassName = $"global::{JsonlGeneratorTypes.GENERATED_NAMESPACE}.JsonlRecordWriter_{descriptor.SafeClassName}";
+                builder.AppendLine($"{JsonlGeneratorTypes.BINDER_FACTORY_TYPE}.RegisterRecordWriter<{descriptor.FullyQualifiedName}>({writerClassName}.Instance);");
+            }
+
             var validatorMembers = JsonlGeneratorTypes.GetValidatorMembers(descriptor.Members);
             if (descriptor.CanRegisterValidator)
             {
@@ -88,7 +94,8 @@ internal readonly struct JsonlBinderCodeEmitter
         var validatorMembers = JsonlGeneratorTypes.GetValidatorMembers(descriptor.Members);
         bool emitBinder = descriptor.CanGenerateBinder && binderMembers.Count > 0;
         bool emitValidator = descriptor.CanRegisterValidator && validatorMembers.Count > 0;
-        if (!emitBinder && !emitValidator)
+        bool emitWriter = JsonlRecordWriterEmitter.CanEmit(descriptor);
+        if (!emitBinder && !emitValidator && !emitWriter)
             return;
 
         var builder = new SourceBuilder(16384);
@@ -108,6 +115,9 @@ internal readonly struct JsonlBinderCodeEmitter
             var byteInterface = hasCustomParsable
                 ? $"global::HeroParser.JsonLines.Reading.Binders.IJsonlTryByteBinder<{descriptor.FullyQualifiedName}>"
                 : $"{JsonlGeneratorTypes.BINDER_INTERFACE_TYPE}byte, {descriptor.FullyQualifiedName}>";
+
+            if (JsonlLineCursorBinderEmitter.CanStandInForSerializer(binderMembers))
+                byteInterface += $", global::HeroParser.JsonLines.Reading.Binders.IJsonlSerializerStandIn<{descriptor.FullyQualifiedName}>";
 
             builder.AppendLine($"internal sealed class {binderClassName} : {byteInterface}");
             builder.AppendLine("{");
@@ -144,6 +154,17 @@ internal readonly struct JsonlBinderCodeEmitter
             var valueTypePresenceFlags = JsonlValidationEmitter.GetValueTypePresenceMembers(binderMembers);
             var inaccessibleGetterValidatedMembers = JsonlValidationEmitter.GetInaccessibleGetterValidatedMembers(binderMembers);
 
+            string? validateCall = null;
+            if (anyValidation)
+            {
+                var argList = new List<string> { "record" };
+                foreach (var m in valueTypePresenceFlags)
+                    argList.Add($"_has_{m.MemberName}");
+                foreach (var m in inaccessibleGetterValidatedMembers)
+                    argList.Add($"_val_{m.MemberName}");
+                validateCall = $"ValidateRecord({string.Join(", ", argList)});";
+            }
+
             if (hasCustomParsable)
             {
                 builder.AppendLine($"public {descriptor.FullyQualifiedName} Bind(ReadOnlySpan<byte> line)");
@@ -164,6 +185,8 @@ internal readonly struct JsonlBinderCodeEmitter
 
             builder.AppendLine("{");
             builder.Indent();
+            JsonlLineCursorBinderEmitter.EmitCall(builder, triesBinding: hasCustomParsable);
+            builder.AppendLine();
             builder.AppendLine("var reader = new Utf8JsonReader(line);");
             builder.AppendLine("if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)");
             builder.AppendLine("    throw new JsonException(\"Expected start of JSON object.\");");
@@ -190,15 +213,8 @@ internal readonly struct JsonlBinderCodeEmitter
             builder.Indent();
             builder.AppendLine("if (reader.Read())");
             builder.AppendLine("    throw new JsonException(\"Unexpected trailing JSON content after object.\");");
-            if (anyValidation)
-            {
-                var argList = new List<string> { "record" };
-                foreach (var m in valueTypePresenceFlags)
-                    argList.Add($"_has_{m.MemberName}");
-                foreach (var m in inaccessibleGetterValidatedMembers)
-                    argList.Add($"_val_{m.MemberName}");
-                builder.AppendLine($"ValidateRecord({string.Join(", ", argList)});");
-            }
+            if (validateCall is not null)
+                builder.AppendLine(validateCall);
             if (hasCustomParsable)
             {
                 builder.AppendLine("result = record;");
@@ -260,6 +276,9 @@ internal readonly struct JsonlBinderCodeEmitter
             builder.AppendLine("throw new JsonException(\"JSON object was truncated or malformed.\");");
             builder.Unindent();
             builder.AppendLine("}"); // end of Bind method
+
+            JsonlLineCursorBinderEmitter.Emit(
+                builder, descriptor, binderMembers, keyCandidatesByMember, validateCall, valueTypePresenceFlags, inaccessibleGetterValidatedMembers);
 
             if (anyValidation)
             {
@@ -404,6 +423,11 @@ internal readonly struct JsonlBinderCodeEmitter
         if (emitValidator)
         {
             JsonlValidationEmitter.EmitRecordValidatorClass(builder, descriptor, validatorMembers);
+        }
+
+        if (emitWriter)
+        {
+            JsonlRecordWriterEmitter.Emit(builder, descriptor);
         }
 
         context.AddSource($"JsonlInlineSourceBinder.{descriptor.SafeClassName}.g.cs", builder.ToString());

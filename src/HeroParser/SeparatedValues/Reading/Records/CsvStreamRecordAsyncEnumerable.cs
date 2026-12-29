@@ -168,7 +168,7 @@ internal sealed class CsvStreamRecordAsyncEnumerable<T>(
                 return false;
             }
 
-            if (!activeBinder.TryBind(row, row.LineNumber, out T record, errors: null))
+            if (!activeBinder.TryBind(row.ForBinding(), row.LineNumber, out T record, errors: null))
             {
                 return false;
             }

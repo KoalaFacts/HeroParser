@@ -67,7 +67,7 @@ public static partial class Csv
     {
         if (row.TryGetContiguousRow(out var contiguousRow))
         {
-            return binder.TryBind(contiguousRow, row.RowNumber, out result, errors: null);
+            return binder.TryBind(contiguousRow.ForBinding(), row.RowNumber, out result, errors: null);
         }
 
         int rowLength = checked((int)row.RawRecord.Length);
@@ -75,13 +75,13 @@ public static partial class Csv
         {
             Span<byte> scratch = stackalloc byte[rowLength];
             row.RawRecord.CopyTo(scratch);
-            return binder.TryBind(row.CreateContiguousRow(scratch), row.RowNumber, out result, errors: null);
+            return binder.TryBind(row.CreateContiguousRow(scratch).ForBinding(), row.RowNumber, out result, errors: null);
         }
 
         scratchBuffer = EnsureScratchBuffer(scratchBuffer, rowLength);
         var rentedScratch = scratchBuffer.AsSpan(0, rowLength);
         row.RawRecord.CopyTo(rentedScratch);
-        return binder.TryBind(row.CreateContiguousRow(rentedScratch), row.RowNumber, out result, errors: null);
+        return binder.TryBind(row.CreateContiguousRow(rentedScratch).ForBinding(), row.RowNumber, out result, errors: null);
     }
 
     private static byte[] EnsureScratchBuffer(byte[]? scratchBuffer, int requiredLength)

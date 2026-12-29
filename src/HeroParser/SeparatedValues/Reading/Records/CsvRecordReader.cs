@@ -166,7 +166,7 @@ public ref struct CsvRecordReader<TElement, T>
             {
                 try
                 {
-                    bound = binder!.TryBind(row, rowNumber, out result, errors);
+                    bound = binder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
                 }
                 catch (Exception ex)
                 {
@@ -178,7 +178,7 @@ public ref struct CsvRecordReader<TElement, T>
             }
             else
             {
-                bound = binder!.TryBind(row, rowNumber, out result, errors);
+                bound = binder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
             }
 
             if (!bound)
@@ -226,7 +226,7 @@ public ref struct CsvRecordReader<TElement, T>
             {
                 try
                 {
-                    bound = byteBinder!.TryBind(row, rowNumber, out result, errors);
+                    bound = byteBinder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
                 }
                 catch (Exception ex)
                 {
@@ -238,7 +238,7 @@ public ref struct CsvRecordReader<TElement, T>
             }
             else
             {
-                bound = byteBinder!.TryBind(row, rowNumber, out result, errors);
+                bound = byteBinder!.TryBind(row.ForBinding(), rowNumber, out result, errors);
             }
 
             if (!bound)

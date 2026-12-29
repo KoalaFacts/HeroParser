@@ -12,6 +12,10 @@ internal readonly struct CsvWriterQuoting(
     char quote,
     IReadOnlySet<char>? additionalDangerousChars = null)
 {
+    /// <summary>Checks that a value needs neither quotes nor injection protection under any setting.</summary>
+    internal bool IsPlain(ReadOnlySpan<char> value)
+        => !IsDangerousField(value) && !AnalyzeFieldForQuoting(value).needsQuoting;
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal (bool needsQuoting, int quoteCount) AnalyzeFieldForQuoting(ReadOnlySpan<char> value)
     {

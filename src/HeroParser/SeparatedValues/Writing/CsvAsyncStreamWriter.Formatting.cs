@@ -181,7 +181,7 @@ public sealed partial class CsvAsyncStreamWriter
         {
             // Format directly into char buffer - zero allocation
             var targetSpan = charBuffer.AsSpan(charBufferPosition, MAX_STACK_ALLOC_SIZE);
-            if (value.TryFormat(targetSpan, out int charsWritten, format, culture))
+            if (valueFormatter.TryFormat(value, format, targetSpan, out int charsWritten))
             {
                 if (maxFieldSize.HasValue && charsWritten > maxFieldSize.Value)
                 {
@@ -190,9 +190,9 @@ public sealed partial class CsvAsyncStreamWriter
                         $"Field size {charsWritten} exceeds maximum of {maxFieldSize.Value}");
                 }
 
-                // For numeric types in WhenNeeded mode without injection protection, most don't need quoting.
+                // Most formatted values need neither quoting nor injection protection.
                 if (quoteStyle != QuoteStyle.Always &&
-                    injectionProtection == CsvInjectionProtection.None &&
+                    (injectionProtection == CsvInjectionProtection.None || !quoting.IsDangerousField(targetSpan[..charsWritten])) &&
                     (quoteStyle == QuoteStyle.Never ||
                      !quoting.AnalyzeFieldForQuoting(targetSpan[..charsWritten]).needsQuoting))
                 {

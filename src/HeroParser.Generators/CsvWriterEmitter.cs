@@ -53,28 +53,13 @@ internal readonly struct CsvWriterEmitter
         builder.Unindent();
         builder.AppendLine("}");
 
-        bool needsCustomSpanFormattableHelper = false;
         bool needsCustomFormattableHelper = false;
         foreach (var m in members)
         {
             if (m.IsEnum || IsBuiltInCsvWriteType(m.BaseTypeName))
                 continue;
-            if (m.IsSpanFormattable)
-                needsCustomSpanFormattableHelper = true;
-            else if (m.IsFormattable)
+            if (!m.IsSpanFormattable && m.IsFormattable)
                 needsCustomFormattableHelper = true;
-        }
-
-        if (needsCustomSpanFormattableHelper)
-        {
-            builder.AppendLine();
-            builder.AppendLine("private static bool TryFormatSpan<TValue>(TValue value, global::System.Span<char> destination, out int written, string? format, global::System.IFormatProvider? provider)");
-            builder.AppendLine("    where TValue : global::System.ISpanFormattable");
-            builder.AppendLine("    => value.TryFormat(destination, out written, format, provider);");
-            builder.AppendLine();
-            builder.AppendLine("private static string FormatSpanToString<TValue>(TValue value, string? format, global::System.IFormatProvider? provider)");
-            builder.AppendLine("    where TValue : global::System.ISpanFormattable");
-            builder.AppendLine("    => ((global::System.IFormattable)value).ToString(format, provider);");
         }
 
         if (needsCustomFormattableHelper)
@@ -296,28 +281,12 @@ internal readonly struct CsvWriterEmitter
             }
             else
             {
-                builder.AppendLine("{");
-                builder.Indent();
-                builder.AppendLine("global::System.Span<char> tmp = stackalloc char[128];");
-                builder.AppendLine($"if ({valueExpr}.TryFormat(tmp, out int written, {formatArg}, writer.Culture))");
-                builder.AppendLine("{");
-                builder.Indent();
-                builder.AppendLine("writer.WriteField(tmp[..written]);");
-                builder.Unindent();
-                builder.AppendLine("}");
-                builder.AppendLine("else");
-                builder.AppendLine("{");
-                builder.Indent();
-                builder.AppendLine($"writer.WriteField({valueExpr}.ToString({formatArg}, writer.Culture));");
-                builder.Unindent();
-                builder.AppendLine("}");
-                builder.Unindent();
-                builder.AppendLine("}");
+                builder.AppendLine($"writer.WriteField({valueExpr}, {formatArg});");
             }
             return;
         }
 
-        // 5. Custom ISpanFormattable (uses generic helper on sync fallback and direct generic WriteFieldAsync on async)
+        // 5. Custom ISpanFormattable (the generic overloads also reach explicit interface implementations)
         if (isCustomSpanFormattable)
         {
             var formatArg = format != null ? new CSharpStringLiteral(format).Quoted : "null";
@@ -327,23 +296,7 @@ internal readonly struct CsvWriterEmitter
             }
             else
             {
-                builder.AppendLine("{");
-                builder.Indent();
-                builder.AppendLine("global::System.Span<char> tmp = stackalloc char[128];");
-                builder.AppendLine($"if (TryFormatSpan({valueExpr}, tmp, out int written, {formatArg}, writer.Culture))");
-                builder.AppendLine("{");
-                builder.Indent();
-                builder.AppendLine("writer.WriteField(tmp[..written]);");
-                builder.Unindent();
-                builder.AppendLine("}");
-                builder.AppendLine("else");
-                builder.AppendLine("{");
-                builder.Indent();
-                builder.AppendLine($"writer.WriteField(FormatSpanToString({valueExpr}, {formatArg}, writer.Culture));");
-                builder.Unindent();
-                builder.AppendLine("}");
-                builder.Unindent();
-                builder.AppendLine("}");
+                builder.AppendLine($"writer.WriteField({valueExpr}, {formatArg});");
             }
             return;
         }

@@ -6,7 +6,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [3.1.0] - 2026-12-27
 
-HeroParser 3.1.0 speeds up async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
+HeroParser 3.1.0 speeds up reading and writing CSV records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
 
 ### Added
 - `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server, so AI clients such as Claude Code or VS Code can inspect, validate, profile, read, and convert tabular files in the directories you list. It writes files only when converting, and never overwrites one. The native binaries include it; the .NET tool needs the .NET 10 runtime or later for it. It supports protocol versions 2026-07-28 and 2025-11-25. See [the CLI guide](docs/cli.md#310-mcp-ai).
@@ -29,6 +29,12 @@ These are medians on one Windows 11 computer with .NET 10 and four-column rows. 
 - **CSV from a `Pipe` or network body**: the fast SIMD scanner now also runs when the data arrives in several segments. This does not speed up `PipeReader.Create(stream)` over your own file. There, a 64 KB buffer helps; see the performance tip in [PipeReader integration](docs/csv.md#63-pipereader-integration).
 - **JSONL files and streams**: async reads now ask for up to 64 KB at a time instead of 4 KB.
 
+Reading and writing CSV records with `[GenerateBinder]` is also faster, most of all for records with dates and for writes with the default options:
+
+- **Dates**: fixed-width numeric formats such as `yyyy-MM-dd`, `dd/MM/yyyy`, or `yyyy-MM-dd HH:mm:ss` are now read and written without the general .NET date parser. This is the largest part of the read gain.
+- **Reading**: a row without quotes is now searched for them once, not once for each field.
+- **Writing**: the generated writer now also runs with the default options. Before, it ran only with `ValidationMode.Lenient`, and the default boxed every value. Records with `[Validate]` rules, `OnError`, `WithNullValue`, `WithNumberFormat`, or `AlwaysQuote` still use the slower way. Synchronous writes to a file or stream also allocate less memory.
+
 Earlier changes in this release, as less time than the code before each change, from the project's CI benchmarks on .NET 10:
 
 - `Csv.CreateAsyncStreamReader`: about 14% to 37% from cheaper per-row work. When reading files, a larger default buffer saved a further 2% to 11%.
@@ -45,6 +51,7 @@ Earlier changes in this release, as less time than the code before each change, 
 - `heroparser convert` now keeps an existing output file if the conversion fails, instead of leaving it damaged. This fixes CSV/TSV to JSONL, JSONL to CSV/TSV, and Excel to CSV or JSONL; the other conversions already did this.
 - `Csv.CreateAsyncStreamReader` no longer returns extra rows when a comment character is set and a read ends inside a comment line.
 - Multi-schema CSV streaming reads (`Csv.Read().WithMultiSchema()` with a file or stream) no longer return part of a comment line as a record, or fail on it, when a read ends inside that comment.
+- `Csv.Write<T>()` with `ValidationMode.Lenient` and `[GenerateBinder]` no longer ignores `WithMap`, `WithNullValue`, `WithNumberFormat`, `OnError`, and enum formats.
 - `SourceLineNumber` is no longer one too low after a quoted field with two carriage returns in a row. This happened only at some positions in the data.
 
 ### Upgrade notes

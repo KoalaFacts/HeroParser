@@ -158,23 +158,45 @@ public sealed partial class CsvStreamWriter
     }
 
     /// <summary>
-    /// Writes an ISpanFormattable value directly to the output buffer when possible.
+    /// Formats a value straight into the output buffer, and moves it out again only in the uncommon
+    /// case that it needs quoting, protection, or a size check.
     /// </summary>
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteSpanFormattableDirectly<T>(T value, string? format) where T : ISpanFormattable
     {
-        // Try stack allocation first for small values
-        Span<char> stackBuffer = stackalloc char[MAX_STACK_ALLOC_SIZE];
+        if (buffer.Length - bufferPosition < MAX_STACK_ALLOC_SIZE)
+            FlushBuffer();
 
-        if (value.TryFormat(stackBuffer, out int charsWritten, format, culture))
+        Span<char> destination = buffer.AsSpan(bufferPosition);
+        if (!valueFormatter.TryFormat(value, format, destination, out int charsWritten))
         {
-            WriteFieldValue(stackBuffer[..charsWritten]);
-        }
-        else
-        {
-            // Fall back to string allocation for large values
             WriteFieldValue(value.ToString(format, culture).AsSpan());
+            return;
         }
+
+        ReadOnlySpan<char> field = destination[..charsWritten];
+        if (writesPlainFields &&
+            (injectionProtection == CsvInjectionProtection.None || !quoting.IsDangerousField(field)) &&
+            !quoting.AnalyzeFieldForQuoting(field).needsQuoting)
+        {
+            bufferPosition += charsWritten;
+            return;
+        }
+
+        RewriteField(field);
+    }
+
+    // Takes a field that was formatted into the free part of the buffer and writes it with quotes or protection.
+    private void RewriteField(ReadOnlySpan<char> field)
+    {
+        if (field.Length > MAX_STACK_ALLOC_SIZE)
+        {
+            WriteFieldValue(field.ToString().AsSpan());
+            return;
+        }
+
+        Span<char> copy = stackalloc char[MAX_STACK_ALLOC_SIZE];
+        field.CopyTo(copy);
+        WriteFieldValue(copy[..field.Length]);
     }
 
     private void WriteSpanFormattable(ISpanFormattable value, string? format)

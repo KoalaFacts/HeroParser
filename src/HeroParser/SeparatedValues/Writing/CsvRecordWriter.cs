@@ -37,7 +37,6 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
     private readonly CsvWriteOptions writerOptions;
     private readonly CsvEmptyColumnScanner emptyColumnScanner;
     private readonly bool needsEmptyColumnScan;
-    private readonly ICsvSourceWriter<T>? directWriter;
 
     // Reusable arrays to eliminate per-record allocations
     private readonly object?[] valuesBuffer;
@@ -56,7 +55,6 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
         accessors = propertyCache.GetOrAdd(typeof(T), BuildAccessors);
         emptyColumnScanner = CreateEmptyColumnScanner();
         needsEmptyColumnScan = emptyColumnScanner.NeedsScan;
-        directWriter = CsvRecordWriterFactory.GetDirectWriter<T>();
 
         // Pre-allocate buffers based on accessor count
         int count = accessors.Length;
@@ -81,7 +79,6 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
         accessors = InstantiateAccessors(templates);
         emptyColumnScanner = CreateEmptyColumnScanner();
         needsEmptyColumnScan = emptyColumnScanner.NeedsScan;
-        directWriter = CsvRecordWriterFactory.GetDirectWriter<T>();
 
         // Pre-allocate buffers based on accessor count
         int count = accessors.Length;
@@ -144,7 +141,9 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
                 template.Format,
                 template.ExcludeFromWriteIfAllEmpty,
                 obj => template.Getter((T)obj),
-                template.Validation);
+                template.Validation,
+                isFormattedEnum: template.Format is not null &&
+                    (Nullable.GetUnderlyingType(template.SourceType) ?? template.SourceType).IsEnum);
         }
         return result;
     }
@@ -437,13 +436,14 @@ public sealed partial class CsvRecordWriter<T> : ICsvRecordWriter<T>
         return accessors;
     }
 
-    private sealed class PropertyAccessor(string memberName, string headerName, string? format, bool excludeFromWriteIfAllEmpty, Func<object, object?> getter, WritePropertyValidation? validation = null)
+    private sealed class PropertyAccessor(string memberName, string headerName, string? format, bool excludeFromWriteIfAllEmpty, Func<object, object?> getter, WritePropertyValidation? validation = null, bool isFormattedEnum = false)
     {
         public string MemberName { get; } = memberName;
         public string HeaderName { get; } = headerName;
         public string? Format { get; } = format;
         public bool ExcludeFromWriteIfAllEmpty { get; } = excludeFromWriteIfAllEmpty;
         public WritePropertyValidation? Validation { get; } = validation;
+        public bool IsFormattedEnum { get; } = isFormattedEnum;
         private readonly Func<object, object?> getter = getter;
 
         public object? GetValue(object instance) => getter(instance);

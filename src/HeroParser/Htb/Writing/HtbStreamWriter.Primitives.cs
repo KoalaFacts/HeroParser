@@ -100,8 +100,9 @@ public partial class HtbStreamWriter
     internal void WriteText(ReadOnlySpan<char> val)
     {
         // With room for the longest encoding (3 bytes per char), encode first and store the length afterwards.
+        // Multiplied, not divided: a negative rest divided by 3 rounds to 0 and would let an empty value pass.
         int start = bufferPos + 4;
-        if (val.Length <= (reserveLimit - start) / 3)
+        if (3L * val.Length <= reserveLimit - start)
         {
             int length = EncodeUtf8(val, buffer.AsSpan(start));
             BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos), length);

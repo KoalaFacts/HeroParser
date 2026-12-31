@@ -309,10 +309,10 @@ async function run() {
     precisionRows[0].Over15 !== "1234567890123456" ||
     precisionRows[0].ExactDec15 !== "1.23456789012345" ||
     precisionRows[0].OverDec15 !== "1.234567890123456" ||
-    !precisionSheetXml.includes('<c r="A2" ><v>999999999999999</v></c>') ||
-    precisionSheetXml.includes('<c r="B2" ><v>') ||
-    !precisionSheetXml.includes('<c r="C2" ><v>1.23456789012345</v></c>') ||
-    precisionSheetXml.includes('<c r="D2" ><v>')
+    !precisionSheetXml.includes('<c r="A2"><v>999999999999999</v></c>') ||
+    precisionSheetXml.includes('<c r="B2"><v>') ||
+    !precisionSheetXml.includes('<c r="C2"><v>1.23456789012345</v></c>') ||
+    precisionSheetXml.includes('<c r="D2"><v>')
   ) {
     throw new Error(
       `WASM Excel 15-digit precision check failed! Rows=${JSON.stringify(precisionRows)}, Xml=${precisionSheetXml}`,

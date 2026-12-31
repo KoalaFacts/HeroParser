@@ -58,6 +58,15 @@ public class XlsxUnusualInputTests
     }
 
     [Fact]
+    public void CreateRow_MoreTextThanARowMayHold_Throws()
+    {
+        // Types without a generated binder are bound from strings.
+        string[] cells = [.. Enumerable.Repeat(new string('a', 1_000_000), 1_000)];
+
+        Assert.Throws<ExcelException>(() => { new XlsxRowAdapter().CreateRow(cells, 1); });
+    }
+
+    [Fact]
     public void ReadTag_VeryLongTagInSmallPieces_IsScannedInLinearTime()
     {
         byte[] document = Encoding.UTF8.GetBytes($"<a b=\"{new string('x', 20_000_000)}\"></a>");

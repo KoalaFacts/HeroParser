@@ -37,6 +37,13 @@ internal sealed class XlsxRowBuffer : CsvRowStrings, IDisposable
     /// <summary>The number of cells read so far, which can be lower than the column count.</summary>
     public int CellCount => cells.Count;
 
+    /// <summary>Throws when the text of a row, in bytes or characters, is over <see cref="MAX_ROW_BYTES"/>.</summary>
+    internal static void CheckRowSize(long size)
+    {
+        if (size > MAX_ROW_BYTES)
+            throw new ExcelException($"A worksheet row holds more than {MAX_ROW_BYTES} bytes of text.");
+    }
+
     public void Clear()
     {
         cells.Clear();
@@ -99,9 +106,7 @@ internal sealed class XlsxRowBuffer : CsvRowStrings, IDisposable
     public void EndCell()
     {
         current.End = Text.Length;
-        if (current.End > MAX_ROW_BYTES)
-            throw new ExcelException($"A worksheet row holds more than {MAX_ROW_BYTES} bytes of text.");
-
+        CheckRowSize(current.End);
         cells.Add(current);
         if (ordered)
             columnEnds[current.Column + 1] = Text.Length;

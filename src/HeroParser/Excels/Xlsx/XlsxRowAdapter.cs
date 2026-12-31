@@ -83,7 +83,7 @@ internal sealed class XlsxRowAdapter : CsvRowStrings
 
     private static int CalculateBufferSize(string[] cells)
     {
-        int size = 0;
+        long size = 0;
         for (int i = 0; i < cells.Length; i++)
         {
             size += cells[i].Length;
@@ -91,6 +91,7 @@ internal sealed class XlsxRowAdapter : CsvRowStrings
         // Add space for delimiters between cells
         if (cells.Length > 1)
             size += cells.Length - 1;
-        return size;
+        XlsxRowBuffer.CheckRowSize(size);
+        return (int)size;
     }
 }

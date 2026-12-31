@@ -37,10 +37,18 @@ public sealed partial class HtbRecordReader<T>
                 {
                     return ValueTask.FromException<bool>(ex);
                 }
+                return SkipFailedRecordAndReadNextAsync(cancellationToken);
             }
         }
 
         return ReadNextUnbufferedAsync(cancellationToken);
+    }
+
+    [RequiresUnreferencedCode("Reflection-based HTB deserialization requires dynamic binding which is not Native AOT-safe.")]
+    private async ValueTask<bool> SkipFailedRecordAndReadNextAsync(CancellationToken cancellationToken)
+    {
+        await SkipRestOfFailedRecordAsync(cancellationToken).ConfigureAwait(false);
+        return await ReadNextUnbufferedAsync(cancellationToken).ConfigureAwait(false);
     }
 
     [RequiresUnreferencedCode("Reflection-based HTB deserialization requires dynamic binding which is not Native AOT-safe.")]
@@ -88,6 +96,7 @@ public sealed partial class HtbRecordReader<T>
                     {
                         throw;
                     }
+                    await SkipRestOfFailedRecordAsync(cancellationToken).ConfigureAwait(false);
                 }
             }
 
@@ -126,12 +135,14 @@ public sealed partial class HtbRecordReader<T>
     private async ValueTask<T> ReadRecordByColumnAsync(CancellationToken cancellationToken)
     {
         await ReadMaskAsync(nullMask, cancellationToken).ConfigureAwait(false);
+        StartValues(wholeRecord: false);
 
         T rec = new();
         for (int i = 0; i < columnTypes.Length; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            bool isNull = (nullMask[i / 8] & (1 << (i % 8))) != 0;
+            StartColumn(i);
+            bool isNull = IsNull(i);
             if (binder!.IsColumnBound(i))
             {
                 await binder.BindFieldAsync(rec, i, this, isNull).ConfigureAwait(false);
@@ -141,6 +152,7 @@ public sealed partial class HtbRecordReader<T>
                 await SkipColumnValueAsync(columnTypes[i], cancellationToken).ConfigureAwait(false);
             }
         }
+        EndValues();
         return rec;
     }
 }

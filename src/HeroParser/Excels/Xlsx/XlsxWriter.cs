@@ -1,13 +1,10 @@
-using System.Buffers;
-using System.Globalization;
-using System.IO.Compression;
 using System.Text;
 using System.Xml;
 using HeroParser.Excels.Core;
 
 namespace HeroParser.Excels.Xlsx;
 
-// Creates a valid .xlsx ZIP package by writing XML parts using XmlWriter.
+// Creates a valid .xlsx ZIP package by writing its XML parts as UTF-8.
 // Usage:
 //   using var writer = new XlsxWriter(stream);
 //   var sheet = writer.StartSheet("Sheet1");
@@ -32,7 +29,10 @@ public sealed partial class XlsxWriter : IDisposable
     // Style index 0 = General (default), style index 1 = date format
     private const int DATE_STYLE_INDEX = 1;
 
-    private readonly ZipArchive archive;
+    // Most workbooks register no style of their own.
+    private static readonly Lazy<byte[]> defaultStyles = new(() => CreateStyles(new XlsxStyleRegistry()));
+
+    private readonly XlsxPackageWriter package;
     private readonly XlsxSharedStringTable sharedStrings;
     private readonly XlsxStyleRegistry styleRegistry = new();
     private readonly List<string> sheetNames = [];
@@ -82,7 +82,7 @@ public sealed partial class XlsxWriter : IDisposable
         XlsxSharedStringTable sharedStrings)
     {
         this.sharedStrings = sharedStrings ?? throw new ArgumentNullException(nameof(sharedStrings));
-        archive = new ZipArchive(stream, ZipArchiveMode.Create, leaveOpen: leaveOpen);
+        package = new XlsxPackageWriter(stream, leaveOpen);
         this.injectionProtection = injectionProtection;
     }
 
@@ -112,9 +112,7 @@ public sealed partial class XlsxWriter : IDisposable
         int sheetIndex = sheetNames.Count + 1;
         sheetNames.Add(name);
 
-        var entryName = $"xl/worksheets/sheet{sheetIndex}.xml";
-        var entry = archive.CreateEntry(entryName);
-        return new SheetWriter(entry.Open(), sharedStrings, injectionProtection);
+        return new SheetWriter(package.OpenPart($"xl/worksheets/sheet{sheetIndex}.xml"), sharedStrings, injectionProtection);
     }
 
     /// <summary>Finalises the workbook by writing package-level XML parts and disposes the archive.</summary>
@@ -132,12 +130,12 @@ public sealed partial class XlsxWriter : IDisposable
             WriteWorkbook();
             WriteWorkbookRels();
             WriteSharedStrings();
-            using var stylesXml = OpenXmlWriter("xl/styles.xml");
-            new XlsxStylesheetWriter(styleRegistry).WriteTo(stylesXml);
+            WriteStyles();
         }
         finally
         {
-            archive.Dispose();
+            sharedStrings.Dispose();
+            package.Dispose();
         }
     }
 
@@ -145,164 +143,110 @@ public sealed partial class XlsxWriter : IDisposable
 
     private void WriteContentTypes()
     {
-        using var xmlWriter = OpenXmlWriter("[Content_Types].xml");
-
-        xmlWriter.WriteStartDocument(standalone: true);
-        xmlWriter.WriteStartElement("Types", "http://schemas.openxmlformats.org/package/2006/content-types");
-
-        WriteEmptyElement(xmlWriter, "Default",
-            ("Extension", "rels"),
-            ("ContentType", "application/vnd.openxmlformats-package.relationships+xml"));
-
-        WriteEmptyElement(xmlWriter, "Default",
-            ("Extension", "xml"),
-            ("ContentType", "application/xml"));
-
-        WriteEmptyElement(xmlWriter, "Override",
-            ("PartName", "/xl/workbook.xml"),
-            ("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"));
-
-        WriteEmptyElement(xmlWriter, "Override",
-            ("PartName", "/xl/sharedStrings.xml"),
-            ("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"));
-
-        WriteEmptyElement(xmlWriter, "Override",
-            ("PartName", "/xl/styles.xml"),
-            ("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"));
-
+        using var part = package.OpenPart("[Content_Types].xml");
+        part.Write("""
+            <?xml version="1.0" encoding="utf-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml" /><Default Extension="xml" ContentType="application/xml" /><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml" /><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml" /><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml" />
+            """u8);
         for (int i = 1; i <= sheetNames.Count; i++)
         {
-            WriteEmptyElement(xmlWriter, "Override",
-                ("PartName", $"/xl/worksheets/sheet{i}.xml"),
-                ("ContentType", "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"));
+            part.Write("<Override PartName=\"/xl/worksheets/sheet"u8);
+            part.Write(i);
+            part.Write(".xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\" />"u8);
         }
-
-        xmlWriter.WriteEndElement(); // Types
-        xmlWriter.WriteEndDocument();
+        part.Write("</Types>"u8);
     }
 
     private void WriteRootRels()
     {
-        using var xmlWriter = OpenXmlWriter("_rels/.rels");
-        const string ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-
-        xmlWriter.WriteStartDocument(standalone: true);
-        xmlWriter.WriteStartElement("Relationships", ns);
-
-        WriteEmptyElement(xmlWriter, "Relationship",
-            ("Id", "rId1"),
-            ("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument"),
-            ("Target", "xl/workbook.xml"));
-
-        xmlWriter.WriteEndElement();
-        xmlWriter.WriteEndDocument();
+        using var part = package.OpenPart("_rels/.rels");
+        part.Write("""
+            <?xml version="1.0" encoding="utf-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml" /></Relationships>
+            """u8);
     }
 
     private void WriteWorkbook()
     {
-        using var xmlWriter = OpenXmlWriter("xl/workbook.xml");
-        const string ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-        const string rNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
-
-        xmlWriter.WriteStartDocument(standalone: true);
-        xmlWriter.WriteStartElement("workbook", ns);
-        xmlWriter.WriteAttributeString("xmlns", "r", null, rNs);
-
-        xmlWriter.WriteStartElement("sheets", ns);
-        for (int i = 0; i < sheetNames.Count; i++)
+        using var part = package.OpenPart("xl/workbook.xml");
+        part.Write("""
+            <?xml version="1.0" encoding="utf-8" standalone="yes"?><workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets>
+            """u8);
+        for (int i = 1; i <= sheetNames.Count; i++)
         {
-            xmlWriter.WriteStartElement("sheet", ns);
-            xmlWriter.WriteAttributeString("name", sheetNames[i]);
-            xmlWriter.WriteAttributeString("sheetId", (i + 1).ToString());
-            xmlWriter.WriteAttributeString("id", rNs, $"rId{i + 1}");
-            xmlWriter.WriteEndElement();
+            part.Write("<sheet name=\""u8);
+            part.WriteEscapedAttribute(sheetNames[i - 1]);
+            part.Write("\" sheetId=\""u8);
+            part.Write(i);
+            part.Write("\" r:id=\"rId"u8);
+            part.Write(i);
+            part.Write("\" />"u8);
         }
-        xmlWriter.WriteEndElement(); // sheets
-
-        xmlWriter.WriteEndElement(); // workbook
-        xmlWriter.WriteEndDocument();
+        part.Write("</sheets></workbook>"u8);
     }
 
     private void WriteWorkbookRels()
     {
-        using var xmlWriter = OpenXmlWriter("xl/_rels/workbook.xml.rels");
-        const string ns = "http://schemas.openxmlformats.org/package/2006/relationships";
-
-        xmlWriter.WriteStartDocument(standalone: true);
-        xmlWriter.WriteStartElement("Relationships", ns);
-
+        using var part = package.OpenPart("xl/_rels/workbook.xml.rels");
+        part.Write("""
+            <?xml version="1.0" encoding="utf-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            """u8);
         for (int i = 1; i <= sheetNames.Count; i++)
         {
-            WriteEmptyElement(xmlWriter, "Relationship",
-                ("Id", $"rId{i}"),
-                ("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"),
-                ("Target", $"worksheets/sheet{i}.xml"));
+            part.Write("<Relationship Id=\"rId"u8);
+            part.Write(i);
+            part.Write("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet"u8);
+            part.Write(i);
+            part.Write(".xml\" />"u8);
         }
-
-        int ssId = sheetNames.Count + 1;
-        WriteEmptyElement(xmlWriter, "Relationship",
-            ("Id", $"rId{ssId}"),
-            ("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings"),
-            ("Target", "sharedStrings.xml"));
-
-        int stylesId = sheetNames.Count + 2;
-        WriteEmptyElement(xmlWriter, "Relationship",
-            ("Id", $"rId{stylesId}"),
-            ("Type", "http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles"),
-            ("Target", "styles.xml"));
-
-        xmlWriter.WriteEndElement();
-        xmlWriter.WriteEndDocument();
+        part.Write("<Relationship Id=\"rId"u8);
+        part.Write(sheetNames.Count + 1);
+        part.Write("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\" /><Relationship Id=\"rId"u8);
+        part.Write(sheetNames.Count + 2);
+        part.Write("\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\" /></Relationships>"u8);
     }
 
     private void WriteSharedStrings()
     {
-        using var xmlWriter = OpenXmlWriter("xl/sharedStrings.xml");
-        const string ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
-
+        using var part = package.OpenPart("xl/sharedStrings.xml");
         var strings = sharedStrings.Strings;
-        xmlWriter.WriteStartDocument(standalone: true);
-        xmlWriter.WriteStartElement("sst", ns);
-        xmlWriter.WriteAttributeString("count", strings.Count.ToString());
-        xmlWriter.WriteAttributeString("uniqueCount", strings.Count.ToString());
 
-        foreach (var s in strings)
+        part.Write("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?><sst count=\""u8);
+        part.Write(strings.Count);
+        part.Write("\" uniqueCount=\""u8);
+        part.Write(strings.Count);
+        part.Write("\" xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">"u8);
+
+        foreach (var text in strings)
         {
-            xmlWriter.WriteStartElement("si", ns);
-            xmlWriter.WriteStartElement("t", ns);
-            // Preserve leading/trailing whitespace with xml:space="preserve"
-            if (s.Length > 0 && (char.IsWhiteSpace(s[0]) || char.IsWhiteSpace(s[^1])))
-                xmlWriter.WriteAttributeString("xml", "space", null, "preserve");
-            xmlWriter.WriteString(s);
-            xmlWriter.WriteEndElement(); // t
-            xmlWriter.WriteEndElement(); // si
+            part.Write("<si><t"u8);
+            part.WriteTextTagEnd(text);
+            part.WriteEscaped(text);
+            part.MarkRepeat(0);
+            part.Write("</t></si>"u8);
         }
 
-        xmlWriter.WriteEndElement(); // sst
-        xmlWriter.WriteEndDocument();
+        part.Write("</sst>"u8);
     }
 
-    // Opens a ZipArchive entry and wraps it in an XmlWriter with UTF-8 encoding.
-    private XmlWriter OpenXmlWriter(string entryName)
+    private void WriteStyles()
     {
-        var entry = archive.CreateEntry(entryName);
-        var stream = entry.Open();
+        byte[] styles = styleRegistry.IsDefault ? defaultStyles.Value : CreateStyles(styleRegistry);
+        using var part = package.OpenPart("xl/styles.xml");
+        part.Write(styles);
+    }
+
+    private static byte[] CreateStyles(XlsxStyleRegistry styleRegistry)
+    {
+        using var xml = new MemoryStream();
         var settings = new XmlWriterSettings
         {
             Encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
             Indent = false,
-            NewLineHandling = NewLineHandling.Entitize,
-            CloseOutput = true
+            NewLineHandling = NewLineHandling.Entitize
         };
-        return XmlWriter.Create(stream, settings);
-    }
+        using (var xmlWriter = XmlWriter.Create(xml, settings))
+            new XlsxStylesheetWriter(styleRegistry).WriteTo(xmlWriter);
 
-    private static void WriteEmptyElement(XmlWriter w, string localName, params (string Name, string Value)[] attributes)
-    {
-        w.WriteStartElement(localName);
-        foreach (var (name, value) in attributes)
-            w.WriteAttributeString(name, value);
-        w.WriteEndElement();
+        return xml.ToArray();
     }
 
     // --- sheet name validation ---

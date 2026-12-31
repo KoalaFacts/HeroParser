@@ -1977,9 +1977,9 @@ public class DataReaderExportTests
             using var archive = new System.IO.Compression.ZipArchive(archiveMs, System.IO.Compression.ZipArchiveMode.Read);
             using var sheetReader = new StreamReader(archive.GetEntry("xl/worksheets/sheet1.xml")!.Open(), Encoding.UTF8);
             string xml = sheetReader.ReadToEnd();
-            Assert.Contains("<c r=\"A2\" ><v>999999999999999</v></c>", xml, StringComparison.Ordinal);
-            Assert.DoesNotContain("<c r=\"B2\" ><v>", xml, StringComparison.Ordinal);
-            Assert.DoesNotContain("<c r=\"C2\" ><v>", xml, StringComparison.Ordinal);
+            Assert.Contains("<c r=\"A2\"><v>999999999999999</v></c>", xml, StringComparison.Ordinal);
+            Assert.DoesNotContain("<c r=\"B2\"><v>", xml, StringComparison.Ordinal);
+            Assert.DoesNotContain("<c r=\"C2\"><v>", xml, StringComparison.Ordinal);
         }
     }
 
@@ -3973,8 +3973,8 @@ public class DataReaderExportTests
                 Assert.Contains("r=\"E2\" t=\"s\">", sheetXml, StringComparison.Ordinal);
                 Assert.Contains("r=\"F2\" t=\"s\">", sheetXml, StringComparison.Ordinal);
                 // Normal 0.0 and 1.5 stay numeric cells without t="s".
-                Assert.Contains("r=\"G2\" ><v>0</v>", sheetXml, StringComparison.Ordinal);
-                Assert.Contains("r=\"H2\" ><v>1.5</v>", sheetXml, StringComparison.Ordinal);
+                Assert.Contains("r=\"G2\"><v>0</v>", sheetXml, StringComparison.Ordinal);
+                Assert.Contains("r=\"H2\"><v>1.5</v>", sheetXml, StringComparison.Ordinal);
             }
 
             using var readMs = new MemoryStream(xlsxBytes);

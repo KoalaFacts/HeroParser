@@ -6,13 +6,14 @@ namespace HeroParser.Excels.Xlsx;
 /// Adapts Excel row data (string arrays) into <see cref="CsvRow{T}">CsvRow&lt;char&gt;</see> for binder compatibility,
 /// owning reusable character and column-offset buffers across rows.
 /// </summary>
-internal sealed class XlsxRowAdapter
+internal sealed class XlsxRowAdapter : CsvRowStrings
 {
     /// <summary>Synthetic delimiter character used to separate cells in the buffer.</summary>
     private const char DELIMITER = '\x01';
 
     private char[] buffer = new char[256];
     private int[] columnEnds = new int[32];
+    private string[] current = [];
 
     /// <summary>
     /// Constructs a <see cref="CsvRow{T}">CsvRow&lt;char&gt;</see> from an array of cell values.
@@ -24,6 +25,7 @@ internal sealed class XlsxRowAdapter
     public CsvRow<char> CreateRow(string[] cells, int rowNumber)
     {
         EnsureBuffers(cells);
+        current = cells;
 
         // Layout:
         //   buffer: cell0 + \x01 + cell1 + \x01 + ... + cellN
@@ -63,8 +65,12 @@ internal sealed class XlsxRowAdapter
             columnEnds,
             cells.Length,
             rowNumber,
-            rowNumber);
+            rowNumber,
+            strings: this);
     }
+
+    /// <inheritdoc />
+    public override string Get(int index) => current[index];
 
     private void EnsureBuffers(string[] cells)
     {

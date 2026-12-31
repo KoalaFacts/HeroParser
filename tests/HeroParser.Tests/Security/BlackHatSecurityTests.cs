@@ -132,14 +132,33 @@ public class BlackHatSecurityTests
         Assert.Contains("Col1499", lines[0]);
     }
 
-    [Fact]
-    public void Test_XlsxXmlSettings_ProhibitsDtdAndResolver()
+    [Theory]
+    [InlineData("xl/workbook.xml")]
+    [InlineData("xl/_rels/workbook.xml.rels")]
+    [InlineData("xl/sharedStrings.xml")]
+    [InlineData("xl/styles.xml")]
+    [InlineData("xl/worksheets/sheet1.xml")]
+    public void Test_Xlsx_DocumentTypeInAnyPart_IsRejected(string partName)
     {
-        var settings = new HeroParser.Excels.Xlsx.XlsxXml().CreateReaderSettings();
-        Assert.NotNull(settings);
-        Assert.Equal(System.Xml.DtdProcessing.Prohibit, settings.DtdProcessing);
-        Assert.True(settings.MaxCharactersInDocument > 0);
-        Assert.True(settings.MaxCharactersFromEntities > 0);
+        using var ms = new MemoryStream();
+        using (var writer = new HeroParser.Excels.Xlsx.XlsxWriter(ms, leaveOpen: true))
+        {
+            using var sheet = writer.StartSheet("Sheet1");
+            sheet.WriteHeaderRow(["Name"]);
+        }
+
+        using (var archive = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Update, leaveOpen: true))
+        {
+            string xml;
+            using (var reader = new StreamReader(archive.GetEntry(partName)!.Open()))
+                xml = reader.ReadToEnd();
+            archive.GetEntry(partName)!.Delete();
+            using var changed = new StreamWriter(archive.CreateEntry(partName).Open());
+            changed.Write(xml.Insert(xml.IndexOf("?>", StringComparison.Ordinal) + 2, "<!DOCTYPE a [<!ENTITY e SYSTEM \"file:///etc/passwd\">]>"));
+        }
+
+        ms.Position = 0;
+        Assert.Throws<HeroParser.Excels.Core.ExcelException>(() => HeroParser.Excel.Read().FromStream(ms));
     }
 
     [Fact]

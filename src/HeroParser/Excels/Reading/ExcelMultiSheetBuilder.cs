@@ -92,42 +92,23 @@ public sealed class ExcelMultiSheetBuilder
             HasHeaderRow = true,
             ValidationMode = mode
         };
-        var binder = CsvRecordBinderFactory.GetCharBinder<T>(recordOptions, delimiter: '\x01');
-
-        var rowAdapter = new XlsxRowAdapter();
-
-        // Read header row
-        var headerCells = sheetReader.ReadNextRow();
-        if (headerCells is null)
+        var rowBinder = new XlsxRowBinder<T>(sheetReader, recordOptions);
+        if (!rowBinder.ReadHeader())
             return [];
 
-        if (binder.NeedsHeaderResolution)
-        {
-            var headerRow = rowAdapter.CreateRow(headerCells, 0);
-            binder.BindHeader(headerRow, 0);
-        }
-
-        var results = new List<T>();
+        using var results = new ExcelRecordList<T>();
         var errors = new List<ValidationError>();
 
-        while (true)
+        while (rowBinder.ReadRow())
         {
-            var cells = sheetReader.ReadNextRow();
-            if (cells is null)
-                break;
-
-            var csvRow = rowAdapter.CreateRow(cells, sheetReader.CurrentRowNumber);
-
-            if (binder.TryBind(csvRow, sheetReader.CurrentRowNumber, out var record, errors))
-            {
+            if (rowBinder.TryBind(out var record, errors))
                 results.Add(record);
-            }
         }
 
         if (mode == ValidationMode.Strict && errors.Count > 0)
             throw new ValidationException(errors);
 
-        return results;
+        return results.ToList();
     }
 
     private sealed record SheetRegistration(

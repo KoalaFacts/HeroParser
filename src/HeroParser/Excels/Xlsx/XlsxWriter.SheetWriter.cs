@@ -1,8 +1,5 @@
-using System.Buffers;
 using System.Globalization;
-using System.IO.Compression;
 using System.Text;
-using System.Xml;
 using HeroParser.Excels.Core;
 
 namespace HeroParser.Excels.Xlsx;
@@ -22,59 +19,36 @@ public sealed partial class XlsxWriter
     /// </summary>
     public sealed partial class SheetWriter : IDisposable
     {
-        // Pre-encoded XML fragments as UTF-8 byte literals
-        private static readonly byte[] xmlHeader = "<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"u8.ToArray();
-        private static readonly byte[] xmlFooterSheetDataClose = "</sheetData>"u8.ToArray();
-        private static readonly byte[] xmlFooterWorksheetClose = "</worksheet>"u8.ToArray();
-        private static readonly byte[] rowOpen = "<row r=\""u8.ToArray();
-        private static readonly byte[] rowClose = "</row>"u8.ToArray();
-        private static readonly byte[] cellStringOpen = "<c r=\""u8.ToArray();
-        private static readonly byte[] cellStringTypeAttr = "\" t=\"s\"><v>"u8.ToArray();
-        private static readonly byte[] cellInlineStringTypeAttr = "\" t=\"inlineStr\"><is><t"u8.ToArray();
-        private static readonly byte[] inlinePreserveAttr = " xml:space=\"preserve\">"u8.ToArray();
-        private static readonly byte[] cellInlineStringClose = "</t></is></c>"u8.ToArray();
-        private static readonly byte[] xmlAmp = "&amp;"u8.ToArray();
-        private static readonly byte[] xmlLt = "&lt;"u8.ToArray();
-        private static readonly byte[] xmlGt = "&gt;"u8.ToArray();
-        private static readonly byte[] xmlCr = "&#xD;"u8.ToArray();
-        private static readonly byte[] cellNumOpen = "\" ><v>"u8.ToArray(); // no t attr for numeric
-        private static readonly byte[] cellBoolOpen = "\" t=\"b\"><v>"u8.ToArray();
-        private static readonly byte[] cellDateOpen = "\" s=\"1\"><v>"u8.ToArray();
-        private static readonly byte[] cellValueClose = "</v></c>"u8.ToArray();
-        private static readonly byte[] cellEmptyClose = "\" />"u8.ToArray();
-        private static readonly byte[] quoteClose = "\">"u8.ToArray();
-
-        private const int BUFFER_SIZE = 65536; // 64 KB output buffer
         internal const int MAX_ROWS = 1_048_576;
         internal const int MAX_COLUMNS = 16_384;
         internal const int MAX_CELL_TEXT_LENGTH = 32_767;
 
-        private readonly Stream stream;
+        private readonly XlsxPartWriter output;
         private readonly XlsxSharedStringTable sharedStrings;
         private readonly ExcelInjectionProtection injectionProtection;
-        private readonly byte[] buffer;
-        private int bufferPos;
-        private long totalBytesWritten;
+        // The current row number as UTF-8 digits, which every cell reference in the row repeats.
+        private readonly byte[] rowNumberText = new byte[PADDED_LENGTH];
+        private int rowNumberLength;
         private bool rowIsOpen;
         private bool closed;
-        private int currentRowNumber;
         private List<string>? mergedCells;
 
         /// <summary>Gets the total number of uncompressed bytes written to the worksheet stream so far.</summary>
-        public long BytesWritten => totalBytesWritten + bufferPos;
+        public long BytesWritten => output.BytesWritten;
 
-        // Pre-formatted column letter bytes (cached per column, lazily built)
-        private static readonly byte[][] columnLetterBytes = new byte[16384][];
+        // Short text is kept in arrays of this length, so that copying it is one fixed-size move.
+        private const int PADDED_LENGTH = 16;
 
-        internal SheetWriter(Stream stream, XlsxSharedStringTable sharedStrings, ExcelInjectionProtection injectionProtection = ExcelInjectionProtection.EscapeWithApostrophe)
+        // <c r=" followed by the column letters and padding, built lazily per column.
+        private static readonly byte[][] cellPrefixes = new byte[MAX_COLUMNS][];
+
+        internal SheetWriter(XlsxPartWriter output, XlsxSharedStringTable sharedStrings, ExcelInjectionProtection injectionProtection = ExcelInjectionProtection.EscapeWithApostrophe)
         {
-            this.stream = stream;
+            this.output = output;
             this.sharedStrings = sharedStrings;
             this.injectionProtection = injectionProtection;
-            buffer = ArrayPool<byte>.Shared.Rent(BUFFER_SIZE);
-            bufferPos = 0;
 
-            WriteRaw(xmlHeader);
+            output.Write("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>"u8);
         }
 
         /// <summary>Writes row 1 as a header row using shared string cells.</summary>
@@ -101,16 +75,16 @@ public sealed partial class XlsxWriter
             if (rowIsOpen)
                 EndRow();
 
-            currentRowNumber = rowNumber;
-            WriteRaw(rowOpen);                     // <row r="
-            WriteInt(rowNumber);                   // 123
+            rowNumber.TryFormat(rowNumberText, out rowNumberLength, provider: CultureInfo.InvariantCulture);
+            output.Write("<row r=\""u8);
+            output.Write(rowNumberText.AsSpan(0, rowNumberLength));
+            output.MarkRepeat(0);
             if (outlineLevel > 0)
             {
-                WriteRaw(" outlineLevel=\""u8);
-                WriteInt(outlineLevel);
-                WriteRaw("\""u8);
+                output.Write("\" outlineLevel=\""u8);
+                output.Write(outlineLevel);
             }
-            WriteRaw(quoteClose);                  // ">
+            output.Write("\">"u8);
             rowIsOpen = true;
         }
 
@@ -149,7 +123,7 @@ public sealed partial class XlsxWriter
             if (!rowIsOpen)
                 return;
 
-            WriteRaw(rowClose);                    // </row>
+            output.Write("</row>"u8);
             rowIsOpen = false;
         }
 
@@ -164,82 +138,48 @@ public sealed partial class XlsxWriter
             if (rowIsOpen)
                 EndRow();
 
-            WriteRaw(xmlFooterSheetDataClose);
+            output.Write("</sheetData>"u8);
 
             if (mergedCells is not null && mergedCells.Count > 0)
             {
-                WriteRaw("<mergeCells count=\""u8);
-                WriteInt(mergedCells.Count);
-                WriteRaw("\">"u8);
+                output.Write("<mergeCells count=\""u8);
+                output.Write(mergedCells.Count);
+                output.Write("\">"u8);
 
                 Span<byte> rangeBytes = stackalloc byte[32];
 
                 foreach (var range in mergedCells)
                 {
-                    WriteRaw("<mergeCell ref=\""u8);
+                    output.Write("<mergeCell ref=\""u8);
 
                     var len = range.Length;
                     if (len <= rangeBytes.Length)
                     {
                         for (int i = 0; i < len; i++)
                             rangeBytes[i] = (byte)range[i];
-                        WriteRaw(rangeBytes[..len]);
+                        output.Write(rangeBytes[..len]);
                     }
                     else
                     {
                         var bytes = Encoding.UTF8.GetBytes(range);
-                        WriteRaw(bytes);
+                        output.Write(bytes);
                     }
 
-                    WriteRaw("\"/>"u8);
+                    output.Write("\"/>"u8);
                 }
 
-                WriteRaw("</mergeCells>"u8);
+                output.Write("</mergeCells>"u8);
             }
 
-            WriteRaw(xmlFooterWorksheetClose);
-            Flush();
+            output.Write("</worksheet>"u8);
+            output.Complete();
         }
 
         /// <summary>Calls <see cref="Close"/> if not already done and disposes the underlying writer.</summary>
         public void Dispose()
         {
             Close();
-            ArrayPool<byte>.Shared.Return(buffer);
-            stream.Dispose();
-        }
-
-        // --- zero-alloc formatting helpers ---
-
-        private void WriteRaw(ReadOnlySpan<byte> data)
-        {
-            if (bufferPos + data.Length > buffer.Length)
-                Flush();
-
-            // Handle data larger than buffer (unlikely but safe)
-            if (data.Length > buffer.Length)
-            {
-                stream.Write(data);
-                totalBytesWritten += data.Length;
-                return;
-            }
-
-            data.CopyTo(buffer.AsSpan(bufferPos));
-            bufferPos += data.Length;
-        }
-
-        private void WriteInt(int value)
-        {
-            EnsureSpace(11); // max int digits + sign
-            value.TryFormat(buffer.AsSpan(bufferPos), out int written);
-            bufferPos += written;
-        }
-
-        private void WriteDouble(double value)
-        {
-            EnsureSpace(32);
-            value.TryFormat(buffer.AsSpan(bufferPos), out int written, provider: System.Globalization.CultureInfo.InvariantCulture);
-            bufferPos += written;
+            output.Dispose();
         }
 
         private static void ValidateColumnIndex(int columnIndex)
@@ -251,52 +191,17 @@ public sealed partial class XlsxWriter
             }
         }
 
-        private void WriteCellRef(int columnIndex)
+        private static byte[] GetCellPrefix(int columnIndex)
+            // Benign race: concurrent threads may both build and store the same value.
+            => Volatile.Read(ref cellPrefixes[columnIndex - 1]) ?? BuildCellPrefix(columnIndex);
+
+        private static byte[] BuildCellPrefix(int columnIndex)
         {
-            ValidateColumnIndex(columnIndex);
-
-            // Column letter bytes (cached)
-            int col0 = columnIndex - 1;
-            var colBytes = GetColumnLetterBytes(col0);
-            EnsureSpace(colBytes.Length + 7); // col letters + max row digits
-            colBytes.AsSpan().CopyTo(buffer.AsSpan(bufferPos));
-            bufferPos += colBytes.Length;
-
-            // Row number (direct format into buffer)
-            currentRowNumber.TryFormat(buffer.AsSpan(bufferPos), out int written);
-            bufferPos += written;
-        }
-
-        private static byte[] GetColumnLetterBytes(int columnIndex)
-        {
-            if ((uint)columnIndex < (uint)columnLetterBytes.Length)
-            {
-                // Benign race: concurrent threads may both compute and write the same value.
-                var cached = Volatile.Read(ref columnLetterBytes[columnIndex]);
-                if (cached is not null)
-                    return cached;
-                var value = Encoding.UTF8.GetBytes(GetColumnLetter(columnIndex));
-                Volatile.Write(ref columnLetterBytes[columnIndex], value);
-                return value;
-            }
-
-            return Encoding.UTF8.GetBytes(GetColumnLetter(columnIndex));
-        }
-
-        private void EnsureSpace(int needed)
-        {
-            if (bufferPos + needed > buffer.Length)
-                Flush();
-        }
-
-        private void Flush()
-        {
-            if (bufferPos > 0)
-            {
-                stream.Write(buffer, 0, bufferPos);
-                totalBytesWritten += bufferPos;
-                bufferPos = 0;
-            }
+            byte[] prefix = new byte[PADDED_LENGTH];
+            CellStart.CopyTo(prefix);
+            Encoding.ASCII.GetBytes(GetColumnLetter(columnIndex - 1), prefix.AsSpan(CellStart.Length));
+            Volatile.Write(ref cellPrefixes[columnIndex - 1], prefix);
+            return prefix;
         }
     }
 }

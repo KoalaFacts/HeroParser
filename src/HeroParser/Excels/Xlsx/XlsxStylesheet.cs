@@ -1,4 +1,5 @@
-using System.Xml;
+using System.Globalization;
+using System.Text;
 
 namespace HeroParser.Excels.Xlsx;
 
@@ -51,23 +52,23 @@ internal sealed class XlsxStylesheet
         if (stream is null)
             return new XlsxStylesheet([]);
 
-        using var reader = XmlReader.Create(stream, new XlsxXml().CreateReaderSettings());
+        using var reader = new XlsxXmlReader(stream, XlsxXml.MAX_CHARACTERS_IN_DOCUMENT);
 
         // Step 1: Parse custom number formats from <numFmts>
         var customFormats = new Dictionary<int, string>();
         // Step 2: Parse cell format entries from <cellXfs>
         var cellXfNumFmtIds = new List<int>();
 
-        while (reader.Read())
+        while (reader.ReadTag())
         {
-            if (reader.NodeType != XmlNodeType.Element)
+            if (!reader.IsStart)
                 continue;
 
-            if (reader.LocalName == "numFmts")
+            if (reader.LocalName.SequenceEqual("numFmts"u8))
             {
                 ParseNumFmts(reader, customFormats);
             }
-            else if (reader.LocalName == "cellXfs")
+            else if (reader.LocalName.SequenceEqual("cellXfs"u8))
             {
                 ParseCellXfs(reader, cellXfNumFmtIds);
             }
@@ -84,53 +85,43 @@ internal sealed class XlsxStylesheet
         return new XlsxStylesheet(flags);
     }
 
-    private static void ParseNumFmts(XmlReader reader, Dictionary<int, string> customFormats)
+    private static void ParseNumFmts(XlsxXmlReader reader, Dictionary<int, string> customFormats)
     {
         if (reader.IsEmptyElement)
             return;
 
         int depth = reader.Depth;
 
-        while (reader.Read())
+        while (reader.ReadTag() && reader.Depth >= depth)
         {
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth)
-                break;
-
-            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "numFmt")
+            if (reader.IsStart && reader.LocalName.SequenceEqual("numFmt"u8)
+                && reader.TryGetAttribute("numFmtId"u8, out var idText) && TryParseId(idText, out int id)
+                && reader.TryGetAttribute("formatCode"u8, out var formatCode))
             {
-                var idStr = reader.GetAttribute("numFmtId");
-                var formatCode = reader.GetAttribute("formatCode");
-                if (idStr is not null && formatCode is not null && int.TryParse(idStr, out int id))
-                {
-                    customFormats[id] = formatCode;
-                }
+                customFormats[id] = Encoding.UTF8.GetString(formatCode);
             }
         }
     }
 
-    private static void ParseCellXfs(XmlReader reader, List<int> cellXfNumFmtIds)
+    private static void ParseCellXfs(XlsxXmlReader reader, List<int> cellXfNumFmtIds)
     {
         if (reader.IsEmptyElement)
             return;
 
         int depth = reader.Depth;
 
-        while (reader.Read())
+        while (reader.ReadTag() && reader.Depth >= depth)
         {
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == depth)
-                break;
-
-            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "xf")
+            if (reader.IsStart && reader.LocalName.SequenceEqual("xf"u8))
             {
-                var numFmtIdStr = reader.GetAttribute("numFmtId");
-                int numFmtId = 0;
-                if (numFmtIdStr is not null)
-                    int.TryParse(numFmtIdStr, out numFmtId);
-
-                cellXfNumFmtIds.Add(numFmtId);
+                // A format without a valid number format id is General.
+                cellXfNumFmtIds.Add(reader.TryGetAttribute("numFmtId"u8, out var idText) && TryParseId(idText, out int id) ? id : 0);
             }
         }
     }
+
+    private static bool TryParseId(ReadOnlySpan<byte> text, out int id)
+        => int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out id);
 
     private static bool IsDateNumFmtId(int numFmtId, Dictionary<int, string> customFormats)
     {

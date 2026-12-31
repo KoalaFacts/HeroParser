@@ -1,4 +1,3 @@
-using System.Xml;
 using HeroParser.Excels.Xlsx;
 using Xunit;
 
@@ -31,56 +30,12 @@ public class XlsxSharedStringsSecurityTests
         Assert.Equal("World", strings[1]);
     }
 
-    // Verifies that the shared XmlReaderSettings used by every .xlsx XML part has the security
-    // limits configured. Behavioural testing of the underlying XmlReader is .NET's responsibility;
-    // this test guarantees we wired the caps in. XmlResolver is write-only on XmlReaderSettings,
-    // so it's not asserted here (the contract test below exercises the resolver = null path
-    // indirectly by relying on DtdProcessing.Prohibit).
+    // XlsxXmlReaderTests covers that a document over its cap is rejected.
     [Fact]
-    public void CreateReaderSettings_HasSecurityCaps()
+    public void DocumentCaps_AreFiniteAndHigherOnlyForWorksheets()
     {
-        var settings = new XlsxXml().CreateReaderSettings();
-
-        Assert.Equal(DtdProcessing.Prohibit, settings.DtdProcessing);
-        Assert.True(settings.MaxCharactersInDocument > 0,
-            "MaxCharactersInDocument must be > 0 to bound zip-bomb decompression-attack memory");
-        Assert.True(settings.MaxCharactersFromEntities > 0,
-            "MaxCharactersFromEntities must be > 0 even though DTD is prohibited (defence-in-depth)");
-    }
-
-    [Fact]
-    public void WorksheetReaderSettings_RaisesOnlyTheStreamingDocumentCap()
-    {
-        var xml = new XlsxXml();
-        var metadata = xml.CreateReaderSettings();
-        var worksheet = xml.CreateWorksheetReaderSettings();
-
-        Assert.Equal(100_000_000, metadata.MaxCharactersInDocument);
-        Assert.Equal(256_000_000, worksheet.MaxCharactersInDocument);
-        Assert.Equal(metadata.MaxCharactersFromEntities, worksheet.MaxCharactersFromEntities);
-        Assert.Equal(DtdProcessing.Prohibit, worksheet.DtdProcessing);
-    }
-
-    // Sanity check that the XmlReader contract used by .NET does throw XmlException when the
-    // document character cap is exceeded. We use a tiny payload + a tiny custom cap so this
-    // test runs in milliseconds and behaves identically across platforms.
-    [Fact]
-    public void XmlReader_WithMaxCharactersInDocument_ThrowsOnOversizedContent()
-    {
-        var xml = "<root>" + new string('A', 1000) + "</root>";
-        var settings = new XmlReaderSettings
-        {
-            DtdProcessing = DtdProcessing.Prohibit,
-            XmlResolver = null,
-            MaxCharactersInDocument = 500
-        };
-
-        Assert.Throws<XmlException>(() =>
-        {
-            using var ms = new MemoryStream(System.Text.Encoding.UTF8.GetBytes(xml));
-            using var reader = XmlReader.Create(ms, settings);
-            while (reader.Read()) { /* drain */ }
-        });
+        Assert.Equal(100_000_000, XlsxXml.MAX_CHARACTERS_IN_DOCUMENT);
+        Assert.Equal(256_000_000, XlsxXml.MAX_WORKSHEET_CHARACTERS_IN_DOCUMENT);
     }
 
     private static Stream CreateStream(string xml)

@@ -37,6 +37,8 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     private readonly CsvReadOptions? parserOptions;
     // True when the line is known to hold no quote or escape character, so its fields need no decoding.
     private readonly bool isPlain;
+    // Set only for rows without parser options, which come from other formats.
+    private readonly CsvRowStrings? strings;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal CsvRow(
@@ -48,7 +50,8 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         bool trimFields = false,
         int baseOffset = 0,
         CsvReadOptions? parserOptions = null,
-        bool isPlain = false)
+        bool isPlain = false,
+        CsvRowStrings? strings = null)
     {
         this.line = line;
         this.columnCount = columnCount;
@@ -58,6 +61,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         this.baseOffset = baseOffset;
         this.parserOptions = parserOptions;
         this.isPlain = isPlain;
+        this.strings = strings;
         // columnEnds has columnCount + 1 entries (including the leading sentinel)
         columnEnds = columnEndsBuffer.Length == columnCount + 1
             ? columnEndsBuffer
@@ -158,8 +162,10 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public string GetValueString(int index)
     {
         var column = this[index];
-        if (isPlain || parserOptions is null)
+        if (isPlain)
             return column.ToString();
+        if (parserOptions is null)
+            return strings?.Get(index) ?? column.ToString();
 
         return DecodeValueString(column.Span);
     }

@@ -579,8 +579,8 @@ Control how values are formatted using the builder's formatting methods:
 Excel.Write<OrderRecord>()
     .WithCulture("de-DE")                      // culture for all formatting
     .WithNullValue("N/A")                      // text to write for null values
-    .WithDateTimeFormat("yyyy-MM-dd HH:mm:ss") // string format (stored as shared string)
-    .WithDateOnlyFormat("yyyy-MM-dd")          // string format (stored as shared string)
+    .WithDateTimeFormat("yyyy-MM-dd HH:mm:ss") // string format (stored as text)
+    .WithDateOnlyFormat("yyyy-MM-dd")          // string format (stored as text)
     .WithTimeOnlyFormat("HH:mm:ss")            // string format for TimeOnly
     .WithNumberFormat("N2")                    // numeric format string
     .WithMaxRows(50_000)                      // stop after N data rows
@@ -588,7 +588,7 @@ Excel.Write<OrderRecord>()
     .ToFile("orders.xlsx", orders);
 ```
 
-When `WithDateTimeFormat` / `WithDateOnlyFormat` is **not** set, date values are stored as OA date serial numbers with an Excel date style applied, which allows Excel to render them as native dates. When a format string **is** set, the value is written as a formatted string in the shared string table.
+When `WithDateTimeFormat` / `WithDateOnlyFormat` is **not** set, date values are stored as OA date serial numbers with an Excel date style applied, which allows Excel to render them as native dates. When a format string **is** set, the value is written as a formatted string.
 
 ### Cell Styling
 
@@ -745,18 +745,20 @@ When `[GenerateBinder]` is absent, HeroParser falls back to a reflection-based b
 
 HeroParser's Excel support uses only assemblies that ship with the .NET runtime:
 
-- `System.IO.Compression` — reads and writes the ZIP container of `.xlsx` files
-- `System.Xml` — parses the XML parts inside the ZIP (worksheet, shared strings, workbook)
+- `System.IO.Compression` — reads the ZIP container of `.xlsx` files
+- `System.Xml` — writes custom cell styles
+
+HeroParser parses the XML parts itself, directly from UTF-8, and writes the ZIP container with its own DEFLATE compressor, which is tuned for worksheet XML.
 
 No third-party library (EPPlus, ClosedXML, NPOI, etc.) is referenced.
 
 ### Shared String Table
 
-Excel stores repeated strings in a shared string table to reduce file size. HeroParser's writer automatically deduplicates string cells (including `ReadOnlySpan<char>` lookups without allocating intermediate strings) into the shared string table. Numeric and date serial values are written as inline numeric cells, not as strings, which preserves native Excel sorting and filtering behaviour; `long`/`ulong` integers exceeding IEEE-754 double exact integer precision (`±9,007,199,254,740,992`) are automatically preserved as text cells so high-order digits are never silently rounded.
+Excel stores repeated strings in a shared string table to reduce file size. HeroParser's writer automatically deduplicates string cells (including `ReadOnlySpan<char>` lookups without allocating intermediate strings) into the shared string table. Text that looks like a number, such as a formatted `decimal`, is stored in its cell as inline text instead, because such values rarely repeat. Numeric and date serial values are written as inline numeric cells, not as strings, which preserves native Excel sorting and filtering behaviour; `long`/`ulong` integers exceeding IEEE-754 double exact integer precision (`±9,007,199,254,740,992`) are automatically preserved as text cells so high-order digits are never silently rounded.
 
 ### OA Date Format Handling
 
-When no date format string is configured, `DateTime` and `DateOnly` values are stored as OA (OLE Automation) date serial numbers with a built-in Excel date style applied. This makes the cells behave as native date cells in Excel. When a format string such as `"yyyy-MM-dd"` is set via `WithDateOnlyFormat`, the value is formatted as a string and stored in the shared string table — useful when you want a consistent text representation but do not need Excel date semantics.
+When no date format string is configured, `DateTime` and `DateOnly` values are stored as OA (OLE Automation) date serial numbers with a built-in Excel date style applied. This makes the cells behave as native date cells in Excel. When a format string such as `"yyyy-MM-dd"` is set via `WithDateOnlyFormat`, the value is formatted and stored as text — useful when you want a consistent text representation but do not need Excel date semantics.
 
 ### Sheet Name Validation
 

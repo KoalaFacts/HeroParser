@@ -6,7 +6,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [3.1.0] - 2026-12-27
 
-HeroParser 3.1.0 speeds up reading and writing CSV, fixed-width, and HTB records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
+HeroParser 3.1.0 speeds up reading and writing CSV, fixed-width, HTB, and Excel records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
 
 ### Added
 - `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server, so AI clients such as Claude Code or VS Code can inspect, validate, profile, read, and convert tabular files in the directories you list. It writes files only when converting, and never overwrites one. The native binaries include it; the .NET tool needs the .NET 10 runtime or later for it. It supports protocol versions 2026-07-28 and 2025-11-25. See [the CLI guide](docs/cli.md#310-mcp-ai).
@@ -55,6 +55,11 @@ HTB is faster too. The file format is unchanged. Rebuild your app so the source 
 - **HTB records**: reading types with `[GenerateBinder]` takes less time when the file has the same columns as the record, and so does writing them, to a stream or with `Htb.WriteToBytes`. Text longer than 32 bytes and text with accented or Chinese characters is decoded faster too, for every record type.
 - **HTB memory**: reads and writes now allocate the records, their strings, and the result, plus a small amount for each call that barely depends on the number of rows. Before, output to a byte array or `MemoryStream` was copied several times while it grew, types without `[GenerateBinder]` boxed every value, and converting between CSV and HTB created a string for every text field.
 
+Reading and writing Excel records with `[GenerateBinder]` is faster too, and allocates far less:
+
+- **Reading**: worksheets are read directly from UTF-8, without creating a string for each cell. Beyond the records, their list, and one string for each distinct text, a read allocates only a small fixed amount. Repeated texts share one string instance.
+- **Writing**: a write allocates a small fixed amount for any number of rows, apart from your own stream. Files are written with a compressor made for worksheets, which knows where one row repeats the previous one. In a test with 10,000 rows, files became about 16% smaller.
+
 Earlier changes in this release, as less time than the code before each change, from the project's CI benchmarks on .NET 10:
 
 - `Csv.CreateAsyncStreamReader`: about 14% to 37% from cheaper per-row work. When reading files, a larger default buffer saved a further 2% to 11%.
@@ -65,6 +70,8 @@ Earlier changes in this release, as less time than the code before each change, 
 - `Csv.CreateAsyncStreamReader` now starts with a 128 KiB buffer instead of 16 KiB. Pass `bufferSize` to choose another size, for example if you keep many readers open. The default is compiled into your code, so rebuild your app to get the new one.
 - `Csv.Read<T>().FromFileAsync` and `FromStreamAsync` with `WithMaxRowSize(null)` now limit a single row to 128 MB, like the other CSV streaming readers. Before, there was no limit.
 - `heroparser schema` now accepts up to 16,384 columns instead of 100.
+- Excel files: text that looks like a number, such as a formatted `decimal`, is now stored in its cell as inline text instead of in the shared string table. It is still a text cell.
+- Reading Excel records throws an `ExcelException` for a row with more than 256 MB of text. A small file can otherwise fill the memory by pointing thousands of cells at one long shared string.
 
 ### Fixed
 - Reading HTB with `OnError` or lenient validation now continues with the next record after skipping one with an invalid value, or one whose constructor or property setter throws. Before, it continued in the middle of the skipped record, so later records could fail or contain wrong values.
@@ -75,6 +82,9 @@ Earlier changes in this release, as less time than the code before each change, 
 - Multi-schema CSV streaming reads (`Csv.Read().WithMultiSchema()` with a file or stream) no longer return part of a comment line as a record, or fail on it, when a read ends inside that comment.
 - `Csv.Write<T>()` with `ValidationMode.Lenient` and `[GenerateBinder]` no longer ignores `WithMap`, `WithNullValue`, `WithNumberFormat`, `OnError`, and enum formats.
 - `FixedWidth.Write<T>()` with `ValidationMode.Lenient` and `[GenerateBinder]` no longer ignores `WithMap`, `OnError`, and enum formats. A record that fails there no longer leaves its first fields in the output.
+- Excel rows written with an outline level (`XlsxWriter.SheetWriter.StartRow(row, outlineLevel)`) no longer produce a file that Excel cannot open.
+- Excel reading no longer drops cell text stored in XML CDATA sections.
+- `decimal` properties of `[GenerateBinder]` types now accept Excel numbers in scientific notation, which is how Excel stores small ones such as `1E-05`.
 - `SourceLineNumber` is no longer one too low after a quoted field with two carriage returns in a row. This happened only at some positions in the data.
 
 ### Upgrade notes

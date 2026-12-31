@@ -12,11 +12,64 @@ public partial class HtbStreamReader
     /// <summary>Reads a String directly from the stream buffer.</summary>
     public string ReadString()
     {
+        int start = bufferPos + 4;
+        if (start <= bufferLen)
+        {
+            int length = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
+            if ((uint)length <= (uint)(bufferLen - start))
+            {
+                bufferPos = start + length;
+                return DecodeUtf8(buffer, start, length);
+            }
+        }
+
+        return ReadStringUnbuffered();
+    }
+
+    /// <summary>
+    /// Reads a String value as UTF-8 when all of it is buffered. The span is valid until the next read.
+    /// Returns <see langword="false"/> without moving when <see cref="ReadString"/> has to handle the value.
+    /// </summary>
+    internal bool TryReadBufferedText(out ReadOnlySpan<byte> utf8)
+    {
+        int start = bufferPos + 4;
+        if (start <= bufferLen)
+        {
+            int length = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
+            if ((uint)length <= (uint)(bufferLen - start))
+            {
+                bufferPos = start + length;
+                utf8 = buffer.AsSpan(start, length);
+                return true;
+            }
+        }
+
+        utf8 = default;
+        return false;
+    }
+
+    /// <summary>Like <see cref="TryReadBufferedText"/>, but reads from the stream first when the value fits the buffer.</summary>
+    internal bool TryReadText(out ReadOnlySpan<byte> utf8)
+    {
+        if (TryReadBufferedText(out utf8))
+            return true;
+
         EnsureBuffer(4);
         if (bufferLen - bufferPos < 4)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading string length.");
-        }
+            return false;
+
+        int length = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
+        if ((uint)length > (uint)(buffer.Length - 4))
+            return false;
+
+        EnsureBuffer(4 + length);
+        return TryReadBufferedText(out utf8);
+    }
+
+    private string ReadStringUnbuffered()
+    {
+        if (bufferLen - bufferPos < 4)
+            FillBuffer(4, "Unexpected end of stream while reading string length.");
         int strLen = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
         bufferPos += 4;
         if (strLen < 0 || strLen > HtbSchema.MAX_PAYLOAD_BYTES)
@@ -27,12 +80,9 @@ public partial class HtbStreamReader
 
         if (strLen <= buffer.Length)
         {
-            EnsureBuffer(strLen);
             if (bufferLen - bufferPos < strLen)
-            {
-                throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading string value.");
-            }
-            string str = Encoding.UTF8.GetString(buffer, bufferPos, strLen);
+                FillBuffer(strLen, "Unexpected end of stream while reading string value.");
+            string str = DecodeUtf8(buffer, bufferPos, strLen);
             bufferPos += strLen;
             return str;
         }
@@ -96,7 +146,7 @@ public partial class HtbStreamReader
             {
                 throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading string value.");
             }
-            string str = Encoding.UTF8.GetString(buffer, bufferPos, strLen);
+            string str = DecodeUtf8(buffer, bufferPos, strLen);
             bufferPos += strLen;
             return str;
         }
@@ -138,11 +188,8 @@ public partial class HtbStreamReader
     /// <summary>Reads a FloatArray directly from the stream buffer.</summary>
     public float[] ReadFloatArray()
     {
-        EnsureBuffer(4);
         if (bufferLen - bufferPos < 4)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading float array length.");
-        }
+            FillBuffer(4, "Unexpected end of stream while reading float array length.");
         int arrLen = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
         bufferPos += 4;
         if (arrLen < 0 || arrLen > HtbSchema.MAX_FLOAT_ARRAY_LENGTH)
@@ -156,11 +203,8 @@ public partial class HtbStreamReader
 
         if (byteLen <= buffer.Length)
         {
-            EnsureBuffer(byteLen);
             if (bufferLen - bufferPos < byteLen)
-            {
-                throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading float array values.");
-            }
+                FillBuffer(byteLen, "Unexpected end of stream while reading float array values.");
             buffer.AsSpan(bufferPos, byteLen).CopyTo(System.Runtime.InteropServices.MemoryMarshal.AsBytes(arr.AsSpan()));
             bufferPos += byteLen;
         }
@@ -289,11 +333,8 @@ public partial class HtbStreamReader
 
     private byte[] ReadLengthPrefixedBytes(string typeLabel)
     {
-        EnsureBuffer(4);
         if (bufferLen - bufferPos < 4)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, $"Unexpected end of stream while reading {typeLabel} length.");
-        }
+            FillBuffer(4, $"Unexpected end of stream while reading {typeLabel} length.");
         int len = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
         bufferPos += 4;
         if (len < 0 || len > HtbSchema.MAX_PAYLOAD_BYTES)
@@ -305,11 +346,8 @@ public partial class HtbStreamReader
         byte[] result = new byte[len];
         if (len <= buffer.Length)
         {
-            EnsureBuffer(len);
             if (bufferLen - bufferPos < len)
-            {
-                throw new HtbException(HtbErrorCode.CorruptData, $"Unexpected end of stream while reading {typeLabel} value.");
-            }
+                FillBuffer(len, $"Unexpected end of stream while reading {typeLabel} value.");
             Buffer.BlockCopy(buffer, bufferPos, result, 0, len);
             bufferPos += len;
         }

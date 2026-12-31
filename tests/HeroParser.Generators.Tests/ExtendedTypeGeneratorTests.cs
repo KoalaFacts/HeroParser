@@ -259,6 +259,33 @@ public class ExtendedTypeGeneratorTests
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void HtbGenerator_LengthRulesOnFloatArray_CompileAndCheckTheArrayLength()
+    {
+        const string SOURCE = """
+            #nullable enable
+            using HeroParser;
+
+            namespace HtbArrayRulesTestNs;
+
+            [GenerateBinder]
+            public sealed class VectorRow
+            {
+                public int Id { get; set; }
+
+                [Validate(MinLength = 2, MaxLength = 3)]
+                public float[]? Embedding { get; set; }
+            }
+            """;
+
+        var (_, generated, errors) = RunAllGenerators(SOURCE, TestContext.Current.CancellationToken);
+
+        Assert.Empty(errors);
+        Assert.Contains("instance.Embedding is { } sMin && sMin.Length < 2", generated);
+        Assert.Contains("instance.Embedding is { } sMax && sMax.Length > 3", generated);
+    }
+
     private static (ImmutableArray<Diagnostic> Diagnostics, string GeneratedSource, IReadOnlyList<Diagnostic> CompilationErrors)
         RunAllGenerators(string source, CancellationToken cancellationToken)
     {

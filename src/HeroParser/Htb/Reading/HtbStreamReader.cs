@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using HeroParser.Htbs.Records;
 
@@ -20,7 +21,6 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
     private int bufferPos;
     private int bufferLen;
     private long bytesReadTotal;
-    private long recordsProcessed;
 
     /// <summary>
     /// The parsed schema of the HTB stream.
@@ -72,6 +72,11 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
         {
             throw new HtbException(HtbErrorCode.InvalidHeader, "Truncated stream while reading magic header.");
         }
+        if (TryReuseHeader())
+        {
+            return schema;
+        }
+        long headerStart = BytesRead;
 
         // 1. Magic check: HTB\x01
         if (buffer[bufferPos] != 0x48 || buffer[bufferPos + 1] != 0x54 || buffer[bufferPos + 2] != 0x42 || buffer[bufferPos + 3] != 0x01)
@@ -89,7 +94,7 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
             throw new HtbException(HtbErrorCode.InvalidHeader, $"Invalid schema column count: {colCount}");
         }
 
-        var columns = new List<HtbColumn>();
+        var columns = new HtbColumn[colCount];
         for (int i = 0; i < colCount; i++)
         {
             EnsureBuffer(1 + 4); // DataType (1) + NameLength (4)
@@ -115,14 +120,15 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
             {
                 throw new HtbException(HtbErrorCode.InvalidHeader, "Truncated stream while reading column name.");
             }
-            string name = Encoding.UTF8.GetString(buffer, bufferPos, nameLen);
+            string name = DecodeUtf8(buffer, bufferPos, nameLen);
             bufferPos += nameLen;
 
-            columns.Add(new HtbColumn(name, dataType, isNullable: true));
+            columns[i] = new HtbColumn(name, dataType, isNullable: true);
         }
 
         schema = new HtbSchema(columns);
         headerParsed = true;
+        RememberHeader(headerStart);
         return schema;
     }
 
@@ -145,6 +151,11 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
         {
             throw new HtbException(HtbErrorCode.InvalidHeader, "Truncated stream while reading magic header.");
         }
+        if (TryReuseHeader())
+        {
+            return schema;
+        }
+        long headerStart = BytesRead;
 
         if (buffer[bufferPos] != 0x48 || buffer[bufferPos + 1] != 0x54 || buffer[bufferPos + 2] != 0x42 || buffer[bufferPos + 3] != 0x01)
         {
@@ -160,7 +171,7 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
             throw new HtbException(HtbErrorCode.InvalidHeader, $"Invalid schema column count: {colCount}");
         }
 
-        var columns = new List<HtbColumn>();
+        var columns = new HtbColumn[colCount];
         for (int i = 0; i < colCount; i++)
         {
             await EnsureBufferAsync(1 + 4, cancellationToken).ConfigureAwait(false);
@@ -186,14 +197,15 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
             {
                 throw new HtbException(HtbErrorCode.InvalidHeader, "Truncated stream while reading column name.");
             }
-            string name = Encoding.UTF8.GetString(buffer, bufferPos, nameLen);
+            string name = DecodeUtf8(buffer, bufferPos, nameLen);
             bufferPos += nameLen;
 
-            columns.Add(new HtbColumn(name, dataType, isNullable: true));
+            columns[i] = new HtbColumn(name, dataType, isNullable: true);
         }
 
         schema = new HtbSchema(columns);
         headerParsed = true;
+        RememberHeader(headerStart);
         return schema;
     }
 
@@ -236,8 +248,7 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void IncrementRecordCount()
     {
-        recordsProcessed++;
-        if (recordsProcessed > options.MaxRowCount)
+        if (RecordsRead >= options.MaxRowCount)
         {
             throw new HtbException(
                 HtbErrorCode.LimitExceeded,
@@ -263,12 +274,12 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void ReadMask(Span<byte> mask)
     {
-        EnsureBuffer(mask.Length);
         if (bufferLen - bufferPos < mask.Length)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading null mask.");
-        }
-        buffer.AsSpan(bufferPos, mask.Length).CopyTo(mask);
+            FillBuffer(mask.Length, "Unexpected end of stream while reading null mask.");
+        if (mask.Length == 1)
+            mask[0] = buffer[bufferPos]; // Up to 8 columns; cheaper than a block copy.
+        else
+            buffer.AsSpan(bufferPos, mask.Length).CopyTo(mask);
         bufferPos += mask.Length;
     }
 
@@ -291,7 +302,27 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
         bufferPos += mask.Length;
     }
 
+    /// <summary>Gets the next <paramref name="count"/> bytes and moves past them. The span is valid until the next read.</summary>
+    /// <remarks>Slicing the buffer would repeat the bounds check: the buffered range never exceeds the array.</remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ReadOnlySpan<byte> Take(int count, string truncatedMessage)
+    {
+        if (bufferLen - bufferPos < count)
+            FillBuffer(count, truncatedMessage);
+        int start = bufferPos;
+        bufferPos = start + count;
+        return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(buffer), start), count);
+    }
+
+    // Kept out of line so the typed read methods stay small enough to inline into generated binders.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void FillBuffer(int count, string truncatedMessage)
+    {
+        EnsureBuffer(count);
+        if (bufferLen - bufferPos < count)
+            throw new HtbException(HtbErrorCode.CorruptData, truncatedMessage);
+    }
+
     private void EnsureBuffer(int count)
     {
         if (bufferLen - bufferPos >= count) return;

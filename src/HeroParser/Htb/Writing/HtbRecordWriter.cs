@@ -9,6 +9,7 @@ using System.IO;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Threading.Tasks;
+using HeroParser.Htbs.Reading;
 using HeroParser.Htbs.Records;
 
 namespace HeroParser.Htbs.Writing;
@@ -36,6 +37,14 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
     [RequiresUnreferencedCode("Reflection-based HTB serialization requires dynamic binding which is not Native AOT-safe.")]
     public void WriteRecords(IEnumerable<T> records)
     {
+        BufferRecords(records);
+        Flush();
+    }
+
+    /// <summary>Writes the records but leaves the last ones in the buffer.</summary>
+    [RequiresUnreferencedCode("Reflection-based HTB serialization requires dynamic binding which is not Native AOT-safe.")]
+    internal void BufferRecords(IEnumerable<T> records)
+    {
         ArgumentNullException.ThrowIfNull(records);
 
         if (!recordHeaderWritten)
@@ -43,12 +52,38 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
             WriteRecordHeader();
         }
 
-        foreach (var record in records)
+        if (generatedWriter == null)
         {
-            WriteSingleRecord(record);
+            foreach (var record in records)
+            {
+                IncrementRecordCount();
+                WriteRecordByColumn(record);
+            }
         }
-
-        Flush();
+        else if (records is T[] array)
+        {
+            foreach (var record in array)
+            {
+                IncrementRecordCount();
+                generatedWriter.WriteRecord(this, record);
+            }
+        }
+        else if (records is List<T> list)
+        {
+            foreach (var record in list)
+            {
+                IncrementRecordCount();
+                generatedWriter.WriteRecord(this, record);
+            }
+        }
+        else
+        {
+            foreach (var record in records)
+            {
+                IncrementRecordCount();
+                generatedWriter.WriteRecord(this, record);
+            }
+        }
     }
 
     /// <summary>
@@ -66,6 +101,14 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
     [RequiresUnreferencedCode("Reflection-based HTB serialization requires dynamic binding which is not Native AOT-safe.")]
     public async Task WriteRecordsAsync(IEnumerable<T> records, CancellationToken cancellationToken)
     {
+        await BufferRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+        await FlushInternalAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Writes the records but leaves the last ones in the buffer.</summary>
+    [RequiresUnreferencedCode("Reflection-based HTB serialization requires dynamic binding which is not Native AOT-safe.")]
+    internal async Task BufferRecordsAsync(IEnumerable<T> records, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(records);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -82,8 +125,6 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
                 cancellationToken.ThrowIfCancellationRequested();
                 await WriteSingleRecordAsync(record, cancellationToken).ConfigureAwait(false);
             }
-
-            await FlushInternalAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -106,6 +147,14 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
     [RequiresUnreferencedCode("Reflection-based HTB serialization requires dynamic binding which is not Native AOT-safe.")]
     public async Task WriteRecordsAsync(IAsyncEnumerable<T> records, CancellationToken cancellationToken)
     {
+        await BufferRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+        await FlushInternalAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Writes the records but leaves the last ones in the buffer.</summary>
+    [RequiresUnreferencedCode("Reflection-based HTB serialization requires dynamic binding which is not Native AOT-safe.")]
+    internal async Task BufferRecordsAsync(IAsyncEnumerable<T> records, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(records);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -122,8 +171,6 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
                 cancellationToken.ThrowIfCancellationRequested();
                 await WriteSingleRecordAsync(record, cancellationToken).ConfigureAwait(false);
             }
-
-            await FlushInternalAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
         {
@@ -140,6 +187,7 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
         if (generatedWriter == null)
         {
             binder = new HtbRecordBinder<T>(targetSchema);
+            binder.PrepareWriting();
         }
         recordHeaderWritten = true;
     }
@@ -153,22 +201,14 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
         if (generatedWriter == null)
         {
             binder = new HtbRecordBinder<T>(targetSchema);
+            binder.PrepareWriting();
         }
         recordHeaderWritten = true;
     }
 
     [RequiresUnreferencedCode("Reflection properties mapping is not Native AOT-safe.")]
-    private void WriteSingleRecord(T record)
+    private void WriteRecordByColumn(T record)
     {
-        IncrementRecordCount();
-
-        // If a generated writer is available, delegate entirely to avoid boxing!
-        if (generatedWriter != null)
-        {
-            generatedWriter.WriteRecord(this, record);
-            return;
-        }
-
         int colCount = Schema!.Columns.Count;
         int maskLen = (colCount + 7) / 8;
 
@@ -183,8 +223,7 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
             // 1. Compute null bitmask
             for (int i = 0; i < colCount; i++)
             {
-                object? val = binder!.GetValue(record, i);
-                if (val == null)
+                if (binder!.GetColumn(i)!.IsNull(record))
                 {
                     mask[i / 8] |= (byte)(1 << (i % 8));
                 }
@@ -196,10 +235,20 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
             // 3. Write non-null column values
             for (int i = 0; i < colCount; i++)
             {
-                object? val = binder!.GetValue(record, i);
-                if (val != null)
+                if ((mask[i / 8] & (1 << (i % 8))) != 0)
                 {
-                    WriteColumnValue(Schema.Columns[i].DataType, val);
+                    continue;
+                }
+
+                var column = binder!.GetColumn(i)!;
+                var dataType = Schema.Columns[i].DataType;
+                if (binder.GetTypedWrite(i) is { } typedWrite)
+                {
+                    typedWrite(record, this);
+                }
+                else if (column.GetValue(record!) is { } val)
+                {
+                    WriteColumnValue(dataType, val);
                 }
             }
         }
@@ -213,16 +262,17 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
     }
 
     [RequiresUnreferencedCode("Reflection properties mapping is not Native AOT-safe.")]
-    private async Task WriteSingleRecordAsync(T record, CancellationToken cancellationToken)
+    private Task WriteSingleRecordAsync(T record, CancellationToken cancellationToken)
     {
         IncrementRecordCount();
+        return generatedWriter != null
+            ? generatedWriter.WriteRecordAsync(this, record)
+            : WriteRecordByColumnAsync(record, cancellationToken);
+    }
 
-        if (generatedWriter != null)
-        {
-            await generatedWriter.WriteRecordAsync(this, record).ConfigureAwait(false);
-            return;
-        }
-
+    [RequiresUnreferencedCode("Reflection properties mapping is not Native AOT-safe.")]
+    private async Task WriteRecordByColumnAsync(T record, CancellationToken cancellationToken)
+    {
         int colCount = Schema!.Columns.Count;
         int maskLen = (colCount + 7) / 8;
 
@@ -232,8 +282,7 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
             Array.Clear(rented, 0, rented.Length);
             for (int i = 0; i < colCount; i++)
             {
-                object? val = binder!.GetValue(record, i);
-                if (val == null)
+                if (binder!.GetColumn(i)!.IsNull(record))
                 {
                     rented[i / 8] |= (byte)(1 << (i % 8));
                 }
@@ -243,10 +292,21 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
 
             for (int i = 0; i < colCount; i++)
             {
-                object? val = binder!.GetValue(record, i);
-                if (val != null)
+                if ((rented[i / 8] & (1 << (i % 8))) != 0)
                 {
-                    await WriteColumnValueAsync(Schema.Columns[i].DataType, val, cancellationToken).ConfigureAwait(false);
+                    continue;
+                }
+
+                var column = binder!.GetColumn(i)!;
+                var dataType = Schema.Columns[i].DataType;
+                if (HtbStreamReader.GetFixedSize(dataType) > 0 && binder.GetTypedWrite(i) is { } typedWrite)
+                {
+                    await MakeRoomAsync(16, cancellationToken).ConfigureAwait(false);
+                    typedWrite(record, this);
+                }
+                else if (column.GetValue(record!) is { } val)
+                {
+                    await WriteColumnValueAsync(dataType, val, cancellationToken).ConfigureAwait(false);
                 }
             }
         }
@@ -276,8 +336,7 @@ public sealed class HtbRecordWriter<T> : HtbStreamWriter where T : new()
                 await WriteUriAsync((Uri)val, cancellationToken).ConfigureAwait(false);
                 return;
             default:
-                if (!HasBufferSpace(16))
-                    await FlushInternalAsync(cancellationToken).ConfigureAwait(false);
+                await MakeRoomAsync(16, cancellationToken).ConfigureAwait(false);
                 WriteColumnValue(type, val);
                 return;
         }

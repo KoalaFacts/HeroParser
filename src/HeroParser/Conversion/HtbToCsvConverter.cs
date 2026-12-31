@@ -115,12 +115,17 @@ public static class HtbToCsvConverter
                             writer.WriteField(reader.ReadGuid());
                             break;
                         case HtbDataType.String:
+                            if (!reader.TryReadText(out var utf8))
                             {
                                 string str = reader.ReadString();
                                 if (str.Length == 0)
                                     writer.WriteQuotedEmptyField();
                                 else
                                     writer.WriteField(str);
+                            }
+                            else
+                            {
+                                WriteText(utf8, writer);
                             }
                             break;
                         case HtbDataType.FloatArray:
@@ -348,6 +353,7 @@ public static class HtbToCsvConverter
                             writer.WriteField(await reader.ReadGuidAsync().ConfigureAwait(false));
                             break;
                         case HtbDataType.String:
+                            if (!TryWriteBufferedText(reader, writer))
                             {
                                 string str = await reader.ReadStringAsync().ConfigureAwait(false);
                                 if (str.Length == 0)
@@ -459,6 +465,41 @@ public static class HtbToCsvConverter
                 BytesRead = reader.BytesRead,
                 RecordsRead = reader.RecordsRead
             });
+        }
+    }
+
+    /// <summary>Writes a String value that is already buffered without creating a string for it.</summary>
+    private static bool TryWriteBufferedText(HtbStreamReader reader, CsvStreamWriter writer)
+    {
+        if (!reader.TryReadBufferedText(out var utf8))
+            return false;
+
+        WriteText(utf8, writer);
+        return true;
+    }
+
+    private static void WriteText(ReadOnlySpan<byte> utf8, CsvStreamWriter writer)
+    {
+        if (utf8.IsEmpty)
+        {
+            writer.WriteQuotedEmptyField();
+            return;
+        }
+
+        // UTF-8 never decodes to more chars than it has bytes.
+        char[]? rented = null;
+        Span<char> chars = utf8.Length <= 256
+            ? stackalloc char[256]
+            : (rented = System.Buffers.ArrayPool<char>.Shared.Rent(utf8.Length));
+        try
+        {
+            int length = Encoding.UTF8.GetChars(utf8, chars);
+            writer.WriteField(chars[..length]);
+        }
+        finally
+        {
+            if (rented != null)
+                System.Buffers.ArrayPool<char>.Shared.Return(rented);
         }
     }
 

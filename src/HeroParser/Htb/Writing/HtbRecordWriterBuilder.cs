@@ -104,9 +104,7 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     {
         ArgumentNullException.ThrowIfNull(records);
 
-        using var ms = new MemoryStream();
-        ToStream(ms, records, leaveOpen: true);
-        return ms.ToArray();
+        return Htb.WriteToBytes(records, BuildOptions());
     }
 
     /// <summary>
@@ -169,9 +167,7 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     {
         ArgumentNullException.ThrowIfNull(records);
 
-        using var ms = new MemoryStream();
-        await ToStreamAsync(ms, records, leaveOpen: true, cancellationToken).ConfigureAwait(false);
-        return ms.ToArray();
+        return await Htb.WriteToBytesAsync(records, BuildOptions(), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -234,8 +230,6 @@ public sealed class HtbRecordWriterBuilder<T> where T : new()
     {
         ArgumentNullException.ThrowIfNull(records);
 
-        using var ms = new MemoryStream();
-        await ToStreamAsync(ms, records, leaveOpen: true, cancellationToken).ConfigureAwait(false);
-        return ms.ToArray();
+        return await Htb.WriteToBytesAsync(records, BuildOptions(), cancellationToken).ConfigureAwait(false);
     }
 }

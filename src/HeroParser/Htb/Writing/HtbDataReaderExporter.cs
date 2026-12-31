@@ -134,9 +134,9 @@ internal sealed class HtbDataReaderExporter
     {
         ArgumentNullException.ThrowIfNull(reader);
 
-        using var ms = new MemoryStream();
-        Write(ms, reader, options, schema, leaveOpen: true);
-        return ms.ToArray();
+        using var output = new PooledOutputStream();
+        Write(output, reader, options, schema, leaveOpen: true);
+        return output.ToArray([]);
     }
 
     internal void WriteToFile(
@@ -311,9 +311,9 @@ internal sealed class HtbDataReaderExporter
     {
         ArgumentNullException.ThrowIfNull(reader);
 
-        using var ms = new MemoryStream();
-        await WriteAsync(ms, reader, options, schema, leaveOpen: true, cancellationToken).ConfigureAwait(false);
-        return ms.ToArray();
+        using var output = new PooledOutputStream();
+        await WriteAsync(output, reader, options, schema, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+        return output.ToArray([]);
     }
 
     internal HtbSchema ResolveSchema(IDataReader reader, HtbSchema? schema)

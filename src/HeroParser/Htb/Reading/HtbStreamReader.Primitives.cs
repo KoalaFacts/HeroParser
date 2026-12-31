@@ -13,13 +13,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int ReadInt32()
     {
-        EnsureBuffer(4);
-        if (bufferLen - bufferPos < 4)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Int32.");
-        }
-        int val = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 4;
+        var bytes = Take(4, "Unexpected end of stream while reading Int32.");
+        int val = BinaryPrimitives.ReadInt32LittleEndian(bytes);
         return val;
     }
 
@@ -45,13 +40,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public long ReadInt64()
     {
-        EnsureBuffer(8);
-        if (bufferLen - bufferPos < 8)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Int64.");
-        }
-        long val = BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 8;
+        var bytes = Take(8, "Unexpected end of stream while reading Int64.");
+        long val = BinaryPrimitives.ReadInt64LittleEndian(bytes);
         return val;
     }
 
@@ -77,13 +67,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float ReadFloat()
     {
-        EnsureBuffer(4);
-        if (bufferLen - bufferPos < 4)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Float.");
-        }
-        float val = BinaryPrimitives.ReadSingleLittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 4;
+        var bytes = Take(4, "Unexpected end of stream while reading Float.");
+        float val = BinaryPrimitives.ReadSingleLittleEndian(bytes);
         return val;
     }
 
@@ -109,13 +94,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public double ReadDouble()
     {
-        EnsureBuffer(8);
-        if (bufferLen - bufferPos < 8)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Double.");
-        }
-        double val = BinaryPrimitives.ReadDoubleLittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 8;
+        var bytes = Take(8, "Unexpected end of stream while reading Double.");
+        double val = BinaryPrimitives.ReadDoubleLittleEndian(bytes);
         return val;
     }
 
@@ -141,19 +121,17 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public decimal ReadDecimal()
     {
-        EnsureBuffer(16);
-        if (bufferLen - bufferPos < 16)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Decimal.");
-        }
-        Span<int> decimalBits = [
-            BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos)),
-            BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos + 4)),
-            BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos + 8)),
-            BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos + 12))
-        ];
-        bufferPos += 16;
-        return new decimal(decimalBits);
+        var bytes = Take(16, "Unexpected end of stream while reading Decimal.");
+        int lo = BinaryPrimitives.ReadInt32LittleEndian(bytes);
+        int mid = BinaryPrimitives.ReadInt32LittleEndian(bytes[4..]);
+        int hi = BinaryPrimitives.ReadInt32LittleEndian(bytes[8..]);
+        int flags = BinaryPrimitives.ReadInt32LittleEndian(bytes[12..]);
+
+        // The bits constructor rejects invalid flags; the one below ignores them, so only valid flags may reach it.
+        byte scale = (byte)(flags >> 16);
+        return (flags & ~unchecked((int)0x80FF0000)) == 0 && scale <= 28
+            ? new decimal(lo, mid, hi, flags < 0, scale)
+            : new decimal([lo, mid, hi, flags]);
     }
 
     /// <summary>Reads a Decimal asynchronously from the stream buffer without heap allocations.</summary>
@@ -183,12 +161,7 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool ReadBoolean()
     {
-        EnsureBuffer(1);
-        if (bufferLen - bufferPos < 1)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Boolean.");
-        }
-        return buffer[bufferPos++] != 0;
+        return Take(1, "Unexpected end of stream while reading Boolean.")[0] != 0;
     }
 
     /// <summary>Reads a Boolean asynchronously from the stream buffer.</summary>
@@ -211,13 +184,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DateTime ReadDateTime()
     {
-        EnsureBuffer(8);
-        if (bufferLen - bufferPos < 8)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading DateTime.");
-        }
-        long ticks = BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 8;
+        var bytes = Take(8, "Unexpected end of stream while reading DateTime.");
+        long ticks = BinaryPrimitives.ReadInt64LittleEndian(bytes);
         return new DateTime(ticks);
     }
 
@@ -243,13 +211,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Guid ReadGuid()
     {
-        EnsureBuffer(16);
-        if (bufferLen - bufferPos < 16)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Guid.");
-        }
-        var val = new Guid(buffer.AsSpan(bufferPos, 16));
-        bufferPos += 16;
+        var bytes = Take(16, "Unexpected end of stream while reading Guid.");
+        var val = new Guid(bytes);
         return val;
     }
 

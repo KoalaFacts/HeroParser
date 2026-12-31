@@ -31,6 +31,23 @@ public partial class HtbStreamReader
         }
     }
 
+    /// <inheritdoc cref="BufferNextRecordAsync"/>
+    private protected bool BufferNextRecord(HtbDataType[] columnTypes)
+    {
+        while (true)
+        {
+            int needed = MeasureNextRecord(columnTypes);
+            if (needed <= bufferLen - bufferPos)
+                return true;
+            if (needed > buffer.Length)
+                return false;
+
+            EnsureBuffer(needed);
+            if (bufferLen - bufferPos < needed)
+                return false;
+        }
+    }
+
     /// <summary>
     /// Gets how many bytes from the current position the next record is known to need. A result within the
     /// buffered bytes is the full record, or ends at an invalid length, which the typed read then rejects.
@@ -87,6 +104,9 @@ public partial class HtbStreamReader
     }
 
     private protected ReadOnlySpan<byte> BufferedBytes => buffer.AsSpan(bufferPos, bufferLen - bufferPos);
+
+    /// <summary>Goes back to a position whose bytes are still in the buffer.</summary>
+    private protected void RewindInBuffer(long position) => bufferPos -= (int)(BytesRead - position);
 
     /// <summary>Moves past buffered records that were read together and counts them.</summary>
     private protected void SkipBufferedRecords(int count, int recordSize)

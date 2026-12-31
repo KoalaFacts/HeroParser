@@ -44,6 +44,7 @@ public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
         : base(stream, options, leaveOpen)
     {
         this.options = options ?? HtbReadOptions.Default;
+        maySkipFailedRecords = this.options.OnError is not null || this.options.ValidationMode == ValidationMode.Lenient;
     }
 
     /// <summary>
@@ -97,6 +98,7 @@ public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
                 {
                     throw;
                 }
+                SkipRestOfFailedRecord();
             }
         }
 
@@ -111,21 +113,29 @@ public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
 
     private T ReadRecord()
     {
-        ReadMask(nullMask);
-
-        if (bindsWholeRecords)
+        // The usual case, kept free of the bookkeeping that skipping failed records needs.
+        if (bindsWholeRecords && !maySkipFailedRecords)
         {
+            ReadMask(nullMask);
             if (binder!.TryReadRecord(this, nullMask, out T? whole))
             {
                 return whole;
             }
             bindsWholeRecords = false;
+            return ReadColumns();
         }
 
+        return ReadSkippableRecord();
+    }
+
+    private T ReadColumns()
+    {
+        StartValues(wholeRecord: false);
         T rec = new();
         for (int i = 0; i < columnTypes.Length; i++)
         {
-            bool isNull = (nullMask[i / 8] & (1 << (i % 8))) != 0;
+            StartColumn(i);
+            bool isNull = IsNull(i);
             if (binder!.IsColumnBound(i))
             {
                 binder.BindField(rec, i, this, isNull);
@@ -135,6 +145,7 @@ public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
                 SkipColumnValue(columnTypes[i]);
             }
         }
+        EndValues();
         return rec;
     }
 
@@ -156,7 +167,7 @@ public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
             : HtbDeserializeErrorAction.Throw;
 
         var action = options.OnError?.Invoke(context, ex) ?? defaultAction;
-        return action != HtbDeserializeErrorAction.Throw;
+        return action != HtbDeserializeErrorAction.Throw && CanSkipFailedRecord;
     }
 
     private HtbException CreateMaxRowCountException()
@@ -248,6 +259,7 @@ public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
             columnTypes[i] = columns[i].DataType;
         nullMask = new byte[(columnTypes.Length + 7) / 8];
         batchedRecordSize = GetBatchedRecordSize();
+        EndValues();
         recordHeaderParsed = true;
     }
 

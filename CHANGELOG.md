@@ -12,6 +12,7 @@ HeroParser 3.1.0 speeds up reading and writing CSV, fixed-width, and HTB records
 - `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server, so AI clients such as Claude Code or VS Code can inspect, validate, profile, read, and convert tabular files in the directories you list. It writes files only when converting, and never overwrites one. The native binaries include it; the .NET tool needs the .NET 10 runtime or later for it. It supports protocol versions 2026-07-28 and 2025-11-25. See [the CLI guide](docs/cli.md#310-mcp-ai).
 - `heroparser convert` now reads fixed-width `.txt` files when you pass the column widths, for example `heroparser convert fixed.txt output.csv --widths 6,12,4`. The first row supplies the column names. Output can be CSV/TSV, JSONL, or Excel, and compressed input works too.
 - `Htb.Read<T>().ToList(stream)` reads all records into a list. It sizes the list from the length of the stream, so it is faster and allocates less than `FromStream(stream).ToList()`.
+- `HtbStreamReader.TryReadFixedBytes` and `HtbStreamWriter.GetFixedBytes`, which source-generated binders use to read and write neighboring numbers, booleans, and dates together. Application code does not need to call them.
 - `IHtbBinder<T>.TryReadRecord`, which source-generated binders use to read a whole HTB record in one call. It has a default implementation, so existing binders keep working. Application code does not need to call it.
 
 ### Performance

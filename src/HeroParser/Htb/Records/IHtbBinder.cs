@@ -1,3 +1,5 @@
+using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Threading.Tasks;
 using HeroParser.Htbs.Reading;
 
@@ -29,4 +31,22 @@ public interface IHtbBinder<T> where T : new()
     /// </summary>
     /// <param name="instance">The bound record instance to validate.</param>
     void ValidateRecord(T instance) { }
+
+    /// <summary>
+    /// Reads every column of one record in a single call. Generated binders implement this for files whose
+    /// columns are exactly the record's columns in the same order.
+    /// </summary>
+    /// <param name="reader">The reader, positioned on the first column value of the record.</param>
+    /// <param name="nullMask">The record's null bitmask, one bit per file column.</param>
+    /// <param name="record">The record read, when this returns <see langword="true"/>.</param>
+    /// <returns>
+    /// <see langword="false"/>, with nothing consumed, when the file has to be bound column by column.
+    /// The answer is the same for every record of a file.
+    /// </returns>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    bool TryReadRecord(HtbRecordReader<T> reader, ReadOnlySpan<byte> nullMask, [MaybeNullWhen(false)] out T record)
+    {
+        record = default;
+        return false;
+    }
 }

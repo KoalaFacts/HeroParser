@@ -61,15 +61,15 @@ public class HtbGeneratorEmittersTests
         emitter.EmitReadCall(builder, CreateMember("Count", "int"), isAsync: false);
         emitter.EmitReadCall(builder, CreateMember("Amount", "System.Half", isNullable: true), isAsync: true);
         emitter.EmitReadCall(builder, CreateMember("Payload", "byte[]", isReferenceType: true), isAsync: false);
-        emitter.EmitWriteCall(builder, CreateMember("Amount", "System.Half", isNullable: true));
-        emitter.EmitWriteCall(builder, CreateMember("Payload", "byte[]", isReferenceType: true));
+        emitter.EmitWriteCall(builder, CreateMember("Amount", "System.Half", isNullable: true), "value0.Value");
+        emitter.EmitWriteCall(builder, CreateMember("Payload", "byte[]", isReferenceType: true), "value1");
 
         string generated = builder.ToString();
         Assert.Contains("instance.Count = reader.ReadInt32();", generated, StringComparison.Ordinal);
         Assert.Contains("instance.Amount = await reader.ReadHalfAsync();", generated, StringComparison.Ordinal);
         Assert.Contains("instance.Payload = reader.ReadByteArray();", generated, StringComparison.Ordinal);
-        Assert.Contains("writer.WriteHalf(record.Amount.Value);", generated, StringComparison.Ordinal);
-        Assert.Contains("writer.WriteByteArray(record.Payload);", generated, StringComparison.Ordinal);
+        Assert.Contains("writer.WriteHalf(value0.Value);", generated, StringComparison.Ordinal);
+        Assert.Contains("writer.WriteByteArray(value1);", generated, StringComparison.Ordinal);
     }
 
     [Fact]

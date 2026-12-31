@@ -13,14 +13,9 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DateTimeOffset ReadDateTimeOffset()
     {
-        EnsureBuffer(10);
-        if (bufferLen - bufferPos < 10)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading DateTimeOffset.");
-        }
-        long ticks = BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(bufferPos));
-        short offsetMinutes = BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(bufferPos + 8));
-        bufferPos += 10;
+        var bytes = Take(10, "Unexpected end of stream while reading DateTimeOffset.");
+        long ticks = BinaryPrimitives.ReadInt64LittleEndian(bytes);
+        short offsetMinutes = BinaryPrimitives.ReadInt16LittleEndian(bytes[8..]);
         return CreateDateTimeOffset(ticks, offsetMinutes);
     }
 
@@ -47,13 +42,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public DateOnly ReadDateOnly()
     {
-        EnsureBuffer(4);
-        if (bufferLen - bufferPos < 4)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading DateOnly.");
-        }
-        int dayNumber = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 4;
+        var bytes = Take(4, "Unexpected end of stream while reading DateOnly.");
+        int dayNumber = BinaryPrimitives.ReadInt32LittleEndian(bytes);
         return CreateDateOnly(dayNumber);
     }
 
@@ -79,13 +69,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public TimeOnly ReadTimeOnly()
     {
-        EnsureBuffer(8);
-        if (bufferLen - bufferPos < 8)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading TimeOnly.");
-        }
-        long ticks = BinaryPrimitives.ReadInt64LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 8;
+        var bytes = Take(8, "Unexpected end of stream while reading TimeOnly.");
+        long ticks = BinaryPrimitives.ReadInt64LittleEndian(bytes);
         return CreateTimeOnly(ticks);
     }
 
@@ -123,13 +108,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public short ReadInt16()
     {
-        EnsureBuffer(2);
-        if (bufferLen - bufferPos < 2)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Int16.");
-        }
-        short val = BinaryPrimitives.ReadInt16LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 2;
+        var bytes = Take(2, "Unexpected end of stream while reading Int16.");
+        short val = BinaryPrimitives.ReadInt16LittleEndian(bytes);
         return val;
     }
 
@@ -155,13 +135,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ushort ReadUInt16()
     {
-        EnsureBuffer(2);
-        if (bufferLen - bufferPos < 2)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading UInt16.");
-        }
-        ushort val = BinaryPrimitives.ReadUInt16LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 2;
+        var bytes = Take(2, "Unexpected end of stream while reading UInt16.");
+        ushort val = BinaryPrimitives.ReadUInt16LittleEndian(bytes);
         return val;
     }
 
@@ -187,12 +162,7 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public byte ReadByte()
     {
-        EnsureBuffer(1);
-        if (bufferLen - bufferPos < 1)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Byte.");
-        }
-        return buffer[bufferPos++];
+        return Take(1, "Unexpected end of stream while reading Byte.")[0];
     }
 
     /// <summary>Reads a Byte asynchronously from the stream buffer.</summary>
@@ -227,13 +197,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public uint ReadUInt32()
     {
-        EnsureBuffer(4);
-        if (bufferLen - bufferPos < 4)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading UInt32.");
-        }
-        uint val = BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 4;
+        var bytes = Take(4, "Unexpected end of stream while reading UInt32.");
+        uint val = BinaryPrimitives.ReadUInt32LittleEndian(bytes);
         return val;
     }
 
@@ -259,13 +224,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ulong ReadUInt64()
     {
-        EnsureBuffer(8);
-        if (bufferLen - bufferPos < 8)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading UInt64.");
-        }
-        ulong val = BinaryPrimitives.ReadUInt64LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 8;
+        var bytes = Take(8, "Unexpected end of stream while reading UInt64.");
+        ulong val = BinaryPrimitives.ReadUInt64LittleEndian(bytes);
         return val;
     }
 
@@ -303,13 +263,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Half ReadHalf()
     {
-        EnsureBuffer(2);
-        if (bufferLen - bufferPos < 2)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Half.");
-        }
-        Half val = BinaryPrimitives.ReadHalfLittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 2;
+        var bytes = Take(2, "Unexpected end of stream while reading Half.");
+        Half val = BinaryPrimitives.ReadHalfLittleEndian(bytes);
         return val;
     }
 
@@ -335,13 +290,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Int128 ReadInt128()
     {
-        EnsureBuffer(16);
-        if (bufferLen - bufferPos < 16)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading Int128.");
-        }
-        Int128 val = BinaryPrimitives.ReadInt128LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 16;
+        var bytes = Take(16, "Unexpected end of stream while reading Int128.");
+        Int128 val = BinaryPrimitives.ReadInt128LittleEndian(bytes);
         return val;
     }
 
@@ -367,13 +317,8 @@ public partial class HtbStreamReader
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public UInt128 ReadUInt128()
     {
-        EnsureBuffer(16);
-        if (bufferLen - bufferPos < 16)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading UInt128.");
-        }
-        UInt128 val = BinaryPrimitives.ReadUInt128LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 16;
+        var bytes = Take(16, "Unexpected end of stream while reading UInt128.");
+        UInt128 val = BinaryPrimitives.ReadUInt128LittleEndian(bytes);
         return val;
     }
 
@@ -398,13 +343,8 @@ public partial class HtbStreamReader
     /// <summary>Reads a BigInteger directly from the stream buffer without intermediate byte array allocations.</summary>
     public BigInteger ReadBigInteger()
     {
-        EnsureBuffer(4);
-        if (bufferLen - bufferPos < 4)
-        {
-            throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading BigInteger length.");
-        }
-        int len = BinaryPrimitives.ReadInt32LittleEndian(buffer.AsSpan(bufferPos));
-        bufferPos += 4;
+        var bytes = Take(4, "Unexpected end of stream while reading BigInteger length.");
+        int len = BinaryPrimitives.ReadInt32LittleEndian(bytes);
         if (len < 0 || len > HtbSchema.MAX_PAYLOAD_BYTES)
         {
             throw new HtbException(HtbErrorCode.CorruptData, $"Invalid BigInteger length: {len}");
@@ -413,11 +353,8 @@ public partial class HtbStreamReader
 
         if (len <= buffer.Length)
         {
-            EnsureBuffer(len);
             if (bufferLen - bufferPos < len)
-            {
-                throw new HtbException(HtbErrorCode.CorruptData, "Unexpected end of stream while reading BigInteger value.");
-            }
+                FillBuffer(len, "Unexpected end of stream while reading BigInteger value.");
             var val = new BigInteger(buffer.AsSpan(bufferPos, len), isUnsigned: false, isBigEndian: false);
             bufferPos += len;
             return val;

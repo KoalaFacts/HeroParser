@@ -21,12 +21,10 @@ public static partial class Htb
         options ??= HtbWriteOptions.Default;
         options.Validate();
 
-        using var ms = new MemoryStream();
-        using (var writer = new HtbRecordWriter<T>(ms, options, leaveOpen: true))
-        {
-            writer.WriteRecords(records);
-        }
-        return ms.ToArray();
+        using var output = new PooledOutputStream();
+        using var writer = new HtbRecordWriter<T>(output, options, leaveOpen: true);
+        writer.BufferRecords(records);
+        return writer.ToArray();
     }
 
     /// <summary>
@@ -47,13 +45,13 @@ public static partial class Htb
         options ??= HtbWriteOptions.Default;
         options.Validate();
 
-        using var ms = new MemoryStream();
-        var writer = new HtbRecordWriter<T>(ms, options, leaveOpen: true);
+        using var output = new PooledOutputStream();
+        var writer = new HtbRecordWriter<T>(output, options, leaveOpen: true);
         await using (writer.ConfigureAwait(false))
         {
-            await writer.WriteRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+            await writer.BufferRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+            return writer.ToArray();
         }
-        return ms.ToArray();
     }
 
     /// <summary>
@@ -74,13 +72,13 @@ public static partial class Htb
         options ??= HtbWriteOptions.Default;
         options.Validate();
 
-        using var ms = new MemoryStream();
-        var writer = new HtbRecordWriter<T>(ms, options, leaveOpen: true);
+        using var output = new PooledOutputStream();
+        var writer = new HtbRecordWriter<T>(output, options, leaveOpen: true);
         await using (writer.ConfigureAwait(false))
         {
-            await writer.WriteRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+            await writer.BufferRecordsAsync(records, cancellationToken).ConfigureAwait(false);
+            return writer.ToArray();
         }
-        return ms.ToArray();
     }
 
     /// <summary>

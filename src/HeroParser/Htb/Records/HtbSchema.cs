@@ -134,6 +134,11 @@ public sealed class HtbSchema
             {
                 throw new HtbException(HtbErrorCode.SerializationError, $"Column name at index {i} cannot be null or empty.");
             }
+
+            // A char takes at most 3 bytes in UTF-8, so only long names need counting.
+            if (columns[i].Name.Length <= MAX_COLUMN_NAME_BYTES / 3)
+                continue;
+
             int nameByteCount = Encoding.UTF8.GetByteCount(columns[i].Name);
             if (nameByteCount > MAX_COLUMN_NAME_BYTES)
             {
@@ -146,6 +151,7 @@ public sealed class HtbSchema
     }
 
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, Func<HtbSchema>> registeredSchemaProviders = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, HtbSchema> reflectedSchemas = new();
 
     /// <summary>
     /// Registers a compile-time schema provider for a type, making schema retrieval trim-safe.
@@ -153,7 +159,10 @@ public sealed class HtbSchema
     public static void RegisterSchemaProvider<T>(Func<HtbSchema> provider)
     {
         ArgumentNullException.ThrowIfNull(provider);
-        registeredSchemaProviders[typeof(T)] = provider;
+
+        // Every writer asks for the schema, so build it once.
+        var schema = new Lazy<HtbSchema>(provider, LazyThreadSafetyMode.PublicationOnly);
+        registeredSchemaProviders[typeof(T)] = () => schema.Value;
     }
 
     /// <summary>
@@ -167,6 +176,14 @@ public sealed class HtbSchema
             return provider();
         }
 
+        return reflectedSchemas.TryGetValue(typeof(T), out var known)
+            ? known
+            : reflectedSchemas.GetOrAdd(typeof(T), ReflectSchema<T>());
+    }
+
+    [RequiresUnreferencedCode("Schema extraction via reflection requires unreferenced code and is not safe for Native AOT.")]
+    private static HtbSchema ReflectSchema<T>()
+    {
         var type = typeof(T);
         var properties = type.GetProperties(BindingFlags.Public | BindingFlags.Instance);
         var columns = new List<HtbColumn>();

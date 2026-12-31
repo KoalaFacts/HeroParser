@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Unicode;
 using HeroParser.Htbs;
 using HeroParser.Htbs.Records;
 using HeroParser.Htbs.Writing;
@@ -17,6 +18,8 @@ namespace HeroParser.Conversion;
 /// </summary>
 internal readonly struct CsvToHtbCellConverter(CsvToHtbOptions options)
 {
+    private const int MAX_DIRECT_TEXT_LENGTH = 4096;
+
     internal void ConvertRow<T>(
         CsvRow<T> row,
         int rowNumber,
@@ -147,7 +150,7 @@ internal readonly struct CsvToHtbCellConverter(CsvToHtbOptions options)
                 writer.WriteGuid(g);
                 break;
             case HtbDataType.String:
-                writer.WriteString(UnquoteToString(rawCol));
+                WriteText(rawCol, writer);
                 break;
             case HtbDataType.FloatArray:
                 writer.WriteFloatArray(Vectors.VectorParser.ParseFloats(UnquoteToString(rawCol)));
@@ -279,6 +282,30 @@ internal readonly struct CsvToHtbCellConverter(CsvToHtbOptions options)
         if (dataType is HtbDataType.String or HtbDataType.Uri)
             return false;
         return column.Unquote(ToElement<T>(options.Quote)).IsEmpty;
+    }
+
+    /// <summary>Copies a field that needs no unescaping straight to the writer, without a string in between.</summary>
+    private void WriteText<T>(CsvColumn<T> column, HtbStreamWriter writer)
+        where T : unmanaged, IEquatable<T>
+    {
+        var quote = ToElement<T>(options.Quote);
+        var text = column.Unquote(quote);
+        bool isPlain = text.Length <= MAX_DIRECT_TEXT_LENGTH
+            && !text.Contains(quote)
+            && (options.EscapeCharacter is not char escape || !text.Contains(ToElement<T>(escape)));
+
+        if (isPlain && typeof(T) == typeof(char))
+        {
+            writer.WriteText(MemoryMarshal.Cast<T, char>(text));
+        }
+        else if (isPlain && typeof(T) == typeof(byte) && Utf8.IsValid(MemoryMarshal.AsBytes(text)))
+        {
+            writer.WriteLengthPrefixedBytes(MemoryMarshal.AsBytes(text));
+        }
+        else
+        {
+            writer.WriteString(UnquoteToString(column));
+        }
     }
 
     internal string UnquoteToString<T>(CsvColumn<T> column)

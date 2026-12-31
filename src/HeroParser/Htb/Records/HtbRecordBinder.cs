@@ -1,6 +1,4 @@
 using System.Diagnostics.CodeAnalysis;
-using System.Linq.Expressions;
-using System.Reflection;
 using System.Runtime.CompilerServices;
 
 namespace HeroParser.Htbs.Records;
@@ -20,8 +18,9 @@ public delegate void HtbSetter(object instance, object? value);
 /// </summary>
 public sealed class HtbRecordBinder<T> : IHtbBinder<T> where T : new()
 {
-    private readonly HtbGetter[] getters;
-    private readonly HtbSetter[] setters;
+    private readonly HtbPropertyAccess<T>?[] columns;
+    private readonly Action<T, Reading.HtbRecordReader<T>>?[] typedReads;
+    private readonly Action<T, Writing.HtbStreamWriter>?[] typedWrites;
 
     /// <summary>
     /// Gets the schema associated with this binder.
@@ -35,8 +34,9 @@ public sealed class HtbRecordBinder<T> : IHtbBinder<T> where T : new()
     public HtbRecordBinder(HtbSchema schema)
     {
         Schema = schema ?? throw new ArgumentNullException(nameof(schema));
-        getters = new HtbGetter[schema.Columns.Count];
-        setters = new HtbSetter[schema.Columns.Count];
+        columns = new HtbPropertyAccess<T>?[schema.Columns.Count];
+        typedReads = new Action<T, Reading.HtbRecordReader<T>>?[schema.Columns.Count];
+        typedWrites = new Action<T, Writing.HtbStreamWriter>?[schema.Columns.Count];
 
         for (int i = 0; i < schema.Columns.Count; i++)
         {
@@ -44,17 +44,39 @@ public sealed class HtbRecordBinder<T> : IHtbBinder<T> where T : new()
             if (col.Property == null)
                 continue;
 
-            getters[i] = CreateGetter(col.Property);
-            setters[i] = CreateSetter(col.Property);
+            var access = HtbPropertyAccess<T>.For(col.Property);
+            columns[i] = access;
+            HasValidation |= access.Validation != null;
         }
     }
+
+    /// <summary>Whether any bound property has a <see cref="ValidateAttribute"/>.</summary>
+    internal bool HasValidation { get; }
+
+    internal HtbPropertyAccess<T>? GetColumn(int columnIndex) => columns[columnIndex];
+
+    /// <summary>Prepares the delegates that read values without boxing them.</summary>
+    internal void PrepareReading()
+    {
+        for (int i = 0; i < columns.Length; i++)
+            typedReads[i] = columns[i]?.GetTypedRead(Schema.Columns[i].DataType);
+    }
+
+    /// <summary>Prepares the delegates that write values without boxing them.</summary>
+    internal void PrepareWriting()
+    {
+        for (int i = 0; i < columns.Length; i++)
+            typedWrites[i] = columns[i]?.GetTypedWrite(Schema.Columns[i].DataType);
+    }
+
+    internal Action<T, Writing.HtbStreamWriter>? GetTypedWrite(int columnIndex) => typedWrites[columnIndex];
 
     /// <summary>
     /// Checks if a column is bound.
     /// </summary>
     public bool IsColumnBound(int columnIndex)
     {
-        return columnIndex >= 0 && columnIndex < setters.Length && setters[columnIndex] != null;
+        return columnIndex >= 0 && columnIndex < columns.Length && columns[columnIndex] != null;
     }
 
     /// <summary>
@@ -69,6 +91,12 @@ public sealed class HtbRecordBinder<T> : IHtbBinder<T> where T : new()
                 throw new HtbException(HtbErrorCode.CorruptData, $"Column '{Schema.Columns[columnIndex].Name}' is not nullable but null was read.");
             }
             SetValue(instance, columnIndex, null);
+            return;
+        }
+
+        if (typedReads[columnIndex] is { } typedRead)
+        {
+            typedRead(instance, reader);
             return;
         }
 
@@ -103,7 +131,7 @@ public sealed class HtbRecordBinder<T> : IHtbBinder<T> where T : new()
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public object? GetValue(T instance, int columnIndex)
     {
-        return getters[columnIndex](instance!);
+        return columns[columnIndex]!.GetValue(instance!);
     }
 
     /// <summary>
@@ -112,66 +140,6 @@ public sealed class HtbRecordBinder<T> : IHtbBinder<T> where T : new()
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void SetValue(T instance, int columnIndex, object? value)
     {
-        setters[columnIndex](instance!, value);
-    }
-
-    [RequiresUnreferencedCode("Expression compilation or reflection requires unreferenced code.")]
-    private static HtbGetter CreateGetter(PropertyInfo property)
-    {
-        if (RuntimeFeature.IsDynamicCodeSupported)
-        {
-            try
-            {
-                return CompileGetter(property);
-            }
-            catch
-            {
-                // Fallback to pure reflection
-            }
-        }
-
-        return instance => property.GetValue(instance);
-    }
-
-    [RequiresUnreferencedCode("Expression compilation or reflection requires unreferenced code.")]
-    private static HtbSetter CreateSetter(PropertyInfo property)
-    {
-        if (RuntimeFeature.IsDynamicCodeSupported)
-        {
-            try
-            {
-                return CompileSetter(property);
-            }
-            catch
-            {
-                // Fallback to pure reflection
-            }
-        }
-
-        return (instance, value) => property.SetValue(instance, value);
-    }
-
-    private static HtbGetter CompileGetter(PropertyInfo property)
-    {
-        var param = Expression.Parameter(typeof(object), "instance");
-        var castInstance = Expression.Convert(param, typeof(T));
-        var propertyAccess = Expression.Property(castInstance, property);
-        var castResult = Expression.Convert(propertyAccess, typeof(object));
-        var lambda = Expression.Lambda<Func<object, object?>>(castResult, param);
-        var compiled = lambda.Compile();
-        return instance => compiled(instance);
-    }
-
-    private static HtbSetter CompileSetter(PropertyInfo property)
-    {
-        var instanceParam = Expression.Parameter(typeof(object), "instance");
-        var valueParam = Expression.Parameter(typeof(object), "value");
-        var castInstance = Expression.Convert(instanceParam, typeof(T));
-        var castValue = Expression.Convert(valueParam, property.PropertyType);
-        var propertyAccess = Expression.Property(castInstance, property);
-        var assign = Expression.Assign(propertyAccess, castValue);
-        var lambda = Expression.Lambda<Action<object, object?>>(assign, instanceParam, valueParam);
-        var compiled = lambda.Compile();
-        return (instance, value) => compiled(instance, value);
+        columns[columnIndex]!.SetValue(instance!, value);
     }
 }

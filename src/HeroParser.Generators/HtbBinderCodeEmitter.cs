@@ -82,6 +82,8 @@ internal readonly struct HtbBinderCodeEmitter
             {
                 builder.AppendLine($"private int _{member.MemberName}Index = -1;");
             }
+            builder.AppendLine("private readonly int[] _memberByColumn = [];");
+            builder.AppendLine("private readonly bool _columnsMatchMembers;");
             builder.AppendLine();
         }
 
@@ -101,6 +103,27 @@ internal readonly struct HtbBinderCodeEmitter
             builder.AppendLine("{");
             builder.Indent();
             builder.AppendLine("var cols = schema.Columns;");
+
+            // The usual file, written from the same record type, needs no search by name.
+            builder.AppendLine($"if (cols.Count == {readMembers.Count}");
+            builder.Indent();
+            for (int i = 0; i < readMembers.Count; i++)
+            {
+                var member = readMembers[i];
+                string end = i == readMembers.Count - 1 ? ")" : "";
+                builder.AppendLine($"&& cols[{i}].DataType == global::HeroParser.Htbs.Records.HtbDataType.{HtbSerializationEmitter.GetHtbDataTypeName(member.BaseTypeName)} && cols[{i}].Name == \"{new CSharpStringLiteral(member.HeaderName).Escaped}\"{end}");
+            }
+            builder.Unindent();
+            builder.AppendLine("{");
+            builder.Indent();
+            for (int i = 0; i < readMembers.Count; i++)
+                builder.AppendLine($"_{readMembers[i].MemberName}Index = {i};");
+            builder.AppendLine("_columnsMatchMembers = true;");
+            builder.Unindent();
+            builder.AppendLine("}");
+            builder.AppendLine("else");
+            builder.AppendLine("{");
+            builder.Indent();
             builder.AppendLine("for (int i = 0; i < cols.Count; i++)");
             builder.AppendLine("{");
             builder.Indent();
@@ -124,13 +147,19 @@ internal readonly struct HtbBinderCodeEmitter
             builder.Unindent();
             builder.AppendLine("}");
             builder.AppendLine();
+            builder.AppendLine("_memberByColumn = new int[cols.Count];");
+            builder.AppendLine("Array.Fill(_memberByColumn, -1);");
+            for (int i = 0; i < readMembers.Count; i++)
+                builder.AppendLine($"if (_{readMembers[i].MemberName}Index >= 0) _memberByColumn[_{readMembers[i].MemberName}Index] = {i};");
+            builder.Unindent();
+            builder.AppendLine("}");
+            builder.AppendLine();
 
             // Implement IsColumnBound
             builder.AppendLine("public bool IsColumnBound(int columnIndex)");
             builder.AppendLine("{");
             builder.Indent();
-            var boundChecks = readMembers.Select(m => $"columnIndex == _{m.MemberName}Index").ToList();
-            builder.AppendLine($"return columnIndex >= 0 && ({string.Join(" || ", boundChecks)});");
+            builder.AppendLine("return (uint)columnIndex < (uint)_memberByColumn.Length && _memberByColumn[columnIndex] >= 0;");
             builder.Unindent();
             builder.AppendLine("}");
             builder.AppendLine();
@@ -138,10 +167,10 @@ internal readonly struct HtbBinderCodeEmitter
             EmitBindFieldMethod(builder, descriptor.FullyQualifiedName, readMembers, serializationEmitter, isAsync: false);
             EmitBindFieldMethod(builder, descriptor.FullyQualifiedName, readMembers, serializationEmitter, isAsync: true);
 
-            if (readMembers.Any(m => m.HasGetter && HtbValidationEmitter.HasAnyValidation(m)))
-            {
-                validationEmitter.EmitValidateRecordMethod(builder, descriptor.FullyQualifiedName, readMembers);
-            }
+            EmitTryReadRecordMethod(builder, descriptor.FullyQualifiedName, readMembers, serializationEmitter);
+
+            // Emitted even without rules: calling the interface's default method costs more than an empty one.
+            validationEmitter.EmitValidateRecordMethod(builder, descriptor.FullyQualifiedName, readMembers);
         }
 
         if (writeMembers.Count > 0)
@@ -150,47 +179,47 @@ internal readonly struct HtbBinderCodeEmitter
             builder.AppendLine($"public void WriteRecord(HtbRecordWriter<{descriptor.FullyQualifiedName}> writer, {descriptor.FullyQualifiedName} record)");
             builder.AppendLine("{");
             builder.Indent();
-            builder.AppendLine($"int colCount = {writeMembers.Count};");
-            builder.AppendLine("int maskLen = (colCount + 7) / 8;");
-            builder.AppendLine("Span<byte> mask = stackalloc byte[maskLen];");
-            builder.AppendLine("mask.Clear();");
+            int maskLength = (writeMembers.Count + 7) / 8;
+            if (maskLength == 1)
+            {
+                builder.AppendLine("byte mask = 0;");
+            }
+            else
+            {
+                builder.AppendLine($"Span<byte> mask = stackalloc byte[{maskLength}];");
+                builder.AppendLine("mask.Clear();");
+            }
             builder.AppendLine();
 
-            // 1. Compute null bitmask
+            // 1. Read each nullable property once and compute the null bitmask
             for (int i = 0; i < writeMembers.Count; i++)
             {
                 var member = writeMembers[i];
                 if (member.IsNullable || member.IsReferenceType)
                 {
-                    builder.AppendLine($"if (record.{member.MemberName} == null)");
-                    builder.AppendLine("{");
-                    builder.Indent();
-                    builder.AppendLine($"mask[{i} / 8] |= (byte)(1 << ({i} % 8));");
-                    builder.Unindent();
-                    builder.AppendLine("}");
+                    builder.AppendLine($"var value{i} = record.{member.MemberName};");
+                    string maskByte = maskLength == 1 ? "mask" : $"mask[{i / 8}]";
+                    builder.AppendLine($"if (value{i} == null) {maskByte} |= {1 << (i % 8)};");
                 }
             }
             builder.AppendLine();
-            builder.AppendLine("writer.WriteMask(mask);");
+            builder.AppendLine(maskLength == 1 ? "writer.WriteMask(new ReadOnlySpan<byte>(in mask));" : "writer.WriteMask(mask);");
             builder.AppendLine();
 
-            // 2. Write non-null properties directly - ZERO boxing!
+            // 2. Write non-null values directly - ZERO boxing!
             for (int i = 0; i < writeMembers.Count; i++)
             {
                 var member = writeMembers[i];
-                var isNullable = member.IsNullable || member.IsReferenceType;
-                if (isNullable)
+                if (member.IsNullable || member.IsReferenceType)
                 {
-                    builder.AppendLine($"if (record.{member.MemberName} != null)");
-                    builder.AppendLine("{");
+                    builder.AppendLine($"if (value{i} != null)");
                     builder.Indent();
-                    serializationEmitter.EmitWriteCall(builder, member);
+                    serializationEmitter.EmitWriteCall(builder, member, member.IsReferenceType ? $"value{i}" : $"value{i}.Value");
                     builder.Unindent();
-                    builder.AppendLine("}");
                 }
                 else
                 {
-                    serializationEmitter.EmitWriteCall(builder, member);
+                    serializationEmitter.EmitWriteCall(builder, member, $"record.{member.MemberName}");
                 }
             }
             builder.Unindent();
@@ -294,33 +323,68 @@ internal readonly struct HtbBinderCodeEmitter
         builder.AppendLine(signature);
         builder.AppendLine("{");
         builder.Indent();
+        builder.AppendLine("switch (_memberByColumn[columnIndex])");
+        builder.AppendLine("{");
+        builder.Indent();
         for (int i = 0; i < readMembers.Count; i++)
         {
-            var member = readMembers[i];
-            var escapedHeader = new CSharpStringLiteral(member.HeaderName).Escaped;
-            builder.AppendLine($"{(i == 0 ? "if" : "else if")} (columnIndex == _{member.MemberName}Index)");
-            builder.AppendLine("{");
+            builder.AppendLine($"case {i}:");
             builder.Indent();
-            builder.AppendLine("if (isNull)");
-            builder.AppendLine("{");
-            builder.Indent();
-            if (member.IsNullable || member.IsReferenceType)
-                builder.AppendLine($"instance.{member.MemberName} = default!;");
-            else
-                builder.AppendLine($"throw new global::HeroParser.Htbs.HtbException(global::HeroParser.Htbs.HtbErrorCode.CorruptData, \"Column '{escapedHeader}' is not nullable but null was read.\");");
+            EmitReadMember(builder, readMembers[i], serializationEmitter, "isNull", isAsync);
+            builder.AppendLine("break;");
             builder.Unindent();
-            builder.AppendLine("}");
-            builder.AppendLine("else");
-            builder.AppendLine("{");
-            builder.Indent();
-            serializationEmitter.EmitReadCall(builder, member, isAsync);
-            builder.Unindent();
-            builder.AppendLine("}");
-            builder.Unindent();
-            builder.AppendLine("}");
         }
         builder.Unindent();
         builder.AppendLine("}");
+        builder.Unindent();
+        builder.AppendLine("}");
         builder.AppendLine();
+    }
+
+    private static void EmitTryReadRecordMethod(
+        SourceBuilder builder,
+        string fullyQualifiedName,
+        List<HtbMemberDescriptor> readMembers,
+        HtbSerializationEmitter serializationEmitter)
+    {
+        builder.AppendLine($"public bool TryReadRecord(HtbRecordReader<{fullyQualifiedName}> reader, ReadOnlySpan<byte> nullMask, [global::System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out {fullyQualifiedName} record)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("if (!_columnsMatchMembers)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("record = default;");
+        builder.AppendLine("return false;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+        builder.AppendLine($"var instance = new {fullyQualifiedName}();");
+        for (int i = 0; i < readMembers.Count; i++)
+            EmitReadMember(builder, readMembers[i], serializationEmitter, $"(nullMask[{i / 8}] & {1 << (i % 8)}) != 0", isAsync: false);
+        builder.AppendLine("record = instance;");
+        builder.AppendLine("return true;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+    }
+
+    private static void EmitReadMember(
+        SourceBuilder builder,
+        HtbMemberDescriptor member,
+        HtbSerializationEmitter serializationEmitter,
+        string isNullExpression,
+        bool isAsync)
+    {
+        builder.AppendLine($"if ({isNullExpression})");
+        builder.Indent();
+        if (member.IsNullable || member.IsReferenceType)
+            builder.AppendLine($"instance.{member.MemberName} = default!;");
+        else
+            builder.AppendLine($"throw new global::HeroParser.Htbs.HtbException(global::HeroParser.Htbs.HtbErrorCode.CorruptData, \"Column '{new CSharpStringLiteral(member.HeaderName).Escaped}' is not nullable but null was read.\");");
+        builder.Unindent();
+        builder.AppendLine("else");
+        builder.Indent();
+        serializationEmitter.EmitReadCall(builder, member, isAsync);
+        builder.Unindent();
     }
 }

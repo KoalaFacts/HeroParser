@@ -73,6 +73,10 @@ List<Product> products = Htb.Read<Product>()
     .FromFile("data.htb")
     .ToList();
 
+// Sync - Fastest way to a List: it is sized from the length of the stream
+using FileStream file = File.OpenRead("data.htb");
+List<Product> sameProducts = Htb.Read<Product>().ToList(file);
+
 // Async - Stream records without buffering
 await foreach (Product p in Htb.Read<Product>().FromFileAsync("data.htb"))
 {

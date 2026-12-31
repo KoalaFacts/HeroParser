@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using HeroParser.Htbs.Records;
 
@@ -9,7 +10,10 @@ namespace HeroParser.Htbs.Writing;
 
 public partial class HtbStreamWriter
 {
-    private void WriteLengthPrefixedBytes(ReadOnlySpan<byte> bytes)
+    // Keeps what one writer borrows from the shared pool bounded; larger output is flushed in pieces of this size.
+    private const int MAX_GROWN_BUFFER_BYTES = 1024 * 1024;
+
+    internal void WriteLengthPrefixedBytes(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length > HtbSchema.MAX_PAYLOAD_BYTES)
         {
@@ -121,11 +125,23 @@ public partial class HtbStreamWriter
     internal bool HasBufferSpace(int count)
         => buffer.Length - bufferPos >= count;
 
+    /// <summary>Gets the next <paramref name="count"/> bytes of the buffer to fill, flushing first when they don't fit.</summary>
+    /// <remarks>Slicing the buffer would repeat the bounds check: the limit never exceeds the array.</remarks>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Span<byte> Reserve(int count)
+    {
+        if (reserveLimit - bufferPos < count)
+            EnsureBuffer(count);
+        int start = bufferPos;
+        bufferPos = start + count;
+        return MemoryMarshal.CreateSpan(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(buffer), start), count);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private void EnsureBuffer(int count)
     {
         EnsureCanWriteBytes(count);
-        if (buffer.Length - bufferPos >= count) return;
+        if (buffer.Length - bufferPos >= count || TryGrowBuffer(count)) return;
         Flush();
     }
 
@@ -133,11 +149,42 @@ public partial class HtbStreamWriter
     internal ValueTask EnsureBufferAsync(int count, CancellationToken cancellationToken)
     {
         EnsureCanWriteBytes(count);
-        if (buffer.Length - bufferPos >= count) return default;
+        if (buffer.Length - bufferPos >= count || TryGrowBuffer(count)) return default;
         return FlushInternalAsync(cancellationToken);
     }
 
-    internal void SetMaxOutputSize(long? maxOutputSize) => maxOutputSizeLimit = maxOutputSize;
+    /// <summary>Makes room without counting the bytes against the output limit, for values that check it themselves.</summary>
+    internal ValueTask MakeRoomAsync(int count, CancellationToken cancellationToken)
+        => HasBufferSpace(count) || TryGrowBuffer(count) ? default : FlushInternalAsync(cancellationToken);
+
+    private bool TryGrowBuffer(int count)
+    {
+        long needed = (long)bufferPos + count;
+        if (!growsBuffer || needed > MAX_GROWN_BUFFER_BYTES)
+            return false;
+
+        byte[] larger = ArrayPool<byte>.Shared.Rent(Math.Max((int)needed, Math.Min(buffer.Length * 2, MAX_GROWN_BUFFER_BYTES)));
+        buffer.AsSpan(0, bufferPos).CopyTo(larger);
+        ArrayPool<byte>.Shared.Return(buffer);
+        buffer = larger;
+        SetMaxOutputSize(maxOutputSizeLimit);
+        return true;
+    }
+
+    /// <summary>Gets everything written as an array, when the destination is a <see cref="PooledOutputStream"/>.</summary>
+    internal byte[] ToArray()
+    {
+        EnsureCanWriteBytes(0);
+        byte[] output = ((PooledOutputStream)stream).ToArray(buffer.AsSpan(0, bufferPos));
+        bufferPos = 0;
+        return output;
+    }
+
+    internal void SetMaxOutputSize(long? maxOutputSize)
+    {
+        maxOutputSizeLimit = maxOutputSize;
+        reserveLimit = maxOutputSize.HasValue ? 0 : buffer.Length;
+    }
 
     internal void EnsureCanWriteBytes(long additionalBytes)
     {

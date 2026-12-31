@@ -56,15 +56,12 @@ internal readonly struct HtbSerializationEmitter
         builder.AppendLine($"instance.{member.MemberName} = {awaitPrefix}reader.Read{dataType}{suffix};");
     }
 
-    internal void EmitWriteCall(SourceBuilder builder, HtbMemberDescriptor member)
+    internal void EmitWriteCall(SourceBuilder builder, HtbMemberDescriptor member, string valueExpression)
     {
         var dataType = ResolveDataType(member.BaseTypeName);
         if (dataType == HtbGeneratorDataType.Unknown)
             return;
 
-        var accessValue = (member.IsNullable && !member.IsReferenceType)
-            ? $"record.{member.MemberName}.Value"
-            : $"record.{member.MemberName}";
-        builder.AppendLine($"writer.Write{dataType}({accessValue});");
+        builder.AppendLine($"writer.Write{dataType}({valueExpression});");
     }
 }

@@ -9,11 +9,10 @@ internal readonly struct HtbValidationEmitter
 {
     internal static bool HasAnyValidation(HtbMemberDescriptor member)
         => member.Validation.NotNull
-        || member.Validation.NotEmpty
-        || member.Validation.MinLength > 0
-        || member.Validation.MaxLength > 0
+        || (member.Validation.NotEmpty && IsString(member))
+        || ((member.Validation.MinLength > 0 || member.Validation.MaxLength > 0) && HasLength(member))
         || (member.Validation.HasRange && ParsedValidationRules.IsNumericType(member.BaseTypeName))
-        || member.Validation.Pattern != null;
+        || (member.Validation.Pattern != null && IsString(member));
 
     internal void EmitValidateRecordMethod(SourceBuilder builder, string fullyQualifiedName, IReadOnlyList<HtbMemberDescriptor> readMembers)
     {
@@ -70,7 +69,7 @@ internal readonly struct HtbValidationEmitter
         // 1. NotNull validation (already handled for null reads in BindField/BindFieldAsync before calling this helper)
 
         // 2. NotEmpty validation
-        if (member.Validation.NotEmpty)
+        if (member.Validation.NotEmpty && IsString(member))
         {
             builder.AppendLine($"if (instance.{member.MemberName} is string s && string.IsNullOrWhiteSpace(s))");
             builder.AppendLine("{");
@@ -81,9 +80,9 @@ internal readonly struct HtbValidationEmitter
         }
 
         // 3. MinLength validation
-        if (member.Validation.MinLength > 0)
+        if (member.Validation.MinLength > 0 && HasLength(member))
         {
-            builder.AppendLine($"if (instance.{member.MemberName} is string sMin && sMin.Length < {member.Validation.MinLength})");
+            builder.AppendLine($"if (instance.{member.MemberName} is {{ }} sMin && sMin.Length < {member.Validation.MinLength})");
             builder.AppendLine("{");
             builder.Indent();
             builder.AppendLine($"throw new global::HeroParser.Htbs.HtbException(global::HeroParser.Htbs.HtbErrorCode.DeserializationError, \"Property '{member.MemberName}' violated validation constraint: length must be at least {member.Validation.MinLength}.\");");
@@ -92,9 +91,9 @@ internal readonly struct HtbValidationEmitter
         }
 
         // 4. MaxLength validation
-        if (member.Validation.MaxLength > 0)
+        if (member.Validation.MaxLength > 0 && HasLength(member))
         {
-            builder.AppendLine($"if (instance.{member.MemberName} is string sMax && sMax.Length > {member.Validation.MaxLength})");
+            builder.AppendLine($"if (instance.{member.MemberName} is {{ }} sMax && sMax.Length > {member.Validation.MaxLength})");
             builder.AppendLine("{");
             builder.Indent();
             builder.AppendLine($"throw new global::HeroParser.Htbs.HtbException(global::HeroParser.Htbs.HtbErrorCode.DeserializationError, \"Property '{member.MemberName}' violated validation constraint: length cannot exceed {member.Validation.MaxLength}.\");");
@@ -147,7 +146,7 @@ internal readonly struct HtbValidationEmitter
         }
 
         // 7. Pattern validation
-        if (member.Validation.Pattern != null)
+        if (member.Validation.Pattern != null && IsString(member))
         {
             builder.AppendLine($"if (instance.{member.MemberName} is string sPat && !_pattern_{member.MemberName}.IsMatch(sPat))");
             builder.AppendLine("{");
@@ -157,4 +156,12 @@ internal readonly struct HtbValidationEmitter
             builder.AppendLine("}");
         }
     }
+
+    // A type pattern that can never match does not compile, so text rules are emitted only for strings.
+    private static bool IsString(HtbMemberDescriptor member)
+        => HtbSerializationEmitter.ResolveDataType(member.BaseTypeName) == HtbGeneratorDataType.String;
+
+    private static bool HasLength(HtbMemberDescriptor member)
+        => HtbSerializationEmitter.ResolveDataType(member.BaseTypeName)
+            is HtbGeneratorDataType.String or HtbGeneratorDataType.FloatArray;
 }

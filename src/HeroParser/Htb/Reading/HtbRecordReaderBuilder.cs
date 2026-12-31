@@ -67,7 +67,7 @@ public sealed class HtbRecordReaderBuilder<T> where T : new()
         return this;
     }
 
-    private HtbReadOptions BuildOptions() => new()
+    internal HtbReadOptions BuildOptions() => new()
     {
         MaxRowCount = maxRowCount,
         SkipRows = skipRows,
@@ -83,6 +83,18 @@ public sealed class HtbRecordReaderBuilder<T> where T : new()
     [RequiresUnreferencedCode("Reflection-based HTB deserialization is not Native AOT-safe.")]
     public IEnumerable<T> FromStream(Stream stream, bool leaveOpen = true)
     {
+        return new HtbRecordEnumerable<T>(this, stream, leaveOpen);
+    }
+
+    /// <summary>
+    /// Reads all records from the specified stream into a list. When the stream can report its length, the list is
+    /// sized from it, which is faster and allocates less than calling <c>ToList()</c> on <see cref="FromStream"/>.
+    /// </summary>
+    /// <param name="stream">The HTB stream to read from.</param>
+    /// <param name="leaveOpen">When <see langword="true"/> (default), leaves <paramref name="stream"/> open after reading.</param>
+    [RequiresUnreferencedCode("Reflection-based HTB deserialization is not Native AOT-safe.")]
+    public List<T> ToList(Stream stream, bool leaveOpen = true)
+    {
         ArgumentNullException.ThrowIfNull(stream);
         var options = BuildOptions();
 
@@ -90,11 +102,7 @@ public sealed class HtbRecordReaderBuilder<T> where T : new()
         // disposed when validation fails.
         using var reader = new HtbRecordReader<T>(stream, options, leaveOpen);
         options.Validate();
-        while (reader.ReadNext(out T? record))
-        {
-            if (record != null)
-                yield return record;
-        }
+        return reader.ReadToList(stream.CanSeek ? stream.Length - stream.Position : null);
     }
 
     /// <summary>

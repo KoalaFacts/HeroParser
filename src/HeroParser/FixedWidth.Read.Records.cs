@@ -29,13 +29,21 @@ public static partial class FixedWidth
         where T : new()
     {
         ArgumentNullException.ThrowIfNull(data);
-        options ??= FixedWidthReadOptions.Default;
-        culture ??= CultureInfo.InvariantCulture;
 
+        return DeserializeRecords<T>(data.AsSpan(), options ?? FixedWidthReadOptions.Default, culture ?? CultureInfo.InvariantCulture, onError);
+    }
+
+    private static FixedWidthReadResult<T> DeserializeRecords<T>(
+        ReadOnlySpan<char> data,
+        FixedWidthReadOptions options,
+        CultureInfo culture,
+        FixedWidthDeserializeErrorHandler? onError)
+        where T : new()
+    {
         // Validate input size for DoS protection (string length * 2 bytes per char)
-        options.ValidateInputSize(data.Length * sizeof(char));
+        options.ValidateInputSize((long)data.Length * sizeof(char));
 
-        var reader = ReadFromText(data, options);
+        var reader = ReadFromCharSpan(data, options);
         return FixedWidthRecordBinder<T>.Bind(reader, culture, onError, validationMode: options.ValidationMode);
     }
 
@@ -63,8 +71,8 @@ public static partial class FixedWidth
         options.Validate();
         culture ??= CultureInfo.InvariantCulture;
 
-        var text = ReadFileText(path, options, encoding);
-        return DeserializeRecords<T>(text, options, culture, onError);
+        using var text = ReadFilePooledText(path, options, encoding);
+        return DeserializeRecords<T>(text.Span, options, culture, onError);
     }
 
     /// <summary>

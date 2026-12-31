@@ -41,7 +41,7 @@ public static partial class FixedWidthRecordWriterFactory
         // Try generated writer first (not cached - each call creates new instance with options)
         if (generatedFactories.TryGetValue(typeof(T), out var factory))
         {
-            return (FixedWidthRecordWriter<T>)factory(options);
+            return ((FixedWidthRecordWriter<T>)factory(options)).PreferGeneratedWriter();
         }
 
         // Fall back to reflection-based writer (cached)

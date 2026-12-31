@@ -11,12 +11,11 @@ namespace HeroParser.FixedWidths.Writing;
 /// Writes typed records to fixed-width format using column attributes.
 /// </summary>
 /// <typeparam name="T">The record type to write.</typeparam>
-public sealed class FixedWidthRecordWriter<T>
+public sealed partial class FixedWidthRecordWriter<T>
 {
     private readonly FieldDefinition[] fields;
     private readonly FixedWidthWriteOptions options;
     private readonly FixedWidthFieldFormatter formatter;
-    private readonly IFixedWidthSourceWriter<T>? directWriter;
 
     /// <summary>
     /// Creates a new record writer with reflection-based field discovery.
@@ -29,11 +28,7 @@ public sealed class FixedWidthRecordWriter<T>
         this.options = options;
         formatter = new FixedWidthFieldFormatter(options);
         fields = BuildFieldDefinitions();
-
-        if (FixedWidthRecordWriterFactory.TryGetDirectWriter<T>(out var dw))
-        {
-            directWriter = dw;
-        }
+        PreferGeneratedWriter();
 
         // Calculate total record length from field definitions
         RecordLength = fields.Length > 0
@@ -49,11 +44,6 @@ public sealed class FixedWidthRecordWriter<T>
         this.options = options;
         formatter = new FixedWidthFieldFormatter(options);
         fields = InstantiateFieldDefinitions(templates);
-
-        if (FixedWidthRecordWriterFactory.TryGetDirectWriter<T>(out var dw))
-        {
-            directWriter = dw;
-        }
 
         // Calculate total record length from field definitions
         RecordLength = fields.Length > 0
@@ -119,6 +109,7 @@ public sealed class FixedWidthRecordWriter<T>
                 Length = template.Length,
                 Alignment = template.Alignment,
                 PadChar = template.PadChar == '\0' ? ' ' : template.PadChar,
+                UsesFallbackPadding = template.PadChar == '\0',
                 Format = template.Format,
                 Getter = template.Getter,
                 Validation = template.Validation
@@ -194,6 +185,7 @@ public sealed class FixedWidthRecordWriter<T>
                     $"Maximum row count of {options.MaxRowCount.Value} exceeded");
             }
 
+            await writer.MakeRoomAsync(RecordLength, cancellationToken).ConfigureAwait(false);
             if (WriteRecord(writer, record, rowCount + 1))
             {
                 writer.EndRow();
@@ -203,7 +195,7 @@ public sealed class FixedWidthRecordWriter<T>
     }
 
     /// <summary>
-    /// Writes records from IEnumerable asynchronously (just writes, I/O is sync in this case).
+    /// Writes records from IEnumerable asynchronously.
     /// </summary>
     public ValueTask WriteRecordsAsync(
         FixedWidthStreamWriter writer,
@@ -213,7 +205,14 @@ public sealed class FixedWidthRecordWriter<T>
         ArgumentNullException.ThrowIfNull(writer);
         ArgumentNullException.ThrowIfNull(records);
         cancellationToken.ThrowIfCancellationRequested();
+        return WriteRecordsCoreAsync(writer, records, cancellationToken);
+    }
 
+    private async ValueTask WriteRecordsCoreAsync(
+        FixedWidthStreamWriter writer,
+        IEnumerable<T> records,
+        CancellationToken cancellationToken)
+    {
         if (options.WriteHeader)
         {
             WriteHeaderRow(writer);
@@ -233,14 +232,13 @@ public sealed class FixedWidthRecordWriter<T>
                     $"Maximum row count of {options.MaxRowCount.Value} exceeded");
             }
 
+            await writer.MakeRoomAsync(RecordLength, cancellationToken).ConfigureAwait(false);
             if (WriteRecord(writer, record, rowCount + 1))
             {
                 writer.EndRow();
             }
             rowCount++;
         }
-
-        return ValueTask.CompletedTask;
     }
 
     private void WriteHeaderRow(FixedWidthStreamWriter writer)
@@ -280,9 +278,10 @@ public sealed class FixedWidthRecordWriter<T>
 
     private bool WriteRecord(FixedWidthStreamWriter writer, T record, int rowNumber)
     {
-        if (directWriter is not null && options.ValidationMode != ValidationMode.Strict)
+        // The generated writer formats with the options of the output, so they have to be the same ones.
+        if (directWriter is not null && ReferenceEquals(writer.Options, options) &&
+            TryWriteRecordDirect(directWriter, writer, record, rowNumber))
         {
-            directWriter.WriteRecord(writer, record, options);
             return true;
         }
 
@@ -415,6 +414,7 @@ public sealed class FixedWidthRecordWriter<T>
                 Length = attr.Length,
                 Alignment = attr.Alignment,
                 PadChar = attr.PadChar == '\0' ? ' ' : attr.PadChar,
+                UsesFallbackPadding = attr.PadChar == '\0',
                 Format = formatAttr?.WriteFormat ?? parseAttr?.Format,
                 Getter = new PropertyAccessorCompiler(prop).CompileTypedGetter<T>(),
                 Validation = validation
@@ -432,6 +432,7 @@ public sealed class FixedWidthRecordWriter<T>
         public required int Length { get; init; }
         public required FieldAlignment Alignment { get; init; }
         public required char PadChar { get; init; }
+        public required bool UsesFallbackPadding { get; init; }
         public required string? Format { get; init; }
         public required Func<T, object?> Getter { get; init; }
         public WritePropertyValidation? Validation { get; init; }

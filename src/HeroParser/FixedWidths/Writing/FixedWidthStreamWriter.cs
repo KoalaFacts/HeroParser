@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using HeroParser.Internal;
 
 namespace HeroParser.FixedWidths.Writing;
 
@@ -15,14 +16,13 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
 {
     private readonly ArrayPool<char> charPool;
     private readonly TextWriter writer;
-    private readonly FixedWidthWriteOptions options;
     private readonly FixedWidthFieldFormatter formatter;
     private readonly bool leaveOpen;
 
     // Cached options for hot path access
     private readonly char defaultPadChar;
     private readonly FieldAlignment defaultAlignment;
-    private readonly ReadOnlyMemory<char> newLineMemory;
+    private readonly string newLine;
     private readonly CultureInfo culture;
     private readonly string nullValue;
     private readonly string? dateTimeFormat;
@@ -36,6 +36,12 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
     private int bufferPosition;
     private bool disposed;
     private long totalCharsWritten;
+
+    // The record that a generated writer is writing.
+    private int recordStart;
+    private FixedWidthFieldRange[]? recordRanges;
+    private int checkedRanges;
+    private bool isOutOfRange;
 
     private const int DEFAULT_BUFFER_SIZE = 16 * 1024; // 16KB
     private const int MAX_STACK_ALLOC_SIZE = 256;
@@ -51,22 +57,22 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
         ArgumentNullException.ThrowIfNull(writer);
 
         this.writer = writer;
-        this.options = options ?? FixedWidthWriteOptions.Default;
-        this.options.Validate();
+        Options = options ?? FixedWidthWriteOptions.Default;
+        Options.Validate();
         this.leaveOpen = leaveOpen;
-        formatter = new FixedWidthFieldFormatter(this.options);
+        formatter = new FixedWidthFieldFormatter(Options);
 
         // Cache frequently accessed options
-        defaultPadChar = this.options.DefaultPadChar;
-        defaultAlignment = this.options.DefaultAlignment;
-        newLineMemory = this.options.NewLine.AsMemory();
-        culture = this.options.Culture;
-        nullValue = this.options.NullValue;
-        dateTimeFormat = this.options.DateTimeFormat;
-        numberFormat = this.options.NumberFormat;
+        defaultPadChar = Options.DefaultPadChar;
+        defaultAlignment = Options.DefaultAlignment;
+        newLine = Options.NewLine;
+        culture = Options.Culture;
+        nullValue = Options.NullValue;
+        dateTimeFormat = Options.DateTimeFormat;
+        numberFormat = Options.NumberFormat;
 
         // DoS protection
-        maxOutputSize = this.options.MaxOutputSize;
+        maxOutputSize = Options.MaxOutputSize;
 
         // Use shared pool for better memory efficiency - arrays are always cleared on return
         charPool = ArrayPool<char>.Shared;
@@ -87,11 +93,61 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
         WriteField(value.AsSpan(), width, alignment, padChar);
     }
 
-    internal string NullValue => options.NullValue;
+    internal FixedWidthWriteOptions Options { get; }
 
-    internal string? NumberFormat => options.NumberFormat;
+    /// <summary>
+    /// Makes room for a whole record, so that nothing of it reaches the output before the record is complete.
+    /// </summary>
+    /// <param name="recordLength">The length of the record.</param>
+    /// <param name="ranges">The ranges that numbers must lie in, in the order of the fields, or null if none has one.</param>
+    internal void BeginRecord(int recordLength, FixedWidthFieldRange[]? ranges)
+    {
+        ThrowIfDisposed();
+        EnsureCapacity(recordLength);
+        recordStart = bufferPosition;
+        recordRanges = ranges;
+        checkedRanges = 0;
+        isOutOfRange = false;
+    }
 
-    internal int? MaxRowCount => options.MaxRowCount;
+    /// <summary>
+    /// Ends a record. Returns <see langword="false"/>, with nothing left of the record, if it failed or one of its
+    /// numbers lies outside its range.
+    /// </summary>
+    internal bool EndRecord(bool succeeded)
+    {
+        recordRanges = null;
+        if (succeeded && !isOutOfRange)
+            return true;
+
+        bufferPosition = recordStart;
+        return false;
+    }
+
+    // The ranges are in the order of the fields, so only the next one can belong to this field.
+    private void CheckRange<T>(T value)
+    {
+        if (checkedRanges < recordRanges!.Length && recordRanges[checkedRanges].Start == bufferPosition - recordStart)
+            isOutOfRange |= !recordRanges[checkedRanges++].Range.Contains(value);
+    }
+
+    /// <summary>
+    /// Sends the buffer to the output if the next record does not fit. Without this, an asynchronous write would
+    /// block on the output each time the buffer is full.
+    /// </summary>
+    internal ValueTask MakeRoomAsync(int recordLength, CancellationToken cancellationToken)
+    {
+        ThrowIfDisposed();
+        return bufferPosition + (long)recordLength + newLine.Length > buffer.Length
+            ? FlushBufferAsync(cancellationToken)
+            : ValueTask.CompletedTask;
+    }
+
+    internal string NullValue => Options.NullValue;
+
+    internal string? NumberFormat => Options.NumberFormat;
+
+    internal int? MaxRowCount => Options.MaxRowCount;
 
     internal void WriteFloatField(float value, int width, FieldAlignment alignment, char padChar)
     {
@@ -278,10 +334,9 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteNewLine()
     {
-        var newLineSpan = newLineMemory.Span;
-        EnsureCapacity(newLineSpan.Length);
-        newLineSpan.CopyTo(buffer.AsSpan(bufferPosition));
-        bufferPosition += newLineSpan.Length;
+        EnsureCapacity(newLine.Length);
+        newLine.CopyTo(buffer.AsSpan(bufferPosition));
+        bufferPosition += newLine.Length;
     }
 
     private void WriteFieldValue(ReadOnlySpan<char> value, int width, FieldAlignment alignment, char padChar)
@@ -309,8 +364,59 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
         WriteFieldValue(formatter.FormatValueToString(value, format).AsSpan(), width, alignment, padChar);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteSpanFormattableDirectly<T>(T value, int width, FieldAlignment alignment, char padChar, string? format)
+        where T : ISpanFormattable
+    {
+        EnsureCapacity(width);
+        if (recordRanges is not null)
+            CheckRange(value);
+
+        var field = buffer.AsSpan(bufferPosition, width);
+
+        // The casts through object do not box: the JIT removes them for these exact types.
+        if (typeof(T) == typeof(decimal) && format is null &&
+            new PlainDecimal(culture).TryFormatAtEnd((decimal)(object)value, field, out int start))
+        {
+            if (alignment == FieldAlignment.Right)
+            {
+                field[..start].Fill(padChar);
+            }
+            else
+            {
+                field[start..].CopyTo(field);
+                formatter.AlignInPlace(field, width - start, alignment, padChar);
+            }
+
+            bufferPosition += width;
+            return;
+        }
+
+        if (TryFormat(value, field, format, out int length))
+        {
+            formatter.AlignInPlace(field, length, alignment, padChar);
+            bufferPosition += width;
+            return;
+        }
+
+        WriteOverflowingValue(value, width, alignment, padChar, format);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryFormat<T>(T value, Span<char> destination, string? format, out int charsWritten)
+        where T : ISpanFormattable
+    {
+        if (typeof(T) == typeof(DateTime) && format is not null &&
+            new FixedDateTimeFormat(format, culture).TryFormat((DateTime)(object)value, destination, out charsWritten))
+        {
+            return true;
+        }
+
+        return value.TryFormat(destination, out charsWritten, format, culture);
+    }
+
+    // The value is longer than its field, so the overflow rules need all of it.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void WriteOverflowingValue<T>(T value, int width, FieldAlignment alignment, char padChar, string? format)
         where T : ISpanFormattable
     {
         Span<char> stackBuffer = stackalloc char[MAX_STACK_ALLOC_SIZE];

@@ -30,7 +30,8 @@ internal sealed class CsvStreamTextWriter : TextWriter
         this.leaveOpen = leaveOpen;
         preamblePending = !stream.CanSeek || stream.Position == 0;
         // Room for at least one surrogate pair in any encoding, however small a buffer the pool returns.
-        bytes = ArrayPool<byte>.Shared.Rent(Math.Max(BYTE_BUFFER_SIZE, encoding.GetMaxByteCount(2)));
+        bytes = ArrayPool<byte>.Shared.Rent(
+            Math.Max(BYTE_BUFFER_SIZE, encoding.Preamble.Length + encoding.GetMaxByteCount(2)));
     }
 
     /// <inheritdoc/>
@@ -46,38 +47,70 @@ internal sealed class CsvStreamTextWriter : TextWriter
     public override void Write(ReadOnlySpan<char> buffer) => Encode(buffer, flush: false);
 
     /// <inheritdoc/>
+    public override Task WriteAsync(ReadOnlyMemory<char> buffer, CancellationToken cancellationToken = default)
+        => EncodeAsync(buffer, flush: false, cancellationToken);
+
+    /// <inheritdoc/>
     public override void Flush()
     {
-        ObjectDisposedException.ThrowIf(bytes is null, this);
-        WritePreamble();
+        Encode([], flush: false);
         stream.Flush();
+    }
+
+    /// <inheritdoc/>
+    public override Task FlushAsync() => FlushAsync(CancellationToken.None);
+
+    /// <inheritdoc/>
+    public override async Task FlushAsync(CancellationToken cancellationToken)
+    {
+        await EncodeAsync(default, flush: false, cancellationToken).ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private void Encode(ReadOnlySpan<char> chars, bool flush)
     {
         byte[] destination = bytes ?? throw new ObjectDisposedException(nameof(CsvStreamTextWriter));
-        WritePreamble();
-
         bool completed;
         do
         {
-            encoder.Convert(chars, destination, flush, out int charsUsed, out int bytesUsed, out completed);
-            chars = chars[charsUsed..];
-            if (bytesUsed > 0)
-                stream.Write(destination, 0, bytesUsed);
+            int count = EncodeBlock(ref chars, destination, flush, out completed);
+            if (count > 0)
+                stream.Write(destination, 0, count);
         }
         while (!completed);
     }
 
-    private void WritePreamble()
+    private async Task EncodeAsync(ReadOnlyMemory<char> chars, bool flush, CancellationToken cancellationToken)
     {
-        if (!preamblePending)
-            return;
+        byte[] destination = bytes ?? throw new ObjectDisposedException(nameof(CsvStreamTextWriter));
+        cancellationToken.ThrowIfCancellationRequested();
+        bool completed;
+        do
+        {
+            var remaining = chars.Span;
+            int count = EncodeBlock(ref remaining, destination, flush, out completed);
+            chars = chars[^remaining.Length..];
+            if (count > 0)
+                await stream.WriteAsync(destination.AsMemory(0, count), cancellationToken).ConfigureAwait(false);
+        }
+        while (!completed);
+    }
 
-        preamblePending = false;
-        ReadOnlySpan<byte> preamble = Encoding.Preamble;
-        if (!preamble.IsEmpty)
-            stream.Write(preamble);
+    // Returns the number of bytes to write, and removes the encoded characters from the input.
+    private int EncodeBlock(ref ReadOnlySpan<char> chars, byte[] destination, bool flush, out bool completed)
+    {
+        int start = 0;
+        if (preamblePending)
+        {
+            preamblePending = false;
+            ReadOnlySpan<byte> preamble = Encoding.Preamble;
+            preamble.CopyTo(destination);
+            start = preamble.Length;
+        }
+
+        encoder.Convert(chars, destination.AsSpan(start), flush, out int charsUsed, out int bytesUsed, out completed);
+        chars = chars[charsUsed..];
+        return start + bytesUsed;
     }
 
     /// <inheritdoc/>
@@ -97,6 +130,26 @@ internal sealed class CsvStreamTextWriter : TextWriter
             ArrayPool<byte>.Shared.Return(rented);
             if (!leaveOpen)
                 stream.Dispose();
+        }
+    }
+
+    /// <inheritdoc/>
+    public override async ValueTask DisposeAsync()
+    {
+        if (bytes is not { } rented)
+            return;
+
+        try
+        {
+            await EncodeAsync(default, flush: true, CancellationToken.None).ConfigureAwait(false);
+            await stream.FlushAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            bytes = null;
+            ArrayPool<byte>.Shared.Return(rented);
+            if (!leaveOpen)
+                await stream.DisposeAsync().ConfigureAwait(false);
         }
     }
 }

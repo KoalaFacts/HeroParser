@@ -72,6 +72,27 @@ internal readonly struct FixedWidthFieldFormatter(FixedWidthWriteOptions options
     }
 
     /// <summary>
+    /// Aligns and pads a value that already stands at the start of its field and fits in it.
+    /// </summary>
+    internal void AlignInPlace(Span<char> field, int length, FieldAlignment alignment, char padChar)
+    {
+        int leftPadding = alignment switch
+        {
+            FieldAlignment.Right => field.Length - length,
+            FieldAlignment.Center => (field.Length - length) / 2,
+            _ => 0
+        };
+
+        if (leftPadding > 0)
+        {
+            field[..length].CopyTo(field[leftPadding..]);
+            field[..leftPadding].Fill(padChar);
+        }
+
+        field[(leftPadding + length)..].Fill(padChar);
+    }
+
+    /// <summary>
     /// Attempts to format a non-null CLR value into <paramref name="destination"/> without allocating.
     /// </summary>
     internal bool TryFormatValue(object value, Span<char> destination, string? format, out int charsWritten)

@@ -202,25 +202,25 @@ internal readonly struct FixedWidthCharParsingEmitter
     private static void EmitDateTimeParsing(SourceBuilder builder, FixedWidthMemberDescriptor member, string typeName, string cultureVar, bool honorValidationNotNull)
     {
         var propertyName = member.MemberName;
-        var format = member.Format;
+        var format = member.Format is null ? null : new CSharpStringLiteral(member.Format).Quoted;
+        // DateTime and DateOnly have a helper with a shortcut for fixed-width numeric formats.
+        var parseExpression = typeName is "DateTime" or "DateOnly"
+            ? $"FixedWidthUtf8BindingHelper.TryParse{typeName}(span, {cultureVar}, {format ?? "null"}, out {typeName} parsed_{propertyName})"
+            : format is null
+                ? $"{typeName}.TryParse(span, {cultureVar}, DateTimeStyles.None, out var parsed_{propertyName})"
+                : $"{typeName}.TryParseExact(span, {format}, {cultureVar}, DateTimeStyles.None, out var parsed_{propertyName})";
 
         if (member.IsNullable)
         {
             builder.AppendLine("if (span.IsEmpty || span.IsWhiteSpace()) { /* null */ }");
-            if (format != null)
-                builder.AppendLine($"else if ({typeName}.TryParseExact(span, \"{new CSharpStringLiteral(format).Escaped}\", {cultureVar}, DateTimeStyles.None, out var parsed_{propertyName}))");
-            else
-                builder.AppendLine($"else if ({typeName}.TryParse(span, {cultureVar}, DateTimeStyles.None, out var parsed_{propertyName}))");
+            builder.AppendLine($"else if ({parseExpression})");
             builder.AppendLine($"    instance.{propertyName} = parsed_{propertyName};");
             builder.AppendLine("else");
             EmitThrowParseError(builder, propertyName, typeName);
         }
         else
         {
-            if (format != null)
-                builder.AppendLine($"if ({typeName}.TryParseExact(span, \"{new CSharpStringLiteral(format).Escaped}\", {cultureVar}, DateTimeStyles.None, out var parsed_{propertyName}))");
-            else
-                builder.AppendLine($"if ({typeName}.TryParse(span, {cultureVar}, DateTimeStyles.None, out var parsed_{propertyName}))");
+            builder.AppendLine($"if ({parseExpression})");
             builder.AppendLine($"    instance.{propertyName} = parsed_{propertyName};");
             if (honorValidationNotNull && member.Validation.NotNull)
                 builder.AppendLine("else if (!(span.IsEmpty || span.IsWhiteSpace()))");

@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text;
 using HeroParser.FixedWidths.Mapping;
 using HeroParser.Internal;
+using HeroParser.SeparatedValues.Writing;
 using HeroParser.Validation;
 
 namespace HeroParser.FixedWidths.Writing;
@@ -334,25 +335,12 @@ public sealed class FixedWidthWriterBuilder<T>
         var options = GetOptions();
         var recordWriter = GetRecordWriter(options);
 
-        // Pre-allocate capacity to eliminate StringBuilder resizing overhead
-        int headerRows = options.WriteHeader ? 1 : 0;
-        int capacity = 4096;
-        if (records is System.Collections.ICollection collection)
-        {
-            capacity = (collection.Count + headerRows) * (recordWriter.RecordLength + Environment.NewLine.Length);
-        }
-        else if (records is IReadOnlyCollection<T> readOnlyCollection)
-        {
-            capacity = (readOnlyCollection.Count + headerRows) * (recordWriter.RecordLength + Environment.NewLine.Length);
-        }
-
-        var sb = new StringBuilder(capacity);
-        using var stringWriter = new StringWriter(sb);
+        using var stringWriter = new PooledTextWriter();
         using var writer = new FixedWidthStreamWriter(stringWriter, options, leaveOpen: true);
         recordWriter.WriteRecords(writer, records);
         writer.Flush();
 
-        return sb.ToString();
+        return stringWriter.ToString();
     }
 
     /// <summary>
@@ -366,7 +354,7 @@ public sealed class FixedWidthWriterBuilder<T>
         ArgumentNullException.ThrowIfNull(records);
 
         var options = GetOptions();
-        var stringWriter = new StringWriter();
+        var stringWriter = new PooledTextWriter();
         await using var stringWriterDisposal = stringWriter.ConfigureAwait(false);
         var writer = new FixedWidthStreamWriter(stringWriter, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
@@ -388,8 +376,8 @@ public sealed class FixedWidthWriterBuilder<T>
         ArgumentNullException.ThrowIfNull(records);
 
         var options = GetOptions();
-        using var fileStream = new CompressedFile(path).OpenWrite();
-        using var streamWriter = new StreamWriter(fileStream, encoding);
+        using var fileStream = new CompressedFile(path).OpenWrite(bufferSize: 0);
+        using var streamWriter = new CsvStreamTextWriter(fileStream, encoding, leaveOpen: false);
         using var writer = new FixedWidthStreamWriter(streamWriter, options, leaveOpen: true);
         var recordWriter = GetRecordWriter(options);
         recordWriter.WriteRecords(writer, records);
@@ -407,7 +395,7 @@ public sealed class FixedWidthWriterBuilder<T>
         ArgumentNullException.ThrowIfNull(records);
 
         var options = GetOptions();
-        using var streamWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
+        using var streamWriter = new CsvStreamTextWriter(stream, encoding, leaveOpen);
         using var writer = new FixedWidthStreamWriter(streamWriter, options, leaveOpen: true);
         var recordWriter = GetRecordWriter(options);
         recordWriter.WriteRecords(writer, records);
@@ -443,12 +431,10 @@ public sealed class FixedWidthWriterBuilder<T>
 
         var options = GetOptions();
         cancellationToken.ThrowIfCancellationRequested();
-        var fileStream = new CompressedFile(path).OpenWrite(
-            bufferSize: 4096,
-            FileOptions.Asynchronous);
+        var fileStream = new CompressedFile(path).OpenWrite(bufferSize: 0, FileOptions.Asynchronous);
         await using var fileStreamDisposal = fileStream.ConfigureAwait(false);
 
-        var streamWriter = new StreamWriter(fileStream, encoding);
+        var streamWriter = new CsvStreamTextWriter(fileStream, encoding, leaveOpen: false);
         await using var streamWriterDisposal = streamWriter.ConfigureAwait(false);
         var writer = new FixedWidthStreamWriter(streamWriter, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
@@ -470,7 +456,7 @@ public sealed class FixedWidthWriterBuilder<T>
         ArgumentNullException.ThrowIfNull(records);
 
         var options = GetOptions();
-        var streamWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
+        var streamWriter = new CsvStreamTextWriter(stream, encoding, leaveOpen);
         await using var streamWriterDisposal = streamWriter.ConfigureAwait(false);
         var writer = new FixedWidthStreamWriter(streamWriter, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
@@ -492,12 +478,10 @@ public sealed class FixedWidthWriterBuilder<T>
 
         var options = GetOptions();
         cancellationToken.ThrowIfCancellationRequested();
-        var fileStream = new CompressedFile(path).OpenWrite(
-            bufferSize: 4096,
-            FileOptions.Asynchronous);
+        var fileStream = new CompressedFile(path).OpenWrite(bufferSize: 0, FileOptions.Asynchronous);
         await using var fileStreamDisposal = fileStream.ConfigureAwait(false);
 
-        var streamWriter = new StreamWriter(fileStream, encoding);
+        var streamWriter = new CsvStreamTextWriter(fileStream, encoding, leaveOpen: false);
         await using var streamWriterDisposal = streamWriter.ConfigureAwait(false);
         var writer = new FixedWidthStreamWriter(streamWriter, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);
@@ -519,7 +503,7 @@ public sealed class FixedWidthWriterBuilder<T>
         ArgumentNullException.ThrowIfNull(records);
 
         var options = GetOptions();
-        var streamWriter = new StreamWriter(stream, encoding, bufferSize: 16 * 1024, leaveOpen: leaveOpen);
+        var streamWriter = new CsvStreamTextWriter(stream, encoding, leaveOpen);
         await using var streamWriterDisposal = streamWriter.ConfigureAwait(false);
         var writer = new FixedWidthStreamWriter(streamWriter, options, leaveOpen: true);
         await using var writerDisposal = writer.ConfigureAwait(false);

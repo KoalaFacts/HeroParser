@@ -6,7 +6,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [3.1.0] - 2026-12-27
 
-HeroParser 3.1.0 speeds up reading and writing CSV records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
+HeroParser 3.1.0 speeds up reading and writing CSV and fixed-width records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
 
 ### Added
 - `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server, so AI clients such as Claude Code or VS Code can inspect, validate, profile, read, and convert tabular files in the directories you list. It writes files only when converting, and never overwrites one. The native binaries include it; the .NET tool needs the .NET 10 runtime or later for it. It supports protocol versions 2026-07-28 and 2025-11-25. See [the CLI guide](docs/cli.md#310-mcp-ai).
@@ -39,6 +39,13 @@ Reading and writing CSV records with `[GenerateBinder]` is also faster, most of 
 
 Reading CSV rows and columns directly is faster too, from UTF-8 and UTF-16: the scanner now handles most rows, with or without quotes, in one loop without calls. This also corrects a slowdown that came after 2.9.1, when the JIT compiler no longer inlined the code that steps to the next row.
 
+Reading and writing fixed-width records with `[GenerateBinder]` is faster too, with the default options most of all:
+
+- **Decimals and dates**: plain decimals such as `-1234.50` and fixed-width numeric date formats are read and written without the general .NET parsers and formatters.
+- **Writing**: the generated writer now also runs with the default options, as for CSV, and with `[Validate]` rules and `OnError`.
+- **Memory**: reading and writing records now allocates only the records, their strings, the list or text that is returned, and a small amount for each call that does not grow with the number of rows. `ToFileAsync` allocates a little more for larger files. With `[Validate]`, rules on dates, nullable numbers, and number types other than `int`, `long`, `double`, and `decimal` still allocate once per value.
+- **Async writes**: `ToStreamAsync`, `ToFileAsync`, and `FixedWidth.WriteTo...Async` no longer block on the output while they write, so they also work with streams that refuse synchronous writes, such as ASP.NET Core response bodies.
+
 Earlier changes in this release, as less time than the code before each change, from the project's CI benchmarks on .NET 10:
 
 - `Csv.CreateAsyncStreamReader`: about 14% to 37% from cheaper per-row work. When reading files, a larger default buffer saved a further 2% to 11%.
@@ -56,6 +63,7 @@ Earlier changes in this release, as less time than the code before each change, 
 - `Csv.CreateAsyncStreamReader` no longer returns extra rows when a comment character is set and a read ends inside a comment line.
 - Multi-schema CSV streaming reads (`Csv.Read().WithMultiSchema()` with a file or stream) no longer return part of a comment line as a record, or fail on it, when a read ends inside that comment.
 - `Csv.Write<T>()` with `ValidationMode.Lenient` and `[GenerateBinder]` no longer ignores `WithMap`, `WithNullValue`, `WithNumberFormat`, `OnError`, and enum formats.
+- `FixedWidth.Write<T>()` with `ValidationMode.Lenient` and `[GenerateBinder]` no longer ignores `WithMap`, `OnError`, and enum formats. A record that fails there no longer leaves its first fields in the output.
 - `SourceLineNumber` is no longer one too low after a quoted field with two carriage returns in a row. This happened only at some positions in the data.
 
 ### Upgrade notes

@@ -17,11 +17,11 @@ public sealed partial class HtbRecordReader<T>
         while (true)
         {
             int count = records.Count;
-            if (count < records.Capacity && MayReadBatch())
+            if (count < records.Capacity && MayReadBatch() && CountBufferedRecords() is > 0 and var buffered)
             {
                 // Fills the list directly. Slots that stay empty are cut off again, which clears them, so take only
-                // about as many as a full buffer holds.
-                CollectionsMarshal.SetCount(records, Math.Min(records.Capacity, count + 1024));
+                // as many as there are records in the buffer.
+                CollectionsMarshal.SetCount(records, Math.Min(records.Capacity, count + buffered));
                 int read = ReadBatch(CollectionsMarshal.AsSpan(records)[count..]);
                 CollectionsMarshal.SetCount(records, count + read);
                 if (read > 0)

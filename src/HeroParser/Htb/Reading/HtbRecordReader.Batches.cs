@@ -58,6 +58,9 @@ public sealed partial class HtbRecordReader<T>
         return count;
     }
 
+    /// <summary>Counts the records that are completely in the buffer, while records can be read together.</summary>
+    private int CountBufferedRecords() => BufferedBytes.Length / batchedRecordSize;
+
     // Progress reports and skipped rows are handled record by record.
     private int GetBatchedRecordSize()
         => reflectionBinder is null && options.Progress is null && options.SkipRows == 0 ? GetFixedRecordSize(columnTypes) : 0;

@@ -58,7 +58,7 @@ HTB is faster too. The file format is unchanged. Rebuild your app so the source 
 Reading and writing Excel records with `[GenerateBinder]` is faster too, and allocates far less:
 
 - **Reading**: worksheets are read directly from UTF-8, without creating a string for each cell. Beyond the records, their list, and one string for each distinct text, a read allocates only a small fixed amount. Repeated texts share one string instance.
-- **Writing**: a write allocates a small fixed amount for any number of rows, apart from your own stream. Files are written with a compressor made for worksheets, which knows where one row repeats the previous one. In a test with 10,000 rows, files became about 16% smaller.
+- **Writing**: a write allocates a small fixed amount for any number of rows, apart from your own stream. Files are written with a compressor made for worksheets, which knows where one row repeats the previous one. The file size depends on the data: in three tests, files became 16% and 7% smaller and 4% larger.
 
 Earlier changes in this release, as less time than the code before each change, from the project's CI benchmarks on .NET 10:
 

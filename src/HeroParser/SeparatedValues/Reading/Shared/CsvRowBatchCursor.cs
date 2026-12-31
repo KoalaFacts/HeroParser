@@ -305,6 +305,26 @@ internal sealed class CsvRowBatchCursor : IDisposable
             ref MemoryMarshal.GetArrayDataReference(rowEnds), plainRows ? -1 : options.Quote);
     }
 
+    /// <summary>
+    /// The fields of one row taken from the current batch, under the conditions of <see cref="GetPlainRows"/>.
+    /// <paramref name="buffer"/> must be the buffer that was passed to <see cref="Advance{T}"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetPlainFields(byte[] buffer, int rowStart, int endsStart, out CsvPlainFields fields, out int quote)
+    {
+        quote = plainRows ? -1 : options.Quote;
+        if (WindowBase + rowStart < PlainDigits.LOOK_BEHIND || options.TrimFields || quote is not (-1 or '"' or '\''))
+        {
+            fields = default;
+            return false;
+        }
+
+        fields = new CsvPlainFields(
+            ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(buffer), WindowBase),
+            ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(ends!), (nint)(uint)endsStart));
+        return true;
+    }
+
     /// <summary>Whether the arrays went back to the pool.</summary>
     internal bool IsDisposed => ends is null;
 

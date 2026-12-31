@@ -2,6 +2,7 @@ using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace HeroParser.Internal;
@@ -50,6 +51,12 @@ internal readonly partial struct PlainDigits
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
     ];
 
+    private static bool HasVectors
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => Sse41.IsSupported || AdvSimd.Arm64.IsSupported;
+    }
+
     /// <summary>
     /// <see cref="ReadInteger(ref byte, int)"/> for a field that starts at least <see cref="LOOK_BEHIND"/> bytes into
     /// <paramref name="buffer"/>.
@@ -58,7 +65,7 @@ internal readonly partial struct PlainDigits
     internal static long ReadInteger(ref byte buffer, int start, int length)
     {
         ref byte source = ref Unsafe.Add(ref buffer, (nint)(uint)start);
-        if ((uint)(length - 1) >= WIDTH || !Sse41.IsSupported)
+        if ((uint)(length - 1) >= WIDTH || !HasVectors)
             return ReadLongInteger(ref source, length);
 
         long sign = 0;
@@ -84,7 +91,7 @@ internal readonly partial struct PlainDigits
     internal static bool TryRead(ref byte buffer, int start, int length, out ulong digits, out int scale, out bool negative)
     {
         ref byte source = ref Unsafe.Add(ref buffer, (nint)(uint)start);
-        if ((uint)(length - 1) >= WIDTH || !Sse41.IsSupported)
+        if ((uint)(length - 1) >= WIDTH || !HasVectors)
         {
             // Locals of their own: those that a call writes to stay in memory, also on the usual path.
             bool read = TryReadLongNumber(ref source, length, out ulong longDigits, out int longScale, out bool longNegative);
@@ -102,11 +109,10 @@ internal readonly partial struct PlainDigits
         }
 
         var characters = LoadDigits(ref source, length);
-        uint points = Vector128.Equals(characters, Vector128.Create((byte)POINT_LESS_ZERO)).ExtractMostSignificantBits();
-        int point = BitOperations.TrailingZeroCount(points | NO_POINT);
+        int point = FindFirst(Vector128.Equals(characters, Vector128.Create((byte)POINT_LESS_ZERO)));
         characters = RemoveByte(characters, point);
-        scale = points != 0 ? LAST - point : 0;
-        return TryConvert(characters, out digits) && length > (points != 0 ? 1 : 0);
+        scale = point != WIDTH ? LAST - point : 0;
+        return TryConvert(characters, out digits) && length > (point != WIDTH ? 1 : 0);
     }
 
     /// <summary>The same as <see cref="ReadInteger(ref byte, int, int)"/> for 17 to 19 digits, and without vectors.</summary>
@@ -115,7 +121,7 @@ internal readonly partial struct PlainDigits
     {
         int sign = length > 0 && source == (byte)'-' ? 1 : 0;
         int count = length - sign;
-        if (count is <= WIDTH or > MAX_DIGITS || !Sse41.IsSupported)
+        if (count is <= WIDTH or > MAX_DIGITS || !HasVectors)
             return ReadInteger(ref source, length);
 
         source = ref Unsafe.Add(ref source, sign);
@@ -137,7 +143,7 @@ internal readonly partial struct PlainDigits
     {
         negative = length > 0 && source == (byte)'-';
         int count = length - (negative ? 1 : 0);
-        if (count is <= WIDTH or > MAX_DIGITS + 1 || !Sse41.IsSupported)
+        if (count is <= WIDTH or > MAX_DIGITS + 1 || !HasVectors)
             return TryRead(ref source, length, out digits, out scale, out negative);
 
         source = ref Unsafe.Add(ref source, length - count);
@@ -154,7 +160,7 @@ internal readonly partial struct PlainDigits
             if (point >= WIDTH)
             {
                 // The last character before the low half moves into it.
-                low = RemoveByte(low, point - WIDTH) | Sse2.ShiftRightLogical128BitLane(high, LAST);
+                low = RemoveByte(low, point - WIDTH) | LastByteFirst(high);
                 point = LAST;
             }
 
@@ -171,9 +177,32 @@ internal readonly partial struct PlainDigits
         return true;
     }
 
+    /// <summary>The index of the first byte that is set in a comparison result, or 16.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int FindFirst(Vector128<byte> matches)
+    {
+        if (AdvSimd.IsSupported)
+        {
+            // Four bits for each byte.
+            var bits = AdvSimd.ShiftRightLogicalNarrowingLower(matches.AsUInt16(), 4);
+            return BitOperations.TrailingZeroCount(bits.AsUInt64().ToScalar()) >> 2;
+        }
+
+        return BitOperations.TrailingZeroCount(matches.ExtractMostSignificantBits() | NO_POINT);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<byte> RemoveByte(Vector128<byte> characters, int index)
-        => Ssse3.Shuffle(characters, Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(WithoutByte), (uint)(index * WIDTH)));
+    {
+        var order = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(WithoutByte), (uint)(index * WIDTH));
+        return AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.VectorTableLookup(characters, order) : Ssse3.Shuffle(characters, order);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> LastByteFirst(Vector128<byte> characters)
+        => AdvSimd.IsSupported
+            ? AdvSimd.ExtractVector128(characters, Vector128<byte>.Zero, LAST)
+            : Sse2.ShiftRightLogical128BitLane(characters, LAST);
 
     /// <summary>The last characters of a field less '0', after zeros.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -189,6 +218,9 @@ internal readonly partial struct PlainDigits
     private static bool TryConvert(Vector128<byte> digits, out ulong value)
     {
         value = 0;
+        if (AdvSimd.Arm64.IsSupported)
+            return TryConvertWithAdvSimd(digits, out value);
+
         if (Sse2.SubtractSaturate(digits, Vector128.Create((byte)9)) != Vector128<byte>.Zero)
             return false;
 
@@ -198,6 +230,25 @@ internal readonly partial struct PlainDigits
         var eights = Sse2.MultiplyAddAdjacent(
             Sse41.PackUnsignedSaturate(fours, fours).AsInt16(), Vector128.Create(0x0001_2710).AsInt16());
         ulong halves = eights.AsUInt64().ToScalar();
+        value = ((uint)halves * CHUNK_VALUE) + (halves >> 32);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryConvertWithAdvSimd(Vector128<byte> digits, out ulong value)
+    {
+        value = 0;
+        if (AdvSimd.Arm64.MaxAcross(digits).ToScalar() > 9)
+            return false;
+
+        // The low byte of each pair of digits becomes their value; only those bytes are kept.
+        var sums = AdvSimd.ShiftRightLogicalAdd(
+            AdvSimd.Multiply(digits, Vector128.Create((byte)10)).AsUInt16(), digits.AsUInt16(), 8).AsByte();
+        var pairs = AdvSimd.Arm64.UnzipEven(sums, sums).GetLower();
+        var products = AdvSimd.MultiplyWideningLower(pairs, Vector64.Create((ushort)0x0164).AsByte());
+        var fours = AdvSimd.Arm64.AddPairwise(products, products).GetLower();
+        var parts = AdvSimd.MultiplyWideningLower(fours, Vector64.Create(0x0001_2710u).AsUInt16());
+        ulong halves = AdvSimd.Arm64.AddPairwise(parts, parts).AsUInt64().ToScalar();
         value = ((uint)halves * CHUNK_VALUE) + (halves >> 32);
         return true;
     }

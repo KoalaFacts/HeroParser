@@ -176,7 +176,7 @@ public class CsvPlainLaneReadingTests
         return text.ToString();
     }
 
-    private static string CreateDocument(Random random)
+    internal static string CreateDocument(Random random)
     {
         string newLine = random.Next(3) == 0 ? "\r\n" : "\n";
         bool quotes = random.Next(2) == 0;

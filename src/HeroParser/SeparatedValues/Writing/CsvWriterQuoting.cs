@@ -1,6 +1,8 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 
 namespace HeroParser.SeparatedValues.Writing;
 
@@ -9,6 +11,10 @@ internal readonly partial struct CsvWriterQuoting(
     char quote,
     IReadOnlySet<char>? additionalDangerousChars = null)
 {
+    // Holds each special character at the place of its low four bits. The other places hold a value that the lookup of a
+    // character can't give back. The table is all zero when two special characters would need the same place.
+    private readonly Vector128<byte> specialTable = CreateSpecialTable(delimiter, quote);
+
     /// <summary>Checks that a value needs neither quotes nor injection protection under any setting.</summary>
     internal bool IsPlain(ReadOnlySpan<char> value)
         => !IsDangerousField(value) && !AnalyzeFieldForQuoting(value).needsQuoting;
@@ -89,6 +95,10 @@ internal readonly partial struct CsvWriterQuoting(
                 i = Math.Min(i + (nuint)Vector256<ushort>.Count, last);
             }
         }
+        else if (NarrowsWithSaturation && specialTable != Vector128<byte>.Zero)
+        {
+            return TryCopyLongNarrowed(ref source, ref target, length);
+        }
         else
         {
             var special = Vector128<ushort>.Zero;
@@ -103,6 +113,55 @@ internal readonly partial struct CsvWriterQuoting(
                 i = Math.Min(i + (nuint)Vector128<ushort>.Count, last);
             }
         }
+    }
+
+    private static bool NarrowsWithSaturation
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => AdvSimd.Arm64.IsSupported || Ssse3.IsSupported;
+    }
+
+    // Sixteen characters are tested together as bytes, with one table lookup and one comparison.
+    private bool TryCopyLongNarrowed(ref ushort source, ref ushort target, int length)
+    {
+        var table = specialTable;
+        var special = Vector128<byte>.Zero;
+        nuint i = 0;
+        nuint last = (nuint)(length - Vector128<byte>.Count);
+        while (true)
+        {
+            var low = Vector128.LoadUnsafe(ref source, i);
+            var high = Vector128.LoadUnsafe(ref source, i + (nuint)Vector128<ushort>.Count);
+            low.StoreUnsafe(ref target, i);
+            high.StoreUnsafe(ref target, i + (nuint)Vector128<ushort>.Count);
+
+            // Characters above 255 become 255, or 0 for some of them on x86. Neither is a special character.
+            var bytes = AdvSimd.Arm64.IsSupported
+                ? AdvSimd.ExtractNarrowingSaturateUpper(AdvSimd.ExtractNarrowingSaturateLower(low), high)
+                : Sse2.PackUnsignedSaturate(low.AsInt16(), high.AsInt16());
+            var places = bytes & Vector128.Create((byte)0x0F);
+            special |= Vector128.Equals(
+                bytes, AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.VectorTableLookup(table, places) : Ssse3.Shuffle(table, places));
+            if (i == last)
+                return special == Vector128<byte>.Zero;
+            i = Math.Min(i + (nuint)Vector128<byte>.Count, last);
+        }
+    }
+
+    private static Vector128<byte> CreateSpecialTable(char delimiter, char quote)
+    {
+        Span<byte> table = stackalloc byte[Vector128<byte>.Count];
+        table.Clear();
+        table[0] = 1; // so that the character 0 is not found
+        foreach (char character in (ReadOnlySpan<char>)[delimiter, quote, '\r', '\n'])
+        {
+            int place = character & 0x0F;
+            if (character is '\0' or > '\u007F' || (table[place] & 0x0F) == place)
+                return default;
+            table[place] = (byte)character;
+        }
+
+        return Vector128.Create<byte>(table);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

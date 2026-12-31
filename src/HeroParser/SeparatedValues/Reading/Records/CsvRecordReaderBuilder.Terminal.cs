@@ -109,7 +109,8 @@ public sealed partial class CsvRecordReaderBuilder<T>
                 ThrowIfMapConfigured();
                 ThrowIfOnErrorConfiguredForAsync();
                 var (parserOptions, recordOptions) = GetOptions();
-                if (!new CompressedFile(path).IsCompressed)
+                // Asking for the size opens the file once more on Windows, so it is left out when there is no limit.
+                if (parserOptions.MaxInputSize is not null && !new CompressedFile(path).IsCompressed)
                     parserOptions.ValidateInputSize(new FileInfo(path).Length);
                 return (Csv.OpenAsyncStreamReader(path, parserOptions, recordOptions.SkipRows), recordOptions);
             },

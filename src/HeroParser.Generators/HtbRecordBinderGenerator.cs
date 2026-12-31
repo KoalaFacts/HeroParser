@@ -133,6 +133,6 @@ public sealed class HtbRecordBinderGenerator : IIncrementalGenerator
             .ThenBy(m => m.MemberName, StringComparer.Ordinal)
             .ToList();
 
-        return new HtbTypeDescriptor(target.FullyQualifiedName, target.SafeClassName, sortedMembers, diagnostics);
+        return new HtbTypeDescriptor(target.FullyQualifiedName, target.SafeClassName, type.IsValueType, sortedMembers, diagnostics);
     }
 }

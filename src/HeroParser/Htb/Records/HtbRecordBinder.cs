@@ -126,6 +126,38 @@ public sealed class HtbRecordBinder<T> : IHtbBinder<T> where T : new()
     }
 
     /// <summary>
+    /// Reads a struct into a box, whatever the columns are. <see cref="BindField"/> would only fill a copy of it.
+    /// </summary>
+    bool IHtbBinder<T>.TryReadRecord(Reading.HtbRecordReader<T> reader, ReadOnlySpan<byte> nullMask, [MaybeNullWhen(false)] out T record)
+    {
+        if (!typeof(T).IsValueType)
+        {
+            record = default;
+            return false;
+        }
+
+        object boxed = new T();
+        for (int i = 0; i < columns.Length; i++)
+        {
+            var column = Schema.Columns[i];
+            bool isNull = (nullMask[i / 8] & (1 << (i % 8))) != 0;
+            if (columns[i] is not { } access)
+            {
+                if (!isNull)
+                    reader.SkipColumnValue(column.DataType);
+                continue;
+            }
+
+            if (isNull && !column.IsNullable)
+                throw new HtbException(HtbErrorCode.CorruptData, $"Column '{column.Name}' is not nullable but null was read.");
+            access.SetValue(boxed, isNull ? null : reader.ReadColumnValueInternal(column.DataType));
+        }
+
+        record = (T)boxed;
+        return true;
+    }
+
+    /// <summary>
     /// Extracts values from the record instance into an array matching the schema order.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -22,6 +22,9 @@ namespace HeroParser.Htbs.Reading;
 /// </summary>
 public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
 {
+    // Binding by column passes the record by value, which would fill only a copy of a struct.
+    private static readonly bool readsOnlyWhole = typeof(T).IsValueType;
+
     private readonly HtbReadOptions options;
     private IHtbBinder<T>? binder;
     private HtbRecordBinder<T>? reflectionBinder;
@@ -99,6 +102,10 @@ public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
                     throw;
                 }
                 SkipRestOfFailedRecord();
+                if (!HasAdvancedSinceLastSkip())
+                {
+                    throw;
+                }
             }
         }
 

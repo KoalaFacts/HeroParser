@@ -168,7 +168,7 @@ internal readonly struct HtbBinderCodeEmitter
             EmitBindFieldMethod(builder, descriptor.FullyQualifiedName, readMembers, serializationEmitter, isAsync: false);
             EmitBindFieldMethod(builder, descriptor.FullyQualifiedName, readMembers, serializationEmitter, isAsync: true);
 
-            EmitTryReadRecordMethod(builder, descriptor.FullyQualifiedName, readMembers, serializationEmitter);
+            EmitTryReadRecordMethod(builder, descriptor, readMembers, serializationEmitter);
 
             var batchEmitter = default(HtbRecordBatchEmitter);
             if (batchEmitter.Supports(readMembers))
@@ -356,18 +356,26 @@ internal readonly struct HtbBinderCodeEmitter
 
     private static void EmitTryReadRecordMethod(
         SourceBuilder builder,
-        string fullyQualifiedName,
+        HtbTypeDescriptor descriptor,
         List<HtbMemberDescriptor> readMembers,
         HtbSerializationEmitter serializationEmitter)
     {
+        string fullyQualifiedName = descriptor.FullyQualifiedName;
         builder.AppendLine($"public bool TryReadRecord(HtbRecordReader<{fullyQualifiedName}> reader, ReadOnlySpan<byte> nullMask, [global::System.Diagnostics.CodeAnalysis.MaybeNullWhen(false)] out {fullyQualifiedName} record)");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("if (!_columnsMatchMembers)");
         builder.AppendLine("{");
         builder.Indent();
-        builder.AppendLine("record = default;");
-        builder.AppendLine("return false;");
+        if (descriptor.IsValueType)
+        {
+            EmitReadOtherColumns(builder, fullyQualifiedName, readMembers, serializationEmitter);
+        }
+        else
+        {
+            builder.AppendLine("record = default;");
+            builder.AppendLine("return false;");
+        }
         builder.Unindent();
         builder.AppendLine("}");
         builder.AppendLine();
@@ -401,6 +409,53 @@ internal readonly struct HtbBinderCodeEmitter
         builder.Unindent();
         builder.AppendLine("}");
         builder.AppendLine();
+    }
+
+    /// <summary>
+    /// Emits the reading of a struct from a file with other columns. BindField would only fill a copy of it.
+    /// </summary>
+    private static void EmitReadOtherColumns(
+        SourceBuilder builder,
+        string fullyQualifiedName,
+        List<HtbMemberDescriptor> readMembers,
+        HtbSerializationEmitter serializationEmitter)
+    {
+        // A scope of its own: the usual columns below use the same names.
+        builder.AppendLine($"static {fullyQualifiedName} ReadOtherColumns(int[] memberByColumn, HtbRecordReader<{fullyQualifiedName}> reader, ReadOnlySpan<byte> nullMask)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine($"var instance = new {fullyQualifiedName}();");
+        builder.AppendLine("for (int columnIndex = 0; columnIndex < memberByColumn.Length; columnIndex++)");
+        builder.AppendLine("{");
+        builder.Indent();
+        builder.AppendLine("bool isNull = (nullMask[columnIndex / 8] & (1 << (columnIndex % 8))) != 0;");
+        builder.AppendLine("switch (memberByColumn[columnIndex])");
+        builder.AppendLine("{");
+        builder.Indent();
+        for (int i = 0; i < readMembers.Count; i++)
+        {
+            builder.AppendLine($"case {i}:");
+            builder.Indent();
+            EmitReadMember(builder, readMembers[i], serializationEmitter, "isNull", isAsync: false);
+            builder.AppendLine("break;");
+            builder.Unindent();
+        }
+        builder.AppendLine("default:");
+        builder.Indent();
+        builder.AppendLine("if (!isNull)");
+        builder.AppendLine("    reader.SkipColumnValue(reader.Schema!.Columns[columnIndex].DataType);");
+        builder.AppendLine("break;");
+        builder.Unindent();
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine("return instance;");
+        builder.Unindent();
+        builder.AppendLine("}");
+        builder.AppendLine();
+        builder.AppendLine("record = ReadOtherColumns(_memberByColumn, reader, nullMask);");
+        builder.AppendLine("return true;");
     }
 
     private static void EmitReadMember(

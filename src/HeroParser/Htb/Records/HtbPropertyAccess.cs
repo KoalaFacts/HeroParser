@@ -152,7 +152,10 @@ internal sealed class HtbPropertyAccess<T> where T : new()
     {
         var instance = Expression.Parameter(typeof(object), "instance");
         var value = Expression.Parameter(typeof(object), "value");
-        var target = Expression.Property(Expression.Convert(instance, typeof(T)), property);
+
+        // Converting a boxed struct copies it; unboxing refers to the struct in the box.
+        var record = typeof(T).IsValueType ? Expression.Unbox(instance, typeof(T)) : Expression.Convert(instance, typeof(T));
+        var target = Expression.Property(record, property);
         var assign = Expression.Assign(target, Expression.Convert(value, property.PropertyType));
         return Expression.Lambda<Action<object, object?>>(assign, instance, value).Compile();
     }

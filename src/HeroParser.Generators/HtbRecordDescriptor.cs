@@ -38,6 +38,7 @@ internal enum HtbGeneratorDataType : byte
 internal sealed record HtbTypeDescriptor(
     string FullyQualifiedName,
     string SafeClassName,
+    bool IsValueType,
     IReadOnlyList<HtbMemberDescriptor> Members,
     IReadOnlyList<Diagnostic> Diagnostics);
 

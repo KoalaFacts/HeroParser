@@ -74,7 +74,7 @@ public sealed partial class HtbRecordReader<T>
                         return false;
                     }
 
-                    if (await BufferNextRecordAsync(columnTypes, cancellationToken).ConfigureAwait(false))
+                    if (await BufferNextRecordAsync(columnTypes, readsOnlyWhole, cancellationToken).ConfigureAwait(false))
                     {
                         if (TryReadBufferedRecord())
                         {
@@ -97,6 +97,10 @@ public sealed partial class HtbRecordReader<T>
                         throw;
                     }
                     await SkipRestOfFailedRecordAsync(cancellationToken).ConfigureAwait(false);
+                    if (!HasAdvancedSinceLastSkip())
+                    {
+                        throw;
+                    }
                 }
             }
 

@@ -18,7 +18,7 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
     private readonly Stream stream;
     private readonly HtbReadOptions options;
     private readonly bool leaveOpen;
-    private readonly byte[] buffer;
+    private byte[] buffer;
     private int bufferPos;
     private int bufferLen;
     private long bytesReadTotal;
@@ -217,8 +217,10 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
     public bool IsEndOfStream()
     {
         if (bufferPos < bufferLen) return false;
-        bufferPos = 0;
-        bufferLen = stream.Read(buffer, 0, buffer.Length);
+        // Empty the buffer first: when the stream throws, its old bytes must not be read again.
+        bufferPos = bufferLen = 0;
+        int read = stream.Read(buffer, 0, buffer.Length);
+        bufferLen = read;
         if (bufferLen <= 0) return true;
         bytesReadTotal += bufferLen;
         return false;
@@ -236,8 +238,9 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
     {
         if (bufferPos < bufferLen) return false;
         cancellationToken.ThrowIfCancellationRequested();
-        bufferPos = 0;
-        bufferLen = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
+        bufferPos = bufferLen = 0;
+        int read = await stream.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false);
+        bufferLen = read;
         if (bufferLen <= 0) return true;
         bytesReadTotal += bufferLen;
         return false;

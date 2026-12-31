@@ -74,6 +74,8 @@ Earlier changes in this release, as less time than the code before each change, 
 - Reading Excel records throws an `ExcelException` for a row with more than 256 MB of text. A small file can otherwise fill the memory by pointing thousands of cells at one long shared string.
 
 ### Fixed
+- HTB reads with `OnError` no longer keep retrying when the stream itself keeps failing, for example after a lost connection. They now throw the exception of the stream. Before, they could return the last records again and retried up to the row limit, or forever without one.
+- HTB now fills records that are structs in every case. Before, all their properties silently kept their default values.
 - Reading HTB with `OnError` or lenient validation now continues with the next record after skipping one with an invalid value, or one whose constructor or property setter throws. Before, it continued in the middle of the skipped record, so later records could fail or contain wrong values.
 - `[Validate]` with `MinLength` or `MaxLength` on a `float[]` property of a `[GenerateBinder]` type now compiles, and HTB reads check the array length. Before, the generated HTB binder failed with CS8121.
 - `heroparser convert` from CSV/TSV to JSONL now accepts line breaks inside quoted fields and up to 16,384 columns instead of 100, and no longer stops at 100,000 rows. A single row can be at most 512 KiB. The library's `CsvToJsonlOptions` defaults are unchanged.

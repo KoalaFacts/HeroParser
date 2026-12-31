@@ -12,15 +12,15 @@ public sealed partial class HtbRecordReader<T>
     private long currentValueStart;
     private bool readsWholeRecord;
     private bool recordIsBuffered;
+    private long lastSkipPosition = -1;
 
     private T ReadSkippableRecord()
     {
         // A record that is completely in the buffer can be read again from its start when a value fails. A larger one
-        // is read by column, which keeps track of the position. That can't fill a struct, because binders get a copy
-        // of it, so a struct is always read whole.
-        recordIsBuffered = BufferNextRecord(columnTypes);
+        // is read by column, which keeps track of the position.
+        recordIsBuffered = BufferNextRecord(columnTypes, readsOnlyWhole);
         ReadMask(nullMask);
-        if (bindsWholeRecords && (recordIsBuffered || typeof(T).IsValueType))
+        if (bindsWholeRecords && (recordIsBuffered || readsOnlyWhole))
         {
             StartValues(wholeRecord: true);
             if (binder!.TryReadRecord(this, nullMask, out T? whole))
@@ -49,8 +49,19 @@ public sealed partial class HtbRecordReader<T>
 
     private void EndValues() => currentColumn = columnTypes.Length;
 
-    // The rest of a struct that is larger than the buffer can't be found after a failure.
+    // A struct that is not completely in the buffer is cut off by the end of the stream.
     private bool CanSkipFailedRecord => currentColumn >= columnTypes.Length || !readsWholeRecord || recordIsBuffered;
+
+    /// <summary>
+    /// Whether reading got any further since the last skip. When it didn't, the stream itself keeps failing, and
+    /// trying again would go on until the row limit, or forever without one.
+    /// </summary>
+    private bool HasAdvancedSinceLastSkip()
+    {
+        long previous = lastSkipPosition;
+        lastSkipPosition = BytesRead;
+        return lastSkipPosition > previous;
+    }
 
     /// <summary>Moves to the end of a record that failed, so that reading continues with the next one.</summary>
     private void SkipRestOfFailedRecord()

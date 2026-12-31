@@ -64,6 +64,40 @@ public class HtbSkipFailedRecordTests
         Assert.Equal(HtbErrorCode.CorruptData, exception.ErrorCode);
     }
 
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(19_990)]
+    public async Task FailingStream_ReturnsEveryRecordOnceAndThrows(int bad)
+    {
+        // Larger than the read buffer, so that the stream fails after the schema and some records were read.
+        const int ROWS = 20_000;
+        byte[] file = WriteWithInvalidDate(Enumerable.Range(0, ROWS).Select(i => new SkipRow { Id = i, When = When(i, bad) }).ToArray());
+        var expected = Enumerable.Range(0, ROWS).Where(i => i != bad);
+        var reader = HtbApi.Read<SkipRow>().OnError((_, _) => HtbDeserializeErrorAction.SkipRecord);
+
+        List<int> ids = [];
+        Assert.Throws<IOException>(() =>
+        {
+            foreach (var row in reader.FromStream(new FailingStream(file)))
+                Add(row);
+        });
+        Assert.Equal(expected, ids);
+
+        ids.Clear();
+        await Assert.ThrowsAsync<IOException>(async () =>
+        {
+            await foreach (var row in reader.FromStreamAsync(new FailingStream(file), cancellationToken: TestContext.Current.CancellationToken))
+                Add(row);
+        });
+        Assert.Equal(expected, ids);
+
+        void Add(SkipRow row)
+        {
+            ids.Add(row.Id);
+            Assert.True(ids.Count <= ROWS, "Records are read again.");
+        }
+    }
+
     private static string Text(int i) => new('t', i % 50);
 
     private static DateTime When(int i, int bad) => new(i == bad ? MARKER : 1000 + i);
@@ -105,6 +139,16 @@ public class HtbSkipFailedRecordTests
         if (position >= 0)
             file.AsSpan(position, 8).Fill(0x7F);
         return file;
+    }
+
+    /// <summary>Fails at the end of the data, like a connection that breaks.</summary>
+    private sealed class FailingStream(byte[] data) : MemoryStream(data)
+    {
+        public override int Read(byte[] buffer, int offset, int count)
+            => Position == Length ? throw new IOException("The connection is gone.") : base.Read(buffer, offset, count);
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => Position == Length ? throw new IOException("The connection is gone.") : base.ReadAsync(buffer, cancellationToken);
     }
 
     private sealed class ShortReadStream(byte[] data, int bytesPerRead) : MemoryStream(data)

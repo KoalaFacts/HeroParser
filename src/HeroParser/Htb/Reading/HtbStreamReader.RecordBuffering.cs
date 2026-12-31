@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using HeroParser.Htbs.Records;
 
@@ -5,6 +6,9 @@ namespace HeroParser.Htbs.Reading;
 
 public partial class HtbStreamReader
 {
+    // Single values have a limit, but a record can have many of them, also in columns that the type doesn't use.
+    private const int MAX_GROWN_BUFFER_BYTES = 256 * 1024 * 1024;
+
     /// <summary>
     /// Returns <see langword="true"/> when the next record can be read from the buffer without touching the stream.
     /// </summary>
@@ -13,9 +17,10 @@ public partial class HtbStreamReader
 
     /// <summary>
     /// Reads until the next record is in the buffer. Never waits for bytes beyond that record.
-    /// Returns <see langword="false"/> when the record is larger than the buffer or the stream ends inside it.
+    /// Returns <see langword="false"/> when the stream ends inside the record, or when the record is larger than the
+    /// buffer and the buffer may not grow.
     /// </summary>
-    private protected async ValueTask<bool> BufferNextRecordAsync(HtbDataType[] columnTypes, CancellationToken cancellationToken)
+    private protected async ValueTask<bool> BufferNextRecordAsync(HtbDataType[] columnTypes, bool mayGrow, CancellationToken cancellationToken)
     {
         while (true)
         {
@@ -23,7 +28,11 @@ public partial class HtbStreamReader
             if (needed <= bufferLen - bufferPos)
                 return true;
             if (needed > buffer.Length)
-                return false;
+            {
+                if (!mayGrow)
+                    return false;
+                GrowBuffer(needed);
+            }
 
             await EnsureBufferAsync(needed, cancellationToken).ConfigureAwait(false);
             if (bufferLen - bufferPos < needed)
@@ -32,7 +41,7 @@ public partial class HtbStreamReader
     }
 
     /// <inheritdoc cref="BufferNextRecordAsync"/>
-    private protected bool BufferNextRecord(HtbDataType[] columnTypes)
+    private protected bool BufferNextRecord(HtbDataType[] columnTypes, bool mayGrow)
     {
         while (true)
         {
@@ -40,12 +49,33 @@ public partial class HtbStreamReader
             if (needed <= bufferLen - bufferPos)
                 return true;
             if (needed > buffer.Length)
-                return false;
+            {
+                if (!mayGrow)
+                    return false;
+                GrowBuffer(needed);
+            }
 
             EnsureBuffer(needed);
             if (bufferLen - bufferPos < needed)
                 return false;
         }
+    }
+
+    private void GrowBuffer(int size)
+    {
+        if (size > MAX_GROWN_BUFFER_BYTES)
+        {
+            throw new HtbException(
+                HtbErrorCode.LimitExceeded,
+                $"A struct record that is read asynchronously or can be skipped after an error may take at most {MAX_GROWN_BUFFER_BYTES} bytes.");
+        }
+
+        byte[] larger = ArrayPool<byte>.Shared.Rent(size);
+        BufferedBytes.CopyTo(larger);
+        ArrayPool<byte>.Shared.Return(buffer);
+        buffer = larger;
+        bufferLen -= bufferPos;
+        bufferPos = 0;
     }
 
     /// <summary>

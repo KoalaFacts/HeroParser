@@ -24,11 +24,16 @@ internal readonly struct HtbFixedRunEmitter
 
     internal void EmitWrite(SourceBuilder builder, IReadOnlyList<HtbMemberDescriptor> members, int start, int end)
     {
+        // A property can throw, and so does a null record. Read every value before taking the bytes, or the unset ones,
+        // which hold old data from the shared pool, would still reach the output.
+        for (int i = start; i < end; i++)
+            builder.AppendLine($"var value{i} = record.{members[i].MemberName};");
+
         builder.AppendLine($"var run{start} = writer.GetFixedBytes({GetTotalSize(members, start, end)});");
         int position = 0;
         for (int i = start; i < end; i++)
         {
-            string value = $"record.{members[i].MemberName}";
+            string value = $"value{i}";
             builder.AppendLine(HtbSerializationEmitter.ResolveDataType(members[i].BaseTypeName) switch
             {
                 HtbGeneratorDataType.Boolean => $"run{start}[{position}] = {value} ? (byte)1 : (byte)0;",

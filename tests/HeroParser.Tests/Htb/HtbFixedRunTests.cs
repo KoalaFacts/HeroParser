@@ -73,6 +73,23 @@ public class HtbFixedRunTests
         Assert.Equal(HtbErrorCode.LimitExceeded, error.ErrorCode);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void FailureInsideARun_LeavesNoUnsetBytesInTheOutput(bool nullRecord)
+    {
+        var good = new FixedRunFailureRow();
+        int expected = HtbApi.WriteToBytes([good]).Length + 1; // The null mask of the failed record.
+        using var output = new MemoryStream();
+        using (var writer = new HtbRecordWriter<FixedRunFailureRow>(output, leaveOpen: true))
+        {
+            var failing = nullRecord ? null! : new FixedRunFailureRow { Fails = true };
+            Assert.ThrowsAny<Exception>(() => writer.WriteRecords([good, failing]));
+        }
+
+        Assert.Equal(expected, output.Length);
+    }
+
     [Fact]
     public void InvalidByteCount_ConsumesNothing()
     {
@@ -153,4 +170,14 @@ public partial record FixedRunRow
     public uint Unsigned { get; set; }
     public ulong UnsignedLong { get; set; }
     public TimeSpan Duration { get; set; }
+}
+
+[GenerateBinder]
+public partial record FixedRunFailureRow
+{
+    internal bool Fails;
+
+    public int First { get; set; }
+    public long Second { get => Fails ? throw new InvalidOperationException("The property failed.") : 2; set { } }
+    public double Third { get; set; }
 }

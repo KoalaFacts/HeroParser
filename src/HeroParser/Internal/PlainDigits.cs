@@ -1,6 +1,8 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.Arm;
+using System.Runtime.Intrinsics.X86;
 
 namespace HeroParser.Internal;
 
@@ -112,17 +114,27 @@ internal readonly partial struct PlainDigits
         ulong number = ReadPacked(ref buffer, start, length);
         ulong digits = number & ((1ul << SCALE_PLACE) - 1);
         if (digits > MAX_EXACT_DOUBLE) // also when the number isn't packed
-            return ReadOtherDouble(ref buffer, start, length);
+            return ReadLongDouble(ref Unsafe.Add(ref buffer, (nint)(uint)start), length);
 
         // Both are exact, so the division rounds once and gives the nearest value.
         double value = digits / powersOfTen[(int)(number >> SCALE_PLACE) & 0xF];
         return number >> SIGN_PLACE != 0 ? -value : value;
     }
 
+    /// <summary>
+    /// <see cref="ReadDouble(ref byte, int)"/> that also uses vectors, for a field after <see cref="LOOK_BEHIND"/> bytes.
+    /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static double ReadOtherDouble(ref byte buffer, int start, int length)
-        => TryRead(ref buffer, start, length, out ulong digits, out int scale, out bool negative) &&
+    private static double ReadLongDouble(ref byte source, int length)
+    {
+        bool negative = length > 0 && source == (byte)'-';
+        int count = length - (negative ? 1 : 0);
+        if (count is <= WIDTH or > MAX_DIGITS + 1 || !HasVectors)
+            return ReadDouble(ref source, length);
+
+        return TryReadTwoRegisters(ref Unsafe.Add(ref source, length - count), count, out ulong digits, out int scale) &&
             TryToDouble(digits, scale, negative, out double value) ? value : double.NaN;
+    }
 
     /// <summary>
     /// Reads a number with at most 19 digits. <see langword="false"/> means "not handled here", never "invalid".
@@ -271,24 +283,20 @@ internal readonly partial struct PlainDigits
     /// Lemire's "Number parsing at a gigabyte per second" for the scales above, where the 128-bit product always
     /// decides the rounding.
     /// </summary>
-    internal static double RoundToDouble(ulong digits, int scale)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static double RoundToDouble(ulong digits, int scale)
     {
         int leadingZeros = BitOperations.LeadingZeroCount(digits);
         digits <<= leadingZeros;
-        ulong high = Math.BigMul(digits, negativePowersOfFive[2 * scale], out ulong low);
+        ulong high = MultiplyHigh(digits, negativePowersOfFive[2 * scale]);
         if ((high & 0x1FF) == 0x1FF)
-        {
-            ulong carry = Math.BigMul(digits, negativePowersOfFive[(2 * scale) + 1], out _);
-            low += carry;
-            if (low < carry)
-                high++;
-        }
+            high = AddSmallerProduct(high, digits, scale);
 
         int upperBit = (int)(high >> 63);
         int shift = upperBit + 64 - 52 - 3;
         ulong mantissa = high >> shift;
         int exponent = ((217706 * -scale) >> 16) + 63 + upperBit - leadingZeros + 1023;
-        if (low <= 1 && scale <= 4 && (mantissa & 3) == 1 && mantissa << shift == high)
+        if (scale <= 4 && (mantissa & 3) == 1 && mantissa << shift == high && IsExact(digits, scale))
             mantissa &= ~1ul; // exactly between two values: round to even
 
         mantissa = (mantissa + (mantissa & 1)) >> 1;
@@ -299,5 +307,27 @@ internal readonly partial struct PlainDigits
         }
 
         return BitConverter.UInt64BitsToDouble((mantissa & ~(1ul << 52)) | ((ulong)exponent << 52));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong AddSmallerProduct(ulong high, ulong digits, int scale)
+    {
+        ulong low = digits * negativePowersOfFive[2 * scale];
+        ulong carry = MultiplyHigh(digits, negativePowersOfFive[(2 * scale) + 1]);
+        return low + carry < low ? high + 1 : high;
+    }
+
+    /// <summary>Whether the upper half of the product with a table entry lost nothing, for scales up to 4.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsExact(ulong digits, int scale)
+        => scale != 0 ? digits % ((ulong)powersOfTen[scale] >> scale) == 0 : (digits & 1) == 0;
+
+    /// <summary>The upper half of a product. <see cref="Math.BigMul(ulong, ulong, out ulong)"/> can put the lower half in memory.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong MultiplyHigh(ulong left, ulong right)
+    {
+        if (ArmBase.Arm64.IsSupported)
+            return ArmBase.Arm64.MultiplyHigh(left, right);
+        return Bmi2.X64.IsSupported ? Bmi2.X64.MultiplyNoFlags(left, right) : Math.BigMul(left, right, out _);
     }
 }

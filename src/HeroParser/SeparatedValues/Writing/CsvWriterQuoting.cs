@@ -80,6 +80,9 @@ internal readonly partial struct CsvWriterQuoting(
     [MethodImpl(MethodImplOptions.NoInlining)]
     private bool TryCopyLong(ref ushort source, ref ushort target, int length)
     {
+        if (Avx2.IsSupported && length >= Vector256<byte>.Count && specialTable != Vector128<byte>.Zero)
+            return TryCopyLongWide(ref source, ref target, length);
+
         nuint i = 0;
         if (Vector256.IsHardwareAccelerated)
         {
@@ -112,6 +115,27 @@ internal readonly partial struct CsvWriterQuoting(
                     return special == Vector128<ushort>.Zero;
                 i = Math.Min(i + (nuint)Vector128<ushort>.Count, last);
             }
+        }
+    }
+
+    // The same as TryCopyLongNarrowed for 32 characters. Narrowing changes their order, which doesn't matter here.
+    private bool TryCopyLongWide(ref ushort source, ref ushort target, int length)
+    {
+        var table = Vector256.Create(specialTable, specialTable);
+        var special = Vector256<byte>.Zero;
+        nuint i = 0;
+        nuint last = (nuint)(length - Vector256<byte>.Count);
+        while (true)
+        {
+            var low = Vector256.LoadUnsafe(ref source, i);
+            var high = Vector256.LoadUnsafe(ref source, i + (nuint)Vector256<ushort>.Count);
+            low.StoreUnsafe(ref target, i);
+            high.StoreUnsafe(ref target, i + (nuint)Vector256<ushort>.Count);
+            var bytes = Avx2.PackUnsignedSaturate(low.AsInt16(), high.AsInt16());
+            special |= Vector256.Equals(bytes, Avx2.Shuffle(table, bytes & Vector256.Create((byte)0x0F)));
+            if (i == last)
+                return special == Vector256<byte>.Zero;
+            i = Math.Min(i + (nuint)Vector256<byte>.Count, last);
         }
     }
 

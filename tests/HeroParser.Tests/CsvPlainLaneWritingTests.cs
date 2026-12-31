@@ -89,7 +89,11 @@ public class CsvPlainLaneWritingTests
             new() { Long = -1, Decimal = -0.0m, Double = 1e15 },
             new() { Long = 10, Decimal = 1.10m, Double = 0.0001 }
         ];
-        numbers = [.. edges, .. numbers];
+        // The distance to the next double, or the number of digits, changes at these values.
+        var steps = Enumerable.Range(-14, 64).Select(e => Math.Pow(2, e)).Concat(Enumerable.Range(-5, 21).Select(e => Math.Pow(10, e)))
+            .SelectMany(value => new[] { Math.BitDecrement(value), value, Math.BitIncrement(value), value * 1.1 })
+            .Select(value => new Number { Double = value });
+        numbers = [.. edges, .. steps, .. numbers];
 
         string[] lines = Csv.WriteToText(numbers, new CsvWriteOptions { WriteHeader = false, NewLine = "\n" }).Split('\n');
 

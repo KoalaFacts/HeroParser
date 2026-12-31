@@ -25,12 +25,6 @@ internal readonly partial struct PlainNumberText
     private const ulong CHUNK_VALUE = 100_000_000;
     private const int MAX_SCALE = 19;
     private const int SCALE_SHIFT = 16;
-    private const double LEAST_DOUBLE = 1e-4;
-    private const double LEAST_LONG_DOUBLE = 1e-2;
-    private const double DOUBLE_LIMIT = 1e15;
-    private const int EXACT_DIGITS = 15;
-    private const int MANTISSA_BITS = 52;
-    private const int EXPONENT_BIAS = 1075;
 
     private static readonly ulong[] powersOfTen =
     [
@@ -38,9 +32,6 @@ internal readonly partial struct PlainNumberText
         100_000_000_000, 1_000_000_000_000, 10_000_000_000_000, 100_000_000_000_000, 1_000_000_000_000_000,
         10_000_000_000_000_000, 100_000_000_000_000_000, 1_000_000_000_000_000_000, 10_000_000_000_000_000_000
     ];
-
-    private static readonly double[] exactPowersOfTen =
-        [1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
 
     /// <summary>
     /// The fields of a decimal. On Windows a caller can store them one by one and pass their address. Reading any two of
@@ -92,82 +83,6 @@ internal readonly partial struct PlainNumberText
         Unsafe.Add(ref destination, length) = '.';
         WriteFraction(ref Unsafe.Add(ref destination, length + 1), digits - (whole * power), scale);
         return start + length + 1 + scale;
-    }
-
-    /// <summary>Writes the shortest text that reads as this double and returns its length, or <see cref="NOT_WRITTEN"/>.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    internal static int Write(ref char destination, double value)
-    {
-        double magnitude = Math.Abs(value);
-        if (!(magnitude >= LEAST_DOUBLE && magnitude < DOUBLE_LIMIT))
-        {
-            if (BitConverter.DoubleToInt64Bits(value) != 0)
-                return NOT_WRITTEN;
-            destination = '0';
-            return 1;
-        }
-
-        destination = '-';
-        int start = value < 0 ? 1 : 0;
-        destination = ref Unsafe.Add(ref destination, start);
-        long truncated = (long)magnitude;
-        ulong whole = (ulong)truncated;
-        int length = whole < CHUNK_VALUE ? WriteFirstChunk(ref destination, (uint)whole) : WriteDigits(ref destination, whole);
-        if (truncated == magnitude)
-            return start + length;
-
-        // No two decimal numbers of up to 15 digits are the same double, so if one of them reads as the value, then
-        // it is the shortest text apart from zeros at its end.
-        int scale = whole == 0 ? EXACT_DIGITS : EXACT_DIGITS - length;
-        double digits = Math.Round(magnitude * exactPowersOfTen[scale]);
-        ulong fraction = (ulong)(long)digits - (whole * powersOfTen[scale]);
-        if (digits / exactPowersOfTen[scale] != magnitude)
-        {
-            // Locals of their own: those that a call writes to stay in memory, also on the usual path.
-            if (!TryGetLongFraction(magnitude, whole, length, out ulong longFraction, out int longScale))
-                return NOT_WRITTEN;
-            fraction = longFraction;
-            scale = longScale;
-        }
-
-        Unsafe.Add(ref destination, length) = '.';
-        return start + length + 1 + WriteFractionWithoutZeros(ref Unsafe.Add(ref destination, length + 1), fraction, scale);
-    }
-
-    /// <summary>Finds the digits after the point for a double that needs more digits after the point.</summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static bool TryGetLongFraction(double magnitude, ulong whole, int wholeLength, out ulong fraction, out int scale)
-    {
-        long bits = BitConverter.DoubleToInt64Bits(magnitude);
-        ulong mantissa = (ulong)bits & ((1ul << MANTISSA_BITS) - 1);
-        fraction = 0;
-        scale = 0;
-        // Below a power of two the doubles are closer together than above it, which the search here doesn't consider.
-        if (magnitude < LEAST_LONG_DOUBLE || mantissa == 0)
-            return false;
-
-        mantissa |= 1ul << MANTISSA_BITS;
-        int shift = EXPONENT_BIAS - (int)(bits >> MANTISSA_BITS);
-        int wholeDigits = whole != 0 ? wholeLength : magnitude >= 0.1 ? 0 : -1;
-        for (int count = EXACT_DIGITS + 1 + Math.Min(wholeDigits, 0); count <= EXACT_DIGITS + 2; count++)
-        {
-            scale = count - wholeDigits;
-            ulong high = Math.BigMul(mantissa, powersOfTen[scale], out ulong low);
-            var product = new UInt128(high, low);
-            var half = UInt128.One << (shift - 1);
-            var remainder = product & ((UInt128.One << shift) - 1);
-            if (remainder == half)
-                return false; // the framework decides which of two equally close texts it writes
-
-            ulong digits = (ulong)((product + half) >> shift);
-            if (count > EXACT_DIGITS + 1 || PlainDigits.RoundToDouble(digits, scale) == magnitude)
-            {
-                fraction = digits - (whole * powersOfTen[scale]);
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /// <summary>Writes an integer without a sign and returns its length.</summary>
@@ -224,8 +139,6 @@ internal readonly partial struct PlainNumberText
         }
 
         ulong high = fraction / CHUNK_VALUE;
-        uint low = (uint)(fraction - (high * CHUNK_VALUE));
-        int length = WriteChunkWithoutZeros(ref destination, (uint)high);
-        return low == 0 ? length : CHUNK + WriteChunkWithoutZeros(ref Unsafe.Add(ref destination, CHUNK), low);
+        return WriteChunksWithoutZeros(ref destination, (uint)high, (uint)(fraction - (high * CHUNK_VALUE)));
     }
 }

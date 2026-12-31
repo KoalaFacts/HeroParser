@@ -22,7 +22,7 @@ internal readonly ref struct FixedDateTimeFormat(ReadOnlySpan<char> format, IFor
     private const int HOUR = 8;
     private const int MINUTE = 16;
     private const int SECOND = 32;
-    private const string ISO_DATE = "yyyy-MM-dd";
+    internal const string ISO_DATE = "yyyy-MM-dd";
 
     private readonly ReadOnlySpan<char> format = format;
     private readonly DateTimeFormatInfo info = DateTimeFormatInfo.GetInstance(provider);
@@ -101,6 +101,34 @@ internal readonly ref struct FixedDateTimeFormat(ReadOnlySpan<char> format, IFor
 
         result = new DateTime(year, month, day, hour, minute, second);
         return true;
+    }
+
+    /// <summary>
+    /// Reads a date such as <c>2026-12-31</c> from two registers, or returns the default value when the text is
+    /// anything else, or the first day of the calendar.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    internal static DateTime ReadIsoDate(ref byte source, int length)
+    {
+        if (length != ISO_DATE.Length || !BitConverter.IsLittleEndian)
+            return default;
+
+        // The digits less '0' and the dashes less '-' in the places of yyyy-MM- and dd.
+        ulong first = Unsafe.ReadUnaligned<ulong>(ref source) ^ 0x2D30_302D_3030_3030;
+        uint last = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref source, sizeof(ulong))) ^ 0x3030u;
+        ulong invalid = (first | (first + 0x7F76_767F_7676_7676)) & 0x8080_8080_8080_8080;
+        if ((invalid | ((last | (last + 0x7676)) & 0x8080)) != 0)
+            return default;
+
+        // Neighbouring digits become pairs.
+        first = (first * 10) + (first >> 8);
+        int year = (int)(((first & 0x7F) * 100) + ((first >> 16) & 0x7F));
+        int month = (int)(first >> 40) & 0x7F;
+        int day = (int)(((last & 0xF) * 10) + (last >> 8));
+        if (year == 0 || (uint)(month - 1) > 11 || day == 0 || (day > 28 && day > DateTime.DaysInMonth(year, month)))
+            return default;
+
+        return new DateTime(year, month, day);
     }
 
     // By far the most common format, so it skips the walk over the format. The caller checks the length.

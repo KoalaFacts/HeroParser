@@ -161,6 +161,63 @@ public class CsvPlainLaneReadingTests
         }
     }
 
+    [Fact]
+    public void NumbersHalfwayBetweenTwoDoubles_AreReadAsTheFrameworkReadsThem()
+    {
+        var random = new Random(1);
+        string[] rows = [.. Enumerable.Range(0, 5_000).Select(_ =>
+        {
+            // An odd number of 54 bits, divided by a power of two that leaves few digits after the point.
+            int decimals = random.Next(5);
+            decimal halfway = (random.NextInt64(1L << 52, 1L << 53) * 2) + 1;
+            return (halfway / (1 << decimals)).ToString("F" + decimals, CultureInfo.InvariantCulture);
+        })];
+
+        var records = Csv.DeserializeRecords<Numbers>("Double\n" + string.Join('\n', rows),
+            new CsvRecordOptions { AllowMissingColumns = true }).ToList();
+
+        Assert.Equal(rows.Select(row => double.Parse(row, CultureInfo.InvariantCulture)), records.Select(record => record.Double));
+    }
+
+    [GenerateBinder]
+    public class Dates
+    {
+        [Parse(Format = "yyyy-MM-dd")]
+        public DateTime DateTime { get; set; }
+        [Parse(Format = "yyyy-MM-dd")]
+        public DateOnly? DateOnly { get; set; }
+    }
+
+    [Fact]
+    public void IsoDates_AreReadAsTheFrameworkReadsThem()
+    {
+        var random = new Random(1);
+        var invariant = CultureInfo.InvariantCulture;
+        var texts = Enumerable.Range(0, 3_000).Select(_ => $"{random.Next(3) * random.Next(5000):D4}-{random.Next(14):D2}-{random.Next(33):D2}")
+            .Concat(["0001-01-01", "9999-12-31", "1900-02-29", "2000-02-29", "2023-02-29", "2024-02-29", "2024-2-29", "2024/02/29", "02024-02-29"]).ToList();
+        for (int i = 0; i < 10; i++)
+        {
+            foreach (char character in "/:-.0 a\u007F")
+                texts.Add("2024-06-15".Remove(i, 1).Insert(i, character.ToString()));
+        }
+
+        foreach (string text in texts)
+        {
+            bool valid = DateTime.TryParseExact(text, "yyyy-MM-dd", invariant, DateTimeStyles.None, out DateTime expected);
+            List<Dates> Read() => Csv.DeserializeRecords<Dates>($"DateTime,DateOnly\n{text},{text}").ToList();
+            if (valid)
+            {
+                var record = Assert.Single(Read());
+                Assert.Equal(expected, record.DateTime);
+                Assert.Equal(DateOnly.FromDateTime(expected), record.DateOnly);
+            }
+            else
+            {
+                Assert.Throws<CsvException>(Read);
+            }
+        }
+    }
+
     private static string CreateNumber(Random random, int maxDigits)
     {
         int digits = random.Next(1, maxDigits + 1);

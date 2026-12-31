@@ -200,35 +200,7 @@ internal readonly partial struct PlainDigits
         if (count is <= WIDTH or > MAX_DIGITS + 1 || !HasVectors)
             return TryRead(ref source, length, out digits, out scale, out negative);
 
-        source = ref Unsafe.Add(ref source, length - count);
-        var high = LoadDigits(ref source, count - WIDTH);
-        var low = LoadDigits(ref Unsafe.Add(ref source, count - WIDTH), WIDTH);
-        var pointCharacter = Vector128.Create((byte)POINT_LESS_ZERO);
-        uint points = Vector128.Equals(high, pointCharacter).ExtractMostSignificantBits() |
-            (Vector128.Equals(low, pointCharacter).ExtractMostSignificantBits() << WIDTH);
-        scale = 0;
-        if (points != 0)
-        {
-            int point = BitOperations.TrailingZeroCount(points);
-            scale = LOOK_BEHIND - 1 - point;
-            if (point >= WIDTH)
-            {
-                // The last character before the low half moves into it.
-                low = RemoveByte(low, point - WIDTH) | LastByteFirst(high);
-                point = LAST;
-            }
-
-            high = RemoveByte(high, point);
-        }
-
-        if (!TryConvert(high, out ulong highValue) || !TryConvert(low, out digits) || highValue >= 1_000)
-        {
-            digits = 0;
-            return false;
-        }
-
-        digits += highValue * WIDTH_VALUE;
-        return true;
+        return TryReadTwoRegisters(ref Unsafe.Add(ref source, length - count), count, out digits, out scale);
     }
 
     /// <summary>The index of the first byte that is set in a comparison result, or 16.</summary>
@@ -251,12 +223,6 @@ internal readonly partial struct PlainDigits
         var order = Vector128.LoadUnsafe(ref MemoryMarshal.GetReference(WithoutByte), (uint)(index * WIDTH));
         return AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.VectorTableLookup(characters, order) : Ssse3.Shuffle(characters, order);
     }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static Vector128<byte> LastByteFirst(Vector128<byte> characters)
-        => AdvSimd.IsSupported
-            ? AdvSimd.ExtractVector128(characters, Vector128<byte>.Zero, LAST)
-            : Sse2.ShiftRightLogical128BitLane(characters, LAST);
 
     /// <summary>The last characters of a field less '0', after zeros.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

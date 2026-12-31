@@ -8,6 +8,8 @@ namespace HeroParser.Generators;
 /// </summary>
 internal readonly struct CsvPlainFieldsEmitter
 {
+    private const string ISO_DATE = "yyyy-MM-dd";
+
     /// <summary>
     /// Whether whole records can be read from plain fields. Other members, and validation, need the row itself.
     /// </summary>
@@ -64,6 +66,8 @@ internal readonly struct CsvPlainFieldsEmitter
             "TryParseDouble" => $"TryReadDouble(_{name}Index, out var plain_{name})",
             "TryParseDecimal" => $"TryReadDecimal(_{name}Index, out var plain_{name})",
             "TryParseBoolean" => $"TryReadBoolean(_{name}Index, out var plain_{name})",
+            "TryParseDateTime" when member.Format == ISO_DATE => $"TryReadIsoDateTime(_{name}Index, out var plain_{name})",
+            "TryParseDateOnly" when member.Format == ISO_DATE => $"TryReadIsoDateOnly(_{name}Index, out var plain_{name})",
             _ => $"GetColumn(_{name}Index).{GetParseCall(member, primitive, $"plain_{name}")}"
         };
         builder.AppendLine($"if (fields.{condition})");

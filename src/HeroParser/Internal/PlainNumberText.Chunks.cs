@@ -66,6 +66,30 @@ internal readonly partial struct PlainNumberText
         return CHUNK - (BitOperations.LeadingZeroCount(packed) >> 3);
     }
 
+    /// <summary>Writes sixteen digits and returns the number of digits up to the last one other than zero.</summary>
+    /// <remarks>Whether the second value is zero selects no path, because that differs from number to number.</remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int WriteChunksWithoutZeros(ref char destination, uint first, uint second)
+    {
+        if (Ssse3.IsSupported)
+        {
+            var firstDigits = ToCharacterDigits(first);
+            var secondDigits = ToCharacterDigits(second);
+            Store(ref destination, firstDigits, 0);
+            Store(ref Unsafe.Add(ref destination, CHUNK), secondDigits, 0);
+            var digits = Sse2.PackUnsignedSaturate(firstDigits.AsInt16(), secondDigits.AsInt16());
+            uint zeros = Vector128.Equals(digits, Vector128<byte>.Zero).ExtractMostSignificantBits();
+            return 32 - BitOperations.LeadingZeroCount(~zeros & 0xFFFF);
+        }
+
+        ulong firstPacked = ToDigits(first);
+        ulong secondPacked = ToDigits(second);
+        Store(ref destination, firstPacked);
+        Store(ref Unsafe.Add(ref destination, CHUNK), secondPacked);
+        ulong last = secondPacked != 0 ? secondPacked : firstPacked;
+        return (secondPacked != 0 ? 2 * CHUNK : CHUNK) - (BitOperations.LeadingZeroCount(last) >> 3);
+    }
+
     /// <summary>The digits as 16-bit numbers.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static Vector128<ushort> ToCharacterDigits(uint value)

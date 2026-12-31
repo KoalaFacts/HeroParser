@@ -156,6 +156,44 @@ public readonly ref struct CsvPlainFields
         return parsed;
     }
 
+    /// <summary>Reads a <see cref="DateTime"/> in the format <c>yyyy-MM-dd</c>.</summary>
+    /// <param name="index">The column index.</param>
+    /// <param name="value">The value.</param>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryReadIsoDateTime(int index, out DateTime value)
+    {
+        ref byte field = ref GetField(index, out _, out int length);
+        DateTime result = FixedDateTimeFormat.ReadIsoDate(ref field, length);
+        if (result != default)
+        {
+            value = result;
+            return true;
+        }
+
+        bool parsed = TryParseDateTime(ref buffer, in ends, index, out DateTime general);
+        value = general;
+        return parsed;
+    }
+
+    /// <summary>Reads a <see cref="DateOnly"/> in the format <c>yyyy-MM-dd</c>.</summary>
+    /// <param name="index">The column index.</param>
+    /// <param name="value">The value.</param>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryReadIsoDateOnly(int index, out DateOnly value)
+    {
+        ref byte field = ref GetField(index, out _, out int length);
+        DateTime result = FixedDateTimeFormat.ReadIsoDate(ref field, length);
+        if (result != default)
+        {
+            value = DateOnly.FromDateTime(result);
+            return true;
+        }
+
+        bool parsed = TryParseDateOnly(ref buffer, in ends, index, out DateOnly general);
+        value = general;
+        return parsed;
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool TryParseInt32(ref byte buffer, ref readonly int ends, int index, out int value)
         => new CsvPlainFields(ref buffer, in ends).GetColumn(index).TryParseInt32(out value);
@@ -175,6 +213,14 @@ public readonly ref struct CsvPlainFields
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static bool TryParseBoolean(ref byte buffer, ref readonly int ends, int index, out bool value)
         => new CsvPlainFields(ref buffer, in ends).GetColumn(index).TryParseBoolean(out value);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryParseDateTime(ref byte buffer, ref readonly int ends, int index, out DateTime value)
+        => new CsvPlainFields(ref buffer, in ends).GetColumn(index).TryParseDateTime(out value, FixedDateTimeFormat.ISO_DATE, CultureInfo.InvariantCulture);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryParseDateOnly(ref byte buffer, ref readonly int ends, int index, out DateOnly value)
+        => new CsvPlainFields(ref buffer, in ends).GetColumn(index).TryParseDateOnly(out value, FixedDateTimeFormat.ISO_DATE, CultureInfo.InvariantCulture);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private ref byte GetField(int index, out int start, out int length)

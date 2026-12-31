@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Numerics;
+using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -312,6 +313,29 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
         int start = bufferPos;
         bufferPos = start + count;
         return MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(buffer), start), count);
+    }
+
+    /// <summary>
+    /// Reads the next <paramref name="count"/> bytes when they are already in the buffer. For source-generated binders,
+    /// which read neighboring fixed-size values together; application code does not need it.
+    /// </summary>
+    /// <param name="count">The number of bytes.</param>
+    /// <param name="bytes">The bytes, valid until the next read.</param>
+    /// <returns><see langword="false"/>, with nothing consumed, when fewer bytes are buffered.</returns>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryReadFixedBytes(int count, out ReadOnlySpan<byte> bytes)
+    {
+        int start = bufferPos;
+        if ((uint)count > (uint)(bufferLen - start))
+        {
+            bytes = default;
+            return false;
+        }
+
+        bufferPos = start + count;
+        bytes = MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(buffer), start), count);
+        return true;
     }
 
     // Kept out of line so the typed read methods stay small enough to inline into generated binders.

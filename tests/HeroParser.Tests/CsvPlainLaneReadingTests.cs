@@ -188,6 +188,13 @@ public class CsvPlainLaneReadingTests
         public DateOnly? DateOnly { get; set; }
     }
 
+    [GenerateBinder]
+    public class AnyDates
+    {
+        public DateTime DateTime { get; set; }
+        public DateOnly? DateOnly { get; set; }
+    }
+
     [Fact]
     public void IsoDates_AreReadAsTheFrameworkReadsThem()
     {
@@ -214,6 +221,21 @@ public class CsvPlainLaneReadingTests
             else
             {
                 Assert.Throws<CsvException>(Read);
+            }
+
+            // Without a format, other texts are dates too.
+            valid = DateTime.TryParse(text, invariant, DateTimeStyles.None, out expected) &
+                DateOnly.TryParse(text, invariant, DateTimeStyles.None, out DateOnly expectedDate);
+            List<AnyDates> ReadAny() => Csv.DeserializeRecords<AnyDates>($"DateTime,DateOnly\n{text},{text}").ToList();
+            if (valid)
+            {
+                var record = Assert.Single(ReadAny());
+                Assert.Equal((expected, expected.Kind), (record.DateTime, record.DateTime.Kind));
+                Assert.Equal(expectedDate, record.DateOnly);
+            }
+            else
+            {
+                Assert.Throws<CsvException>(ReadAny);
             }
         }
     }

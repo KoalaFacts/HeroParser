@@ -66,8 +66,9 @@ internal readonly struct CsvPlainFieldsEmitter
             "TryParseDouble" => $"TryReadDouble(_{name}Index, out var plain_{name})",
             "TryParseDecimal" => $"TryReadDecimal(_{name}Index, out var plain_{name})",
             "TryParseBoolean" => $"TryReadBoolean(_{name}Index, out var plain_{name})",
-            "TryParseDateTime" when member.Format == ISO_DATE => $"TryReadIsoDateTime(_{name}Index, out var plain_{name})",
-            "TryParseDateOnly" when member.Format == ISO_DATE => $"TryReadIsoDateOnly(_{name}Index, out var plain_{name})",
+            // Without a format, the framework reads this shape as the same date.
+            "TryParseDateTime" or "TryParseDateOnly" when member.Format is null or ISO_DATE =>
+                $"{primitive.TryParseMethod.Replace("Parse", "Read")}(_{name}Index, out var plain_{name}{(member.Format is null ? "" : $", \"{ISO_DATE}\"")})",
             _ => $"GetColumn(_{name}Index).{GetParseCall(member, primitive, $"plain_{name}")}"
         };
         builder.AppendLine($"if (fields.{condition})");

@@ -22,7 +22,7 @@ internal readonly ref struct FixedDateTimeFormat(ReadOnlySpan<char> format, IFor
     private const int HOUR = 8;
     private const int MINUTE = 16;
     private const int SECOND = 32;
-    internal const string ISO_DATE = "yyyy-MM-dd";
+    private const string ISO_DATE = "yyyy-MM-dd";
 
     private readonly ReadOnlySpan<char> format = format;
     private readonly DateTimeFormatInfo info = DateTimeFormatInfo.GetInstance(provider);

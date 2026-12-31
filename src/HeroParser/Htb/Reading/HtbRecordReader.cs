@@ -247,6 +247,7 @@ public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
         for (int i = 0; i < columnTypes.Length; i++)
             columnTypes[i] = columns[i].DataType;
         nullMask = new byte[(columnTypes.Length + 7) / 8];
+        batchedRecordSize = GetBatchedRecordSize();
         recordHeaderParsed = true;
     }
 

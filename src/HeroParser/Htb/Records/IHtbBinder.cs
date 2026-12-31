@@ -49,4 +49,17 @@ public interface IHtbBinder<T> where T : new()
         record = default;
         return false;
     }
+
+    /// <summary>
+    /// Creates records from the bytes of consecutive records that have only fixed-size values. For source-generated
+    /// binders; the default implementation reads nothing, and application code does not need to call it.
+    /// </summary>
+    /// <param name="source">Complete records only, each with its null bitmask first.</param>
+    /// <param name="records">Receives the records.</param>
+    /// <returns>
+    /// The number of records created. It is smaller than the number in <paramref name="source"/> when the next one
+    /// has a null or an invalid value, and 0 when the binder doesn't support reading them together.
+    /// </returns>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    int ReadFixedSizeRecords(ReadOnlySpan<byte> source, Span<T> records) => 0;
 }

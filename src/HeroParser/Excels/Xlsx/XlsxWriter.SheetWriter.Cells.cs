@@ -1,8 +1,6 @@
-using System.Buffers;
 using System.Globalization;
-using System.IO.Compression;
+using System.Runtime.CompilerServices;
 using System.Text;
-using System.Xml;
 using HeroParser.Excels.Core;
 
 namespace HeroParser.Excels.Xlsx;
@@ -11,6 +9,12 @@ public sealed partial class XlsxWriter
 {
     public sealed partial class SheetWriter
     {
+        // Longest reference, attributes, number and closing tags of a cell whose content has a fixed bound.
+        private const int MAX_FIXED_CELL_BYTES = 256;
+        private const int MAX_NUMBER_TEXT_LENGTH = 40;
+
+        private static ReadOnlySpan<byte> CellStart => "<c r=\""u8;
+
         /// <summary>Writes a shared-string cell (or inline string when shared-string cache limits are reached).</summary>
         /// <param name="columnIndex">The 1-based column index.</param>
         /// <param name="value">The string value.</param>
@@ -72,7 +76,7 @@ public sealed partial class XlsxWriter
                 else
                     WriteInlineStringCell(columnIndex, sanitised.AsSpan(), styleIndex);
             }
-            else
+            else if (!TryWriteNumberText(columnIndex, value, styleIndex))
             {
                 ValidateCellTextLength(value.Length);
                 if (sharedStrings.TryGetOrAdd(value, out int ssIndex))
@@ -82,121 +86,97 @@ public sealed partial class XlsxWriter
             }
         }
 
+        // Opens a cell up to and including its reference: <c r="B3
+        // The returned span has room for the longest fixed text and number that can follow.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private Span<byte> OpenCell(int columnIndex, out int length)
+        {
+            var span = output.GetSpan(MAX_FIXED_CELL_BYTES);
+            GetCellPrefix(columnIndex).AsSpan(0, PADDED_LENGTH).CopyTo(span);
+            // One letter up to column Z, two up to ZZ, then three.
+            length = CellStart.Length + (columnIndex <= 26 ? 1 : columnIndex <= 26 + 26 * 26 ? 2 : 3);
+            rowNumberText.AsSpan(0, PADDED_LENGTH).CopyTo(span[length..]);
+            length += rowNumberLength;
+            output.MarkRepeat(columnIndex * 2, length);
+            return span;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void Append(Span<byte> span, ref int length, ReadOnlySpan<byte> text)
+        {
+            text.CopyTo(span[length..]);
+            length += text.Length;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static void AppendStyle(Span<byte> span, ref int length, int? styleIndex)
+        {
+            if (styleIndex is int style)
+                AppendStyleIndex(span, ref length, style);
+        }
+
+        private static void AppendStyleIndex(Span<byte> span, ref int length, int styleIndex)
+        {
+            Append(span, ref length, "\" s=\""u8);
+            styleIndex.TryFormat(span[length..], out int written, provider: CultureInfo.InvariantCulture);
+            length += written;
+        }
+
         private void WriteSharedStringCell(int columnIndex, int ssIndex, int? styleIndex)
         {
-            ValidateColumnIndex(columnIndex);
-            WriteRaw(cellStringOpen);              // <c r="
-            WriteCellRef(columnIndex);             // B3
-            if (styleIndex is not null)
-            {
-                WriteRaw("\" s=\""u8);
-                WriteInt(styleIndex.Value);
-                WriteRaw("\" t=\"s\"><v>"u8);
-            }
-            else
-            {
-                WriteRaw(cellStringTypeAttr);          // " t="s"><v>
-            }
-            WriteInt(ssIndex);                     // 42
-            WriteRaw(cellValueClose);              // </v></c>
+            var span = OpenCell(columnIndex, out int length);
+            AppendStyle(span, ref length, styleIndex);
+            Append(span, ref length, "\" t=\"s\"><v>"u8);
+            ssIndex.TryFormat(span[length..], out int written, provider: CultureInfo.InvariantCulture);
+            length += written;
+            output.MarkRepeat(columnIndex * 2 + 1, length);
+            Append(span, ref length, "</v></c>"u8);
+            output.Advance(length);
         }
 
         private void WriteInlineStringCell(int columnIndex, ReadOnlySpan<char> text, int? styleIndex)
         {
-            ValidateColumnIndex(columnIndex);
-            WriteRaw(cellStringOpen);              // <c r="
-            WriteCellRef(columnIndex);             // B3
-            if (styleIndex is not null)
-            {
-                WriteRaw("\" s=\""u8);
-                WriteInt(styleIndex.Value);
-            }
-            WriteRaw(cellInlineStringTypeAttr);    // " t="inlineStr"><is><t
-            if (!text.IsEmpty && (char.IsWhiteSpace(text[0]) || char.IsWhiteSpace(text[^1])))
-            {
-                WriteRaw(inlinePreserveAttr);      //  xml:space="preserve">
-            }
-            else
-            {
-                EnsureSpace(1);
-                buffer[bufferPos++] = (byte)'>';
-            }
-            WriteXmlEscapedText(text);
-            WriteRaw(cellInlineStringClose);       // </t></is></c>
+            var span = OpenCell(columnIndex, out int length);
+            AppendStyle(span, ref length, styleIndex);
+            Append(span, ref length, "\" t=\"inlineStr\"><is><t"u8);
+            output.Advance(length);
+            output.WriteTextTagEnd(text);
+            output.WriteEscaped(text);
+            output.MarkRepeat(columnIndex * 2 + 1);
+            output.Write("</t></is></c>"u8);
         }
 
-        private void WriteXmlEscapedText(ReadOnlySpan<char> value)
+        // Number text such as a formatted decimal is mostly distinct per row, so a shared string would cost a
+        // lookup, a string and a table entry per cell and save nothing. It stays a text cell.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryWriteNumberText(int columnIndex, ReadOnlySpan<char> text, int? styleIndex)
         {
-            int chunkStart = 0;
-            for (int i = 0; i < value.Length; i++)
+            if (text.Length is 0 or > MAX_NUMBER_TEXT_LENGTH)
+                return false;
+
+            // Only the first character is looked at before the cell is started; nothing is kept if a later one fails.
+            int sign = text[0] == '-' ? 1 : 0;
+            if (text.Length == sign || !char.IsAsciiDigit(text[sign]))
+                return false;
+
+            var span = OpenCell(columnIndex, out int length);
+            AppendStyle(span, ref length, styleIndex);
+            Append(span, ref length, "\" t=\"inlineStr\"><is><t>"u8);
+            var target = span.Slice(length, text.Length);
+            target[0] = (byte)text[0];
+            for (int i = 1; i < target.Length; i++)
             {
-                char ch = value[i];
-                switch (ch)
-                {
-                    case '&':
-                        if (i > chunkStart)
-                            WriteUtf8Chunk(value[chunkStart..i]);
-                        WriteRaw(xmlAmp);
-                        chunkStart = i + 1;
-                        break;
-                    case '<':
-                        if (i > chunkStart)
-                            WriteUtf8Chunk(value[chunkStart..i]);
-                        WriteRaw(xmlLt);
-                        chunkStart = i + 1;
-                        break;
-                    case '>':
-                        if (i > chunkStart)
-                            WriteUtf8Chunk(value[chunkStart..i]);
-                        WriteRaw(xmlGt);
-                        chunkStart = i + 1;
-                        break;
-                    case '\r':
-                        if (i > chunkStart)
-                            WriteUtf8Chunk(value[chunkStart..i]);
-                        WriteRaw(xmlCr);
-                        chunkStart = i + 1;
-                        break;
-                    default:
-                        if (char.IsSurrogate(ch))
-                        {
-                            if (!char.IsHighSurrogate(ch) || i + 1 >= value.Length || !char.IsLowSurrogate(value[i + 1]))
-                                throw new ArgumentException("String contains an unpaired Unicode surrogate character which is invalid in XML.", nameof(value));
-                            i++; // Keep the validated surrogate pair together in the UTF-8 chunk.
-                        }
-                        else if ((ch < 0x20 && ch is not ('\t' or '\n' or '\r')) || ch is '\uFFFE' or '\uFFFF')
-                        {
-                            throw new ArgumentException($"String contains invalid XML character 0x{(int)ch:X4}.", nameof(value));
-                        }
-                        break;
-                }
+                char c = text[i];
+                if (!char.IsAsciiDigit(c) && c != '.')
+                    return false;
+                target[i] = (byte)c;
             }
 
-            if (value.Length > chunkStart)
-                WriteUtf8Chunk(value[chunkStart..]);
-        }
-
-        private void WriteUtf8Chunk(ReadOnlySpan<char> chunk)
-        {
-            while (!chunk.IsEmpty)
-            {
-                int available = buffer.Length - bufferPos;
-                if (available < 4)
-                {
-                    Flush();
-                    available = buffer.Length;
-                }
-
-                int maxChars = Math.Min(chunk.Length, available / 3);
-                if (maxChars == 0)
-                    maxChars = char.IsHighSurrogate(chunk[0]) && chunk.Length > 1 ? 2 : 1;
-                else if (maxChars < chunk.Length && char.IsHighSurrogate(chunk[maxChars - 1]))
-                    maxChars = maxChars > 1 ? maxChars - 1 : 2;
-
-                int bytesWritten = Encoding.UTF8.GetBytes(chunk[..maxChars], buffer.AsSpan(bufferPos));
-                bufferPos += bytesWritten;
-                chunk = chunk[maxChars..];
-            }
+            length += text.Length;
+            output.MarkRepeat(columnIndex * 2 + 1, length);
+            Append(span, ref length, "</t></is></c>"u8);
+            output.Advance(length);
+            return true;
         }
 
         private static void ValidateCellTextLength(int length)
@@ -311,20 +291,13 @@ public sealed partial class XlsxWriter
         public void WriteCellNumber(int columnIndex, double value, int? styleIndex = null)
         {
             ValidateColumnIndex(columnIndex);
-            WriteRaw(cellStringOpen);              // <c r="
-            WriteCellRef(columnIndex);             // B3
-            if (styleIndex is not null)
-            {
-                WriteRaw("\" s=\""u8);
-                WriteInt(styleIndex.Value);
-                WriteRaw("\"><v>"u8);
-            }
-            else
-            {
-                WriteRaw(cellNumOpen);                 // " ><v>
-            }
-            WriteDouble(value);                    // 3.14159
-            WriteRaw(cellValueClose);              // </v></c>
+            var span = OpenCell(columnIndex, out int length);
+            AppendStyle(span, ref length, styleIndex);
+            Append(span, ref length, "\"><v>"u8);
+            AppendDouble(span, ref length, value);
+            output.MarkRepeat(columnIndex * 2 + 1, length);
+            Append(span, ref length, "</v></c>"u8);
+            output.Advance(length);
         }
 
         /// <summary>Writes a boolean cell (1 for true, 0 for false).</summary>
@@ -334,21 +307,12 @@ public sealed partial class XlsxWriter
         public void WriteCellBoolean(int columnIndex, bool value, int? styleIndex = null)
         {
             ValidateColumnIndex(columnIndex);
-            WriteRaw(cellStringOpen);              // <c r="
-            WriteCellRef(columnIndex);             // B3
-            if (styleIndex is not null)
-            {
-                WriteRaw("\" s=\""u8);
-                WriteInt(styleIndex.Value);
-                WriteRaw("\" t=\"b\"><v>"u8);
-            }
-            else
-            {
-                WriteRaw(cellBoolOpen);                // " t="b"><v>
-            }
-            EnsureSpace(1);
-            buffer[bufferPos++] = value ? (byte)'1' : (byte)'0';
-            WriteRaw(cellValueClose);              // </v></c>
+            var span = OpenCell(columnIndex, out int length);
+            AppendStyle(span, ref length, styleIndex);
+            Append(span, ref length, value ? "\" t=\"b\"><v>1"u8 : "\" t=\"b\"><v>0"u8);
+            output.MarkRepeat(columnIndex * 2 + 1, length);
+            Append(span, ref length, "</v></c>"u8);
+            output.Advance(length);
         }
 
         /// <summary>Writes a date cell as an OA date serial number with a date style.</summary>
@@ -359,16 +323,13 @@ public sealed partial class XlsxWriter
         {
             ValidateColumnIndex(columnIndex);
             double oaDate = value.ToOADate();
-            WriteRaw(cellStringOpen);              // <c r="
-            WriteCellRef(columnIndex);             // B3
-
-            int actualStyleIndex = styleIndex ?? 1;
-            WriteRaw("\" s=\""u8);
-            WriteInt(actualStyleIndex);
-            WriteRaw("\"><v>"u8);
-
-            WriteDouble(oaDate);                   // 45123.5
-            WriteRaw(cellValueClose);              // </v></c>
+            var span = OpenCell(columnIndex, out int length);
+            AppendStyleIndex(span, ref length, styleIndex ?? DATE_STYLE_INDEX);
+            Append(span, ref length, "\"><v>"u8);
+            AppendDouble(span, ref length, oaDate);
+            output.MarkRepeat(columnIndex * 2 + 1, length);
+            Append(span, ref length, "</v></c>"u8);
+            output.Advance(length);
         }
 
         /// <summary>Writes an empty cell (no value element).</summary>
@@ -377,18 +338,23 @@ public sealed partial class XlsxWriter
         public void WriteCellEmpty(int columnIndex, int? styleIndex = null)
         {
             ValidateColumnIndex(columnIndex);
-            WriteRaw(cellStringOpen);              // <c r="
-            WriteCellRef(columnIndex);             // B3
-            if (styleIndex is not null)
-            {
-                WriteRaw("\" s=\""u8);
-                WriteInt(styleIndex.Value);
-                WriteRaw("\" />"u8);
-            }
+            var span = OpenCell(columnIndex, out int length);
+            AppendStyle(span, ref length, styleIndex);
+            Append(span, ref length, "\" />"u8);
+            output.Advance(length);
+        }
+
+        private static void AppendDouble(Span<byte> span, ref int length, double value)
+        {
+            int written;
+            // Whole numbers below 10^15 print the same digits as an integer, which formats much faster.
+            // Negative zero prints as "-0", so it takes the general path.
+            long whole = (long)value;
+            if (whole == value && whole is > -1_000_000_000_000_000 and < 1_000_000_000_000_000 && (whole != 0 || !double.IsNegative(value)))
+                whole.TryFormat(span[length..], out written, provider: CultureInfo.InvariantCulture);
             else
-            {
-                WriteRaw(cellEmptyClose);              // " />
-            }
+                value.TryFormat(span[length..], out written, provider: CultureInfo.InvariantCulture);
+            length += written;
         }
     }
 }

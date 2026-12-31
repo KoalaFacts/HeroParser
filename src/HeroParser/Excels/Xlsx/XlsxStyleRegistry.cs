@@ -16,6 +16,9 @@ internal sealed class XlsxStyleRegistry
     public IReadOnlyList<string> NumberFormats => numberFormats;
     public IReadOnlyList<XfRecord> Xfs => xfs;
 
+    /// <summary>Whether no style was registered beyond the required ones.</summary>
+    public bool IsDefault { get; private set; } = true;
+
     public XlsxStyleRegistry()
     {
         // Default required styles according to the Excel OpenXML specification:
@@ -38,6 +41,7 @@ internal sealed class XlsxStyleRegistry
 
     public int RegisterStyle(ExcelStyle style)
     {
+        IsDefault = false;
         int fontId = ResolveFont(style.Font);
         int fillId = ResolveFill(style.Fill);
         int borderId = ResolveBorder(style.Border);

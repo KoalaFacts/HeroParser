@@ -1,37 +1,14 @@
-using System.Xml;
-
 namespace HeroParser.Excels.Xlsx;
 
 /// <summary>
-/// Shared XML configuration for .xlsx parsing.
+/// Limits for parsing the XML parts of an .xlsx file.
 /// </summary>
 internal readonly struct XlsxXml
 {
     // Metadata and shared strings may be materialized, so retain their tighter document cap.
-    private const long MAX_CHARACTERS_IN_DOCUMENT = 100_000_000;
+    internal const long MAX_CHARACTERS_IN_DOCUMENT = 100_000_000;
     // Worksheets are read row by row. Keep a finite CPU/expansion cap while allowing large sheets.
-    private const long MAX_WORKSHEET_CHARACTERS_IN_DOCUMENT = 256_000_000;
-    private const long MAX_CHARACTERS_FROM_ENTITIES = 10_000_000;
-
-    /// <summary>
-    /// Creates secure <see cref="XmlReaderSettings"/> for parsing .xlsx XML content.
-    /// Prohibits DTD processing and disables the XML resolver to prevent XXE attacks,
-    /// and caps document/entity character counts to mitigate decompression-bomb DoS.
-    /// </summary>
-    internal XmlReaderSettings CreateReaderSettings()
-        => CreateReaderSettings(MAX_CHARACTERS_IN_DOCUMENT);
-
-    internal XmlReaderSettings CreateWorksheetReaderSettings()
-        => CreateReaderSettings(MAX_WORKSHEET_CHARACTERS_IN_DOCUMENT);
-
-    private static XmlReaderSettings CreateReaderSettings(long maxCharactersInDocument) => new()
-    {
-        IgnoreWhitespace = true,
-        DtdProcessing = DtdProcessing.Prohibit,
-        XmlResolver = null,
-        MaxCharactersInDocument = maxCharactersInDocument,
-        MaxCharactersFromEntities = MAX_CHARACTERS_FROM_ENTITIES
-    };
+    internal const long MAX_WORKSHEET_CHARACTERS_IN_DOCUMENT = 256_000_000;
 
     /// <summary>
     /// Zip-bomb mitigation: rejects entries whose decompressed size or compression ratio exceeds safe limits.

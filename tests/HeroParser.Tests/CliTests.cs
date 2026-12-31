@@ -465,13 +465,13 @@ public sealed class CliTests
             Assert.NotNull(sheetEntry);
             using var sheetReader = new StreamReader(sheetEntry.Open(), Encoding.UTF8);
             string sheetXml = sheetReader.ReadToEnd();
-            Assert.Contains("<c r=\"A2\" ><v>42</v></c>", sheetXml);
-            Assert.Contains("<c r=\"B2\" ><v>98.5</v></c>", sheetXml);
-            Assert.Contains("<c r=\"G2\" ><v>1E-35</v></c>", sheetXml);
-            Assert.Contains("<c r=\"J2\" ><v>999999999999999</v></c>", sheetXml);
-            Assert.DoesNotContain("<c r=\"K2\" ><v>", sheetXml);
-            Assert.Contains("<c r=\"L2\" ><v>1.23456789012345</v></c>", sheetXml);
-            Assert.DoesNotContain("<c r=\"M2\" ><v>", sheetXml);
+            Assert.Contains("<c r=\"A2\"><v>42</v></c>", sheetXml);
+            Assert.Contains("<c r=\"B2\"><v>98.5</v></c>", sheetXml);
+            Assert.Contains("<c r=\"G2\"><v>1E-35</v></c>", sheetXml);
+            Assert.Contains("<c r=\"J2\"><v>999999999999999</v></c>", sheetXml);
+            Assert.DoesNotContain("<c r=\"K2\"><v>", sheetXml);
+            Assert.Contains("<c r=\"L2\"><v>1.23456789012345</v></c>", sheetXml);
+            Assert.DoesNotContain("<c r=\"M2\"><v>", sheetXml);
         }
         finally
         {

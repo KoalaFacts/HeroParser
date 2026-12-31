@@ -1,4 +1,5 @@
 using System.IO.Compression;
+using System.Text;
 using System.Xml;
 using HeroParser.Excels.Core;
 
@@ -11,6 +12,9 @@ internal sealed class XlsxWorkbook
 {
     private const string WORKSHEET_REL_TYPE_TRANSITIONAL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet";
     private const string WORKSHEET_REL_TYPE_STRICT = "http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet";
+
+    private static ReadOnlySpan<byte> RelationshipsTransitional => "http://schemas.openxmlformats.org/officeDocument/2006/relationships"u8;
+    private static ReadOnlySpan<byte> RelationshipsStrict => "http://purl.oclc.org/ooxml/officeDocument/relationships"u8;
 
     /// <summary>Information about a sheet in the workbook.</summary>
     public record SheetInfo(string Name, int Index, string Path);
@@ -101,17 +105,14 @@ internal sealed class XlsxWorkbook
         var relationships = new Dictionary<string, (string Target, string? Type)>(StringComparer.Ordinal);
 
         using var stream = relsEntry.Open();
-        using var reader = XmlReader.Create(stream, new XlsxXml().CreateReaderSettings());
+        using var reader = new XlsxXmlReader(stream, XlsxXml.MAX_CHARACTERS_IN_DOCUMENT);
 
-        while (reader.Read())
+        while (reader.ReadTag())
         {
-            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "Relationship")
+            if (reader.IsStart && reader.LocalName.SequenceEqual("Relationship"u8)
+                && GetAttribute(reader, "Id"u8) is { } id && GetAttribute(reader, "Target"u8) is { } target)
             {
-                var id = reader.GetAttribute("Id");
-                var target = reader.GetAttribute("Target");
-                var type = reader.GetAttribute("Type");
-                if (id is not null && target is not null)
-                    relationships[id] = (target, type);
+                relationships[id] = (target, GetAttribute(reader, "Type"u8));
             }
         }
 
@@ -126,25 +127,78 @@ internal sealed class XlsxWorkbook
         new XlsxXml().ValidateEntrySize(workbookEntry);
         var sheets = new List<(string Name, string RId)>();
 
-        using var stream = workbookEntry.Open();
-        using var reader = XmlReader.Create(stream, new XlsxXml().CreateReaderSettings());
-
-        while (reader.Read())
+        using (var stream = workbookEntry.Open())
+        using (var reader = new XlsxXmlReader(stream, XlsxXml.MAX_CHARACTERS_IN_DOCUMENT))
         {
-            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "sheet")
-            {
-                var name = reader.GetAttribute("name");
-                // r:id attribute — namespace-aware lookup supporting both Transitional and Strict OpenXML namespaces
-                var rId = reader.GetAttribute("id", "http://schemas.openxmlformats.org/officeDocument/2006/relationships")
-                    ?? reader.GetAttribute("id", "http://purl.oclc.org/ooxml/officeDocument/relationships");
-
-                if (name is not null && rId is not null)
-                    sheets.Add((name, rId));
-            }
+            if (TryParseSheets(reader, sheets))
+                return sheets;
         }
 
+        sheets.Clear();
+        using var unusualStream = workbookEntry.Open();
+        ParseSheetsWithNamespaces(unusualStream, sheets);
         return sheets;
     }
+
+    // Reads workbooks that declare the namespace of the relationship ids once, on the root element, as Excel does.
+    // Returns false for any other, because XlsxXmlReader does not resolve namespaces.
+    private static bool TryParseSheets(XlsxXmlReader reader, List<(string Name, string RId)> sheets)
+    {
+        byte[]? declaration = null;
+        byte[] idAttribute = [];
+        while (reader.ReadTag())
+        {
+            if (!reader.IsStart)
+                continue;
+
+            if (declaration is null)
+            {
+                if (!reader.TryGetDeclaredPrefix(RelationshipsTransitional, out var prefix)
+                    && !reader.TryGetDeclaredPrefix(RelationshipsStrict, out prefix))
+                {
+                    return false;
+                }
+
+                declaration = [.. "xmlns:"u8, .. prefix];
+                idAttribute = [.. prefix, .. ":id"u8];
+            }
+            else if (reader.TryGetAttribute(declaration, out _))
+            {
+                return false;
+            }
+
+            if (!reader.LocalName.SequenceEqual("sheet"u8))
+                continue;
+            if (GetAttribute(reader, "name"u8) is not { } name || GetAttribute(reader, idAttribute) is not { } rId)
+                return false;
+            sheets.Add((name, rId));
+        }
+
+        return true;
+    }
+
+    private static void ParseSheetsWithNamespaces(Stream stream, List<(string Name, string RId)> sheets)
+    {
+        using var reader = XmlReader.Create(stream, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit,
+            XmlResolver = null,
+            MaxCharactersInDocument = XlsxXml.MAX_CHARACTERS_IN_DOCUMENT
+        });
+        while (reader.Read())
+        {
+            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "sheet"
+                && reader.GetAttribute("name") is { } name
+                && (reader.GetAttribute("id", Encoding.UTF8.GetString(RelationshipsTransitional))
+                    ?? reader.GetAttribute("id", Encoding.UTF8.GetString(RelationshipsStrict))) is { } rId)
+            {
+                sheets.Add((name, rId));
+            }
+        }
+    }
+
+    private static string? GetAttribute(XlsxXmlReader reader, ReadOnlySpan<byte> name)
+        => reader.TryGetAttribute(name, out var value) ? Encoding.UTF8.GetString(value) : null;
 
     private static string NormalizePath(string target)
     {

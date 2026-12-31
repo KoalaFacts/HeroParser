@@ -46,17 +46,15 @@ public class CsvPlainLaneAsyncReadingTests
     [GenerateBinder]
     public class Watched
     {
-        private int id;
-
         public int Id
         {
-            get => id;
+            get;
             set
             {
                 if (value < 0)
                     throw new InvalidOperationException($"No {value}");
                 ambient.Value = "set by a record";
-                id = value;
+                field = value;
             }
         }
     }
@@ -86,7 +84,7 @@ public class CsvPlainLaneAsyncReadingTests
         var ids = new List<int>();
         var exception = await Assert.ThrowsAsync<CsvException>(async () =>
         {
-            await foreach (var record in Csv.Read<Watched>().WithMaxRows(maxRows).FromStreamAsync(new MemoryStream(utf8)))
+            await foreach (var record in Csv.Read<Watched>().WithMaxRows(maxRows).FromStreamAsync(new MemoryStream(utf8), cancellationToken: TestContext.Current.CancellationToken))
                 ids.Add(record.Id);
         });
         Assert.Equal(CsvErrorCode.TooManyRows, exception.ErrorCode);

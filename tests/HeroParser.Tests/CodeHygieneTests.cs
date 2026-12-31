@@ -78,7 +78,7 @@ public sealed partial class CodeHygieneTests
         return violations;
     }
 
-    private static readonly string[] consoleWritingEntryPoints = ["new CliCommands(", "Program.Main(", "new InteractiveWizard("];
+    private static readonly string[] consoleWritingEntryPoints = ["new CliCommands(", "Program.Main(", "new InteractiveWizard(", "new CliConsole()"];
 
     /// <summary>
     /// CLI commands write through the process-wide <c>AnsiConsole.Current</c>, which console tests swap.

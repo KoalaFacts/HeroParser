@@ -163,6 +163,7 @@ public class PipeReaderRegistrationAbortTests
 
         seqPipe.ReleaseQueuedCallback();
         await seqPipe.CallbackTask.WaitAsync(TimeSpan.FromSeconds(5), ct);
+        await WaitForCallsAsync(() => seqPipe.GetResultCalls, 1, ct);
         Assert.Equal(1, seqPipe.GetResultCalls);
         Assert.Equal(0, seqPipe.AdvanceCalls);
 
@@ -203,6 +204,7 @@ public class PipeReaderRegistrationAbortTests
 
             pipe.ReleaseQueuedCallback();
             await pipe.CallbackTask.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await WaitForCallsAsync(() => pipe.GetResultCalls, getResultBeforeRelease + 1, token);
             Assert.Equal(getResultBeforeRelease + 1, pipe.GetResultCalls);
             if (completesPipeOnDispose)
             {
@@ -210,7 +212,19 @@ public class PipeReaderRegistrationAbortTests
             }
             else
             {
+                await WaitForCallsAsync(() => pipe.AdvanceCalls, 1, token);
                 Assert.Equal(1, pipe.AdvanceCalls);
+            }
+        }
+
+        // The library's background poll can drain the read instead of the callback, and can still be
+        // doing so when the callback has returned.
+        static async Task WaitForCallsAsync(Func<int> calls, int expected, CancellationToken token)
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (calls() < expected && DateTime.UtcNow < deadline)
+            {
+                await Task.Delay(1, token);
             }
         }
     }

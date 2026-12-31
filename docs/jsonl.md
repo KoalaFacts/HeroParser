@@ -288,6 +288,8 @@ var recordsFromChain = Jsonl.Read<ChatExample>()
 
 `Jsonl.Read(typeInfo)` / `Jsonl.Write(typeInfo)` and `.WithTypeInfo(...)` return dedicated `JsonlAotRecordReaderBuilder<T>` / `JsonlAotWriterBuilder<T>` builders with zero `[RequiresUnreferencedCode]` or `[RequiresDynamicCode]` attributes, giving zero `IL2026`/`IL3050` warnings under `PublishAot=true`. Reflection-based overloads carry `[RequiresUnreferencedCode]` and `[RequiresDynamicCode]` so AOT/trim users get a clear build warning telling them to add `[GenerateBinder]` or pass `WithTypeInfo`. Both `[GenerateBinder]` and `JsonTypeInfo<T>` are fully trim/AOT-safe.
 
+> **.NET 8 with Native AOT:** add `[GenerateBinder]` to records that have `[Validate]` rules. Without it, reading through `JsonTypeInfo<T>` does not check those rules and reports no error, because the rules are not available in the native program. Writing in `Strict` mode, the default, throws a `JsonlException` for any record type without `[GenerateBinder]`, even one without rules; see [below](#23-async-writing). .NET 9 and later check the rules in both directions.
+
 ---
 
 ## 2. JSONL Writing

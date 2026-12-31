@@ -1,11 +1,13 @@
 using System.Text;
 using System.Text.Json;
 using HeroParser.Cli;
+using HeroParser.Tests.ConsoleUi;
 using Xunit;
 
 namespace HeroParser.Tests.Cli;
 
 /// <summary>Output-file guarantees and limits of <c>heroparser convert</c>.</summary>
+[Collection(AnsiConsoleCurrentCollection.NAME)]
 [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
 public sealed class CliCsvToJsonlConvertTests : IDisposable
 {

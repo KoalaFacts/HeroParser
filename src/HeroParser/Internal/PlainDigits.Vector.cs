@@ -108,6 +108,17 @@ internal readonly partial struct PlainDigits
             length--;
         }
 
+        if (AdvSimd.Arm64.IsSupported && length <= CHUNK)
+        {
+            // Moving values between general and vector registers takes longer there than eight digits in one register.
+            digits = 0;
+            scale = 0;
+            return length > 0 && TryReadShort(
+                Unsafe.ReadUnaligned<ulong>(ref Unsafe.Subtract(ref Unsafe.Add(ref source, (nint)(uint)length), CHUNK)) &
+                    (ulong.MaxValue << (64 - (8 * length))),
+                length, out digits, out scale);
+        }
+
         var characters = LoadDigits(ref source, length);
         int point = FindFirst(Vector128.Equals(characters, Vector128.Create((byte)POINT_LESS_ZERO)));
         characters = RemoveByte(characters, point);

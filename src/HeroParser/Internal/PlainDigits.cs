@@ -133,27 +133,32 @@ internal readonly partial struct PlainDigits
         if (!BitConverter.IsLittleEndian || length <= 0)
             return false;
 
-        if (length <= CHUNK)
+        return length <= CHUNK
+            ? TryReadShort(Load(ref source, length), length, out digits, out scale)
+            : TryReadLong(ref source, length, out digits, out scale);
+    }
+
+    /// <summary>Reads a number of one to eight characters, loaded as <see cref="Load"/> does.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryReadShort(ulong chars, int length, out ulong digits, out int scale)
+    {
+        digits = 0;
+        scale = 0;
+        ulong points = chars ^ 0x2E2E2E2E2E2E2E2E;
+        points = (points - 0x0101010101010101) & ~points & 0x8080808080808080;
+        if (points != 0)
         {
-            ulong chars = Load(ref source, length);
-            ulong points = chars ^ 0x2E2E2E2E2E2E2E2E;
-            points = (points - 0x0101010101010101) & ~points & 0x8080808080808080;
-            if (points != 0)
-            {
-                if (--length == 0)
-                    return false;
+            if (--length == 0)
+                return false;
 
-                // Move the digits before the point over it.
-                int shift = BitOperations.TrailingZeroCount(points) & ~7;
-                ulong before = (1ul << shift) - 1;
-                chars = (chars & ~before & ~(0xFFul << shift)) | ((chars & before) << 8);
-                scale = CHUNK - 1 - (shift >> 3);
-            }
-
-            return TryConvert(chars, length, out digits);
+            // Move the digits before the point over it.
+            int shift = BitOperations.TrailingZeroCount(points) & ~7;
+            ulong before = (1ul << shift) - 1;
+            chars = (chars & ~before & ~(0xFFul << shift)) | ((chars & before) << 8);
+            scale = CHUNK - 1 - (shift >> 3);
         }
 
-        return TryReadLong(ref source, length, out digits, out scale);
+        return TryConvert(chars, length, out digits);
     }
 
     private static bool TryReadLong(ref byte source, int length, out ulong digits, out int scale)

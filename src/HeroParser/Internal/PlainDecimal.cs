@@ -20,6 +20,7 @@ internal readonly ref struct PlainDecimal(IFormatProvider? provider)
     // Any value of 19 digits fits in 64 bits.
     private const int MAX_LENGTH = 19;
     private const int SCALE_SHIFT = 16;
+    private const int NOT_READ = 1;
 
     // An array, because .NET 8 can allocate on each use of a span over constants that are not bytes.
     private static readonly ulong[] powersOfTen =
@@ -88,17 +89,28 @@ internal readonly ref struct PlainDecimal(IFormatProvider? provider)
     /// Parses UTF-8 text with the invariant culture, for a field that starts at least
     /// <see cref="PlainDigits.LOOK_BEHIND"/> bytes into <paramref name="buffer"/>.
     /// </summary>
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool TryReadInvariant(ref byte buffer, int start, int length, out decimal result)
     {
-        if (!PlainDigits.TryRead(ref buffer, start, length, out ulong digits, out int scale, out bool negative) || (digits == 0 && negative))
+        ulong digits = ReadInvariant(ref buffer, start, length, out int flags);
+        if (flags == NOT_READ)
         {
             result = default;
             return false;
         }
 
-        result = Create(digits, negative, scale);
+        // Built here from registers. A decimal that a call returns goes through memory, and not in one piece everywhere.
+        result = new decimal((int)digits, (int)(digits >> 32), 0, flags < 0, (byte)(flags >> SCALE_SHIFT));
         return true;
+    }
+
+    // Returns the digits, with the sign and the scale where a decimal has them.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong ReadInvariant(ref byte buffer, int start, int length, out int flags)
+    {
+        bool read = PlainDigits.TryRead(ref buffer, start, length, out ulong digits, out int scale, out bool negative) && (digits != 0 || !negative);
+        flags = read ? (scale << SCALE_SHIFT) | (negative ? int.MinValue : 0) : NOT_READ;
+        return digits;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

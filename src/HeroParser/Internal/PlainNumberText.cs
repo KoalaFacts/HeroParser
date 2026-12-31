@@ -43,10 +43,10 @@ internal readonly partial struct PlainNumberText
         [1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15];
 
     /// <summary>
-    /// The memory of a decimal: the flags and the high part of the number, then the low part. Two halves, because the
-    /// caller stores it as halves, and reading a vector would wait until both are stored.
+    /// The fields of a decimal. On Windows a caller can store them one by one and pass their address. Reading any two of
+    /// them together would then wait until both are stored, which takes longer than writing the digits.
     /// </summary>
-    private readonly record struct DecimalParts(ulong Flags, ulong Digits);
+    private readonly record struct DecimalParts(uint Flags, uint High, ulong Digits);
 
     /// <summary>Writes an integer and returns its length.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -75,10 +75,10 @@ internal readonly partial struct PlainNumberText
         if (!BitConverter.IsLittleEndian)
             return NOT_WRITTEN;
 
-        var (flags, digits) = Unsafe.BitCast<decimal, DecimalParts>(value);
-        int start = (int)((flags >> 31) & 1);
+        var (flags, high, digits) = Unsafe.BitCast<decimal, DecimalParts>(value);
+        int start = (int)(flags >> 31);
         int scale = (int)((flags >> SCALE_SHIFT) & 0xFF);
-        if (flags >> 32 != 0 || scale > MAX_SCALE || (start != 0 && digits == 0))
+        if (high != 0 || scale > MAX_SCALE || (start != 0 && digits == 0))
             return NOT_WRITTEN;
 
         destination = '-';

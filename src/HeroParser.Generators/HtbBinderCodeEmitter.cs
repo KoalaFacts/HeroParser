@@ -170,6 +170,10 @@ internal readonly struct HtbBinderCodeEmitter
 
             EmitTryReadRecordMethod(builder, descriptor.FullyQualifiedName, readMembers, serializationEmitter);
 
+            var batchEmitter = default(HtbRecordBatchEmitter);
+            if (batchEmitter.Supports(readMembers))
+                batchEmitter.Emit(builder, descriptor.FullyQualifiedName, readMembers);
+
             // Emitted even without rules: calling the interface's default method costs more than an empty one.
             validationEmitter.EmitValidateRecordMethod(builder, descriptor.FullyQualifiedName, readMembers);
         }

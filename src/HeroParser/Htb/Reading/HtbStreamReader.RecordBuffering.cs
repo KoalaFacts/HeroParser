@@ -71,6 +71,30 @@ public partial class HtbStreamReader
         return position;
     }
 
+    /// <summary>Gets the size of a record without nulls, or 0 when a column has no fixed size.</summary>
+    private protected static int GetFixedRecordSize(HtbDataType[] columnTypes)
+    {
+        int total = (columnTypes.Length + 7) / 8;
+        foreach (var type in columnTypes)
+        {
+            int size = GetFixedSize(type);
+            if (size == 0)
+                return 0;
+            total += size;
+        }
+
+        return total;
+    }
+
+    private protected ReadOnlySpan<byte> BufferedBytes => buffer.AsSpan(bufferPos, bufferLen - bufferPos);
+
+    /// <summary>Moves past buffered records that were read together and counts them.</summary>
+    private protected void SkipBufferedRecords(int count, int recordSize)
+    {
+        bufferPos += count * recordSize;
+        RecordsRead += count;
+    }
+
     /// <summary>Gets the encoded size of a fixed-size type, or 0 for a length-prefixed one.</summary>
     internal static int GetFixedSize(HtbDataType type) => type switch
     {

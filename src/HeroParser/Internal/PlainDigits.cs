@@ -108,6 +108,19 @@ internal readonly partial struct PlainDigits
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
     internal static double ReadDouble(ref byte buffer, int start, int length)
+    {
+        ulong number = ReadPacked(ref buffer, start, length);
+        ulong digits = number & ((1ul << SCALE_PLACE) - 1);
+        if (digits > MAX_EXACT_DOUBLE) // also when the number isn't packed
+            return ReadOtherDouble(ref buffer, start, length);
+
+        // Both are exact, so the division rounds once and gives the nearest value.
+        double value = digits / powersOfTen[(int)(number >> SCALE_PLACE) & 0xF];
+        return number >> SIGN_PLACE != 0 ? -value : value;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static double ReadOtherDouble(ref byte buffer, int start, int length)
         => TryRead(ref buffer, start, length, out ulong digits, out int scale, out bool negative) &&
             TryToDouble(digits, scale, negative, out double value) ? value : double.NaN;
 

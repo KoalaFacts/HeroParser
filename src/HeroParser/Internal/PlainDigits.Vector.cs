@@ -15,6 +15,15 @@ internal readonly partial struct PlainDigits
     /// <summary>The bytes that must be readable before a field for the methods that take a buffer and a start.</summary>
     internal const int LOOK_BEHIND = 2 * WIDTH;
 
+    /// <summary>What <see cref="ReadPacked"/> returns for text that it doesn't read. Every number is less.</summary>
+    internal const ulong NOT_PACKED = ulong.MaxValue;
+
+    /// <summary>The place of the scale in a packed number. 16 digits need the 54 bits below.</summary>
+    internal const int SCALE_PLACE = 54;
+
+    /// <summary>The place of the sign in a packed number.</summary>
+    internal const int SIGN_PLACE = 58;
+
     private const int WIDTH = 16;
     private const int LAST = WIDTH - 1;
     private const ulong WIDTH_VALUE = 10_000_000_000_000_000;
@@ -84,6 +93,33 @@ internal readonly partial struct PlainDigits
     }
 
     /// <summary>
+    /// Reads a number of up to 16 characters into one register: the digits, then the scale at <see cref="SCALE_PLACE"/>
+    /// and the sign at <see cref="SIGN_PLACE"/>. Returns <see cref="NOT_PACKED"/> for longer numbers, a negative zero and
+    /// everything that isn't a number. The field must start at least <see cref="LOOK_BEHIND"/> bytes into
+    /// <paramref name="buffer"/>.
+    /// </summary>
+    /// <remarks>Results that go through memory took as long as the digits themselves on some processors.</remarks>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static ulong ReadPacked(ref byte buffer, int start, int length)
+    {
+        if ((uint)(length - 1) >= WIDTH || !HasVectors)
+            return NOT_PACKED;
+
+        ref byte source = ref Unsafe.Add(ref buffer, (nint)(uint)start);
+        ulong sign = 0;
+        if (source == (byte)'-')
+        {
+            sign = 1ul << SIGN_PLACE;
+            source = ref Unsafe.Add(ref source, 1);
+            length--;
+        }
+
+        if (!TryReadOneRegister(ref source, length, out ulong digits, out int scale) || (digits == 0 && sign != 0))
+            return NOT_PACKED;
+        return digits | sign | ((ulong)(uint)scale << SCALE_PLACE);
+    }
+
+    /// <summary>
     /// Reads a number for a field that starts at least <see cref="LOOK_BEHIND"/> bytes into <paramref name="buffer"/>.
     /// <see langword="false"/> means "not handled here", never "invalid".
     /// </summary>
@@ -108,6 +144,13 @@ internal readonly partial struct PlainDigits
             length--;
         }
 
+        return TryReadOneRegister(ref source, length, out digits, out scale);
+    }
+
+    /// <summary>Reads up to 16 characters without a sign.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryReadOneRegister(ref byte source, int length, out ulong digits, out int scale)
+    {
         if (AdvSimd.Arm64.IsSupported && length <= CHUNK)
         {
             // Moving values between general and vector registers takes longer there than eight digits in one register.

@@ -20,7 +20,6 @@ internal readonly ref struct PlainDecimal(IFormatProvider? provider)
     // Any value of 19 digits fits in 64 bits.
     private const int MAX_LENGTH = 19;
     private const int SCALE_SHIFT = 16;
-    private const int NOT_READ = 1;
 
     // An array, because .NET 8 can allocate on each use of a span over constants that are not bytes.
     private static readonly ulong[] powersOfTen =
@@ -92,25 +91,35 @@ internal readonly ref struct PlainDecimal(IFormatProvider? provider)
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool TryReadInvariant(ref byte buffer, int start, int length, out decimal result)
     {
-        ulong digits = ReadInvariant(ref buffer, start, length, out int flags);
-        if (flags == NOT_READ)
+        ulong number = ReadPacked(ref buffer, start, length);
+        if (number == PlainDigits.NOT_PACKED)
+        {
+            bool read = TryReadOther(ref buffer, start, length, out decimal other);
+            result = other;
+            return read;
+        }
+
+        // Built here from registers. A decimal that a call returns goes through memory, and not in one piece everywhere.
+        result = new decimal(
+            (int)number, (int)(number >> 32) & ((1 << (PlainDigits.SCALE_PLACE - 32)) - 1), 0,
+            number >> PlainDigits.SIGN_PLACE != 0, (byte)((number >> PlainDigits.SCALE_PLACE) & 0xF));
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong ReadPacked(ref byte buffer, int start, int length) => PlainDigits.ReadPacked(ref buffer, start, length);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryReadOther(ref byte buffer, int start, int length, out decimal result)
+    {
+        if (!PlainDigits.TryRead(ref buffer, start, length, out ulong digits, out int scale, out bool negative) || (digits == 0 && negative))
         {
             result = default;
             return false;
         }
 
-        // Built here from registers. A decimal that a call returns goes through memory, and not in one piece everywhere.
-        result = new decimal((int)digits, (int)(digits >> 32), 0, flags < 0, (byte)(flags >> SCALE_SHIFT));
+        result = Create(digits, negative, scale);
         return true;
-    }
-
-    // Returns the digits, with the sign and the scale where a decimal has them.
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    private static ulong ReadInvariant(ref byte buffer, int start, int length, out int flags)
-    {
-        bool read = PlainDigits.TryRead(ref buffer, start, length, out ulong digits, out int scale, out bool negative) && (digits != 0 || !negative);
-        flags = read ? (scale << SCALE_SHIFT) | (negative ? int.MinValue : 0) : NOT_READ;
-        return digits;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

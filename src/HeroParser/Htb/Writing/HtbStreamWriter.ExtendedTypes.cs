@@ -13,125 +13,111 @@ public partial class HtbStreamWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteDateTimeOffset(DateTimeOffset val)
     {
-        EnsureBuffer(10);
-        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(bufferPos), val.Ticks);
-        BinaryPrimitives.WriteInt16LittleEndian(buffer.AsSpan(bufferPos + 8), (short)val.Offset.TotalMinutes);
-        bufferPos += 10;
+        var bytes = Reserve(10);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, val.Ticks);
+        BinaryPrimitives.WriteInt16LittleEndian(bytes[8..], (short)val.Offset.TotalMinutes);
     }
 
     /// <summary>Writes a DateOnly directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteDateOnly(DateOnly val)
     {
-        EnsureBuffer(4);
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos), val.DayNumber);
-        bufferPos += 4;
+        var bytes = Reserve(4);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, val.DayNumber);
     }
 
     /// <summary>Writes a TimeOnly directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteTimeOnly(TimeOnly val)
     {
-        EnsureBuffer(8);
-        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(bufferPos), val.Ticks);
-        bufferPos += 8;
+        var bytes = Reserve(8);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, val.Ticks);
     }
 
     /// <summary>Writes a TimeSpan directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteTimeSpan(TimeSpan val)
     {
-        EnsureBuffer(8);
-        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(bufferPos), val.Ticks);
-        bufferPos += 8;
+        var bytes = Reserve(8);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, val.Ticks);
     }
 
     /// <summary>Writes an Int16 directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteInt16(short val)
     {
-        EnsureBuffer(2);
-        BinaryPrimitives.WriteInt16LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 2;
+        var bytes = Reserve(2);
+        BinaryPrimitives.WriteInt16LittleEndian(bytes, val);
     }
 
     /// <summary>Writes a UInt16 directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteUInt16(ushort val)
     {
-        EnsureBuffer(2);
-        BinaryPrimitives.WriteUInt16LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 2;
+        var bytes = Reserve(2);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes, val);
     }
 
     /// <summary>Writes a Byte directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteByte(byte val)
     {
-        EnsureBuffer(1);
-        buffer[bufferPos++] = val;
+        Reserve(1)[0] = val;
     }
 
     /// <summary>Writes an SByte directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteSByte(sbyte val)
     {
-        EnsureBuffer(1);
-        buffer[bufferPos++] = unchecked((byte)val);
+        Reserve(1)[0] = unchecked((byte)val);
     }
 
     /// <summary>Writes a UInt32 directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteUInt32(uint val)
     {
-        EnsureBuffer(4);
-        BinaryPrimitives.WriteUInt32LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 4;
+        var bytes = Reserve(4);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes, val);
     }
 
     /// <summary>Writes a UInt64 directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteUInt64(ulong val)
     {
-        EnsureBuffer(8);
-        BinaryPrimitives.WriteUInt64LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 8;
+        var bytes = Reserve(8);
+        BinaryPrimitives.WriteUInt64LittleEndian(bytes, val);
     }
 
     /// <summary>Writes a Char directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteChar(char val)
     {
-        EnsureBuffer(2);
-        BinaryPrimitives.WriteUInt16LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 2;
+        var bytes = Reserve(2);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes, val);
     }
 
     /// <summary>Writes a Half directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteHalf(Half val)
     {
-        EnsureBuffer(2);
-        BinaryPrimitives.WriteHalfLittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 2;
+        var bytes = Reserve(2);
+        BinaryPrimitives.WriteHalfLittleEndian(bytes, val);
     }
 
     /// <summary>Writes an Int128 directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteInt128(Int128 val)
     {
-        EnsureBuffer(16);
-        BinaryPrimitives.WriteInt128LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 16;
+        var bytes = Reserve(16);
+        BinaryPrimitives.WriteInt128LittleEndian(bytes, val);
     }
 
     /// <summary>Writes a UInt128 directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteUInt128(UInt128 val)
     {
-        EnsureBuffer(16);
-        BinaryPrimitives.WriteUInt128LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 16;
+        var bytes = Reserve(16);
+        BinaryPrimitives.WriteUInt128LittleEndian(bytes, val);
     }
 
     /// <summary>Writes a byte array directly into the stream buffer.</summary>

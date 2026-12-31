@@ -6,11 +6,13 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [3.1.0] - 2026-12-27
 
-HeroParser 3.1.0 speeds up reading and writing CSV and fixed-width records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
+HeroParser 3.1.0 speeds up reading and writing CSV, fixed-width, and HTB records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
 
 ### Added
 - `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server, so AI clients such as Claude Code or VS Code can inspect, validate, profile, read, and convert tabular files in the directories you list. It writes files only when converting, and never overwrites one. The native binaries include it; the .NET tool needs the .NET 10 runtime or later for it. It supports protocol versions 2026-07-28 and 2025-11-25. See [the CLI guide](docs/cli.md#310-mcp-ai).
 - `heroparser convert` now reads fixed-width `.txt` files when you pass the column widths, for example `heroparser convert fixed.txt output.csv --widths 6,12,4`. The first row supplies the column names. Output can be CSV/TSV, JSONL, or Excel, and compressed input works too.
+- `Htb.Read<T>().ToList(stream)` reads all records into a list. It sizes the list from the length of the stream, so it is faster and allocates less than `FromStream(stream).ToList()`.
+- `IHtbBinder<T>.TryReadRecord`, which source-generated binders use to read a whole HTB record in one call. It has a default implementation, so existing binders keep working. Application code does not need to call it.
 
 ### Performance
 
@@ -48,6 +50,11 @@ Reading and writing fixed-width records with `[GenerateBinder]` is faster too, w
 - **Memory**: reading and writing records now allocates only the records, their strings, the list or text that is returned, and a small amount for each call that does not grow with the number of rows. `ToFileAsync` allocates a little more for larger files. With `[Validate]`, rules on dates, nullable numbers, and number types other than `int`, `long`, `double`, and `decimal` still allocate once per value.
 - **Async writes**: `ToStreamAsync`, `ToFileAsync`, and `FixedWidth.WriteTo...Async` no longer block on the output while they write, so they also work with streams that refuse synchronous writes, such as ASP.NET Core response bodies.
 
+HTB is faster too. The file format is unchanged. Rebuild your app so the source generator runs again:
+
+- **HTB records**: reading types with `[GenerateBinder]` takes less time when the file has the same columns as the record, and so does writing them, to a stream or with `Htb.WriteToBytes`. Text longer than 32 bytes and text with accented or Chinese characters is decoded faster too, for every record type.
+- **HTB memory**: reads and writes now allocate the records, their strings, and the result, plus a small amount for each call that barely depends on the number of rows. Before, output to a byte array or `MemoryStream` was copied several times while it grew, types without `[GenerateBinder]` boxed every value, and converting between CSV and HTB created a string for every text field.
+
 Earlier changes in this release, as less time than the code before each change, from the project's CI benchmarks on .NET 10:
 
 - `Csv.CreateAsyncStreamReader`: about 14% to 37% from cheaper per-row work. When reading files, a larger default buffer saved a further 2% to 11%.
@@ -60,6 +67,7 @@ Earlier changes in this release, as less time than the code before each change, 
 - `heroparser schema` now accepts up to 16,384 columns instead of 100.
 
 ### Fixed
+- `[Validate]` with `MinLength` or `MaxLength` on a `float[]` property of a `[GenerateBinder]` type now compiles, and HTB reads check the array length. Before, the generated HTB binder failed with CS8121.
 - `heroparser convert` from CSV/TSV to JSONL now accepts line breaks inside quoted fields and up to 16,384 columns instead of 100, and no longer stops at 100,000 rows. A single row can be at most 512 KiB. The library's `CsvToJsonlOptions` defaults are unchanged.
 - `heroparser convert` now keeps an existing output file if the conversion fails, instead of leaving it damaged. This fixes CSV/TSV to JSONL, JSONL to CSV/TSV, and Excel to CSV or JSONL; the other conversions already did this.
 - `Csv.CreateAsyncStreamReader` no longer returns extra rows when a comment character is set and a read ends inside a comment line.

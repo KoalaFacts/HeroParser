@@ -17,8 +17,14 @@ public partial class HtbStreamWriter : IDisposable, IAsyncDisposable
     private readonly HtbWriteOptions options;
     private long? maxOutputSizeLimit;
     private readonly bool leaveOpen;
-    private readonly byte[] buffer;
+    private byte[] buffer;
+
+    // A MemoryStream grows by allocating and copying, so its output is collected in the pooled buffer instead.
+    private readonly bool growsBuffer;
     private int bufferPos;
+
+    // Buffer end for the fast path of Reserve; 0 when an output limit makes every write take the checked path.
+    private int reserveLimit;
     private long bytesWrittenTotal;
     private protected CancellationToken activeCancellationToken;
 
@@ -47,9 +53,10 @@ public partial class HtbStreamWriter : IDisposable, IAsyncDisposable
     {
         this.stream = stream ?? throw new ArgumentNullException(nameof(stream));
         this.options = options ?? HtbWriteOptions.Default;
-        maxOutputSizeLimit = this.options.MaxOutputSize;
         this.leaveOpen = leaveOpen;
-        buffer = ArrayPool<byte>.Shared.Rent(16 * 1024); // 16 KB internal write buffer
+        growsBuffer = stream is PooledOutputStream || stream.GetType() == typeof(MemoryStream);
+        buffer = ArrayPool<byte>.Shared.Rent(growsBuffer ? 64 * 1024 : 16 * 1024);
+        SetMaxOutputSize(this.options.MaxOutputSize);
     }
 
     /// <summary>
@@ -120,6 +127,9 @@ public partial class HtbStreamWriter : IDisposable, IAsyncDisposable
     {
         for (int i = 0; i < schema.Columns.Count; i++)
         {
+            if (schema.Columns[i].Name.Length <= HtbSchema.MAX_COLUMN_NAME_BYTES / 3)
+                continue;
+
             int nameByteCount = Encoding.UTF8.GetByteCount(schema.Columns[i].Name);
             if (nameByteCount > HtbSchema.MAX_COLUMN_NAME_BYTES)
             {
@@ -229,9 +239,11 @@ public partial class HtbStreamWriter : IDisposable, IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteMask(ReadOnlySpan<byte> mask)
     {
-        EnsureBuffer(mask.Length);
-        mask.CopyTo(buffer.AsSpan(bufferPos));
-        bufferPos += mask.Length;
+        // Up to eight columns, the usual case, need no call to copy one byte.
+        if (mask.Length == 1)
+            Reserve(1)[0] = mask[0];
+        else
+            mask.CopyTo(Reserve(mask.Length));
     }
 
     /// <summary>

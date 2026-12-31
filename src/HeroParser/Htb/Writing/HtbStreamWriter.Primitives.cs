@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using HeroParser.Htbs.Records;
 
@@ -13,86 +14,107 @@ public partial class HtbStreamWriter
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteInt32(int val)
     {
-        EnsureBuffer(4);
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 4;
+        var bytes = Reserve(4);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, val);
     }
 
     /// <summary>Writes an Int64 directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteInt64(long val)
     {
-        EnsureBuffer(8);
-        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 8;
+        var bytes = Reserve(8);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, val);
     }
 
     /// <summary>Writes a Single directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteFloat(float val)
     {
-        EnsureBuffer(4);
-        BinaryPrimitives.WriteSingleLittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 4;
+        var bytes = Reserve(4);
+        BinaryPrimitives.WriteSingleLittleEndian(bytes, val);
     }
 
     /// <summary>Writes a Double directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteDouble(double val)
     {
-        EnsureBuffer(8);
-        BinaryPrimitives.WriteDoubleLittleEndian(buffer.AsSpan(bufferPos), val);
-        bufferPos += 8;
+        var bytes = Reserve(8);
+        BinaryPrimitives.WriteDoubleLittleEndian(bytes, val);
     }
 
     /// <summary>Writes a Decimal directly into the stream buffer without heap allocations.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteDecimal(decimal val)
     {
-        EnsureBuffer(16);
+        var bytes = Reserve(16);
+        if (BitConverter.IsLittleEndian)
+        {
+            decimal.GetBits(val, MemoryMarshal.Cast<byte, int>(bytes));
+            return;
+        }
+
         Span<int> decimalBits = stackalloc int[4];
         decimal.GetBits(val, decimalBits);
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos), decimalBits[0]);
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos + 4), decimalBits[1]);
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos + 8), decimalBits[2]);
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos + 12), decimalBits[3]);
-        bufferPos += 16;
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, decimalBits[0]);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes[4..], decimalBits[1]);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes[8..], decimalBits[2]);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes[12..], decimalBits[3]);
     }
 
     /// <summary>Writes a Boolean directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteBoolean(bool val)
     {
-        EnsureBuffer(1);
-        buffer[bufferPos++] = (byte)(val ? 1 : 0);
+        Reserve(1)[0] = (byte)(val ? 1 : 0);
     }
 
     /// <summary>Writes a DateTime directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteDateTime(DateTime val)
     {
-        EnsureBuffer(8);
-        BinaryPrimitives.WriteInt64LittleEndian(buffer.AsSpan(bufferPos), val.Ticks);
-        bufferPos += 8;
+        var bytes = Reserve(8);
+        BinaryPrimitives.WriteInt64LittleEndian(bytes, val.Ticks);
     }
 
     /// <summary>Writes a Guid directly into the stream buffer.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteGuid(Guid val)
     {
-        EnsureBuffer(16);
-        bool written = val.TryWriteBytes(buffer.AsSpan(bufferPos, 16));
+        var bytes = Reserve(16);
+        bool written = val.TryWriteBytes(bytes);
         if (!written)
         {
             throw new HtbException(HtbErrorCode.SerializationError, "Failed to write Guid bytes.");
         }
-        bufferPos += 16;
     }
 
     /// <summary>Writes a String directly into the stream buffer.</summary>
     public void WriteString(string val)
     {
         ArgumentNullException.ThrowIfNull(val);
+        WriteText(val);
+    }
+
+    /// <summary>Writes a String value that is not a <see cref="string"/> yet.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal void WriteText(ReadOnlySpan<char> val)
+    {
+        // With room for the longest encoding (3 bytes per char), encode first and store the length afterwards.
+        // Multiplied, not divided: a negative rest divided by 3 rounds to 0 and would let an empty value pass.
+        int start = bufferPos + 4;
+        if (3L * val.Length <= reserveLimit - start)
+        {
+            int length = EncodeUtf8(val, buffer.AsSpan(start));
+            BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos), length);
+            bufferPos = start + length;
+            return;
+        }
+
+        WriteStringMeasured(val);
+    }
+
+    private void WriteStringMeasured(ReadOnlySpan<char> val)
+    {
         int byteCount = Encoding.UTF8.GetByteCount(val);
         if (byteCount > HtbSchema.MAX_PAYLOAD_BYTES)
         {
@@ -102,9 +124,8 @@ public partial class HtbStreamWriter
         }
 
         EnsureCanWriteBytes(4L + byteCount);
-        EnsureBuffer(4);
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos), byteCount);
-        bufferPos += 4;
+        var bytes = Reserve(4);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, byteCount);
 
         if (byteCount <= buffer.Length)
         {
@@ -118,7 +139,7 @@ public partial class HtbStreamWriter
             byte[] temp = ArrayPool<byte>.Shared.Rent(byteCount);
             try
             {
-                Encoding.UTF8.GetBytes(val, 0, val.Length, temp, 0);
+                Encoding.UTF8.GetBytes(val, temp);
                 stream.Write(temp, 0, byteCount);
                 bytesWrittenTotal += byteCount;
             }
@@ -181,9 +202,8 @@ public partial class HtbStreamWriter
 
         int byteLen = val.Length * 4;
         EnsureCanWriteBytes(4L + byteLen);
-        EnsureBuffer(4);
-        BinaryPrimitives.WriteInt32LittleEndian(buffer.AsSpan(bufferPos), val.Length);
-        bufferPos += 4;
+        var bytes = Reserve(4);
+        BinaryPrimitives.WriteInt32LittleEndian(bytes, val.Length);
 
         if (!BitConverter.IsLittleEndian)
         {

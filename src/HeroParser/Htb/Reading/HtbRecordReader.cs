@@ -3,7 +3,6 @@
 #pragma warning disable IDE0302 // Simplify collection initialization
 
 using System;
-using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -11,7 +10,6 @@ using System.IO;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using HeroParser.Htbs.Records;
@@ -22,14 +20,20 @@ namespace HeroParser.Htbs.Reading;
 /// <summary>
 /// Streams and deserializes records from a High-Throughput Tabular Binary (HTB) stream.
 /// </summary>
-public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
+public sealed partial class HtbRecordReader<T> : HtbStreamReader where T : new()
 {
     private readonly HtbReadOptions options;
     private IHtbBinder<T>? binder;
+    private HtbRecordBinder<T>? reflectionBinder;
     private bool recordHeaderParsed;
 
+    // Assume the binder reads whole records until it declines once; its answer holds for the whole file.
+    private bool bindsWholeRecords = true;
+    private HtbDataType[] columnTypes = [];
+    private byte[] nullMask = [];
+
     /// <summary>
-    /// Gets the most recently read record (for async enumerable consumption).
+    /// Gets the most recently read record (for enumerable consumption).
     /// </summary>
     public T? CurrentRecord { get; private set; }
 
@@ -48,6 +52,15 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
     [RequiresUnreferencedCode("Reflection-based HTB deserialization requires dynamic binding which is not Native AOT-safe.")]
     public bool ReadNext([NotNullWhen(true)] out T? record)
     {
+        bool read = Advance();
+        record = CurrentRecord;
+        return read;
+    }
+
+    /// <summary>Reads the next record into <see cref="CurrentRecord"/>.</summary>
+    [RequiresUnreferencedCode("Reflection-based HTB deserialization requires dynamic binding which is not Native AOT-safe.")]
+    internal bool Advance()
+    {
         if (!recordHeaderParsed)
         {
             ParseRecordHeader();
@@ -59,52 +72,11 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
             {
                 if (IsEndOfStream())
                 {
-                    record = default;
+                    CurrentRecord = default;
                     return false;
                 }
 
-                T rec = new();
-                int colCount = Schema!.Columns.Count;
-                int maskLen = (colCount + 7) / 8;
-
-                byte[]? rented = null;
-                Span<byte> mask = maskLen <= 128
-                    ? stackalloc byte[maskLen]
-                    : (rented = ArrayPool<byte>.Shared.Rent(maskLen)).AsSpan(0, maskLen);
-                try
-                {
-                    ReadMask(mask);
-
-                    for (int i = 0; i < colCount; i++)
-                    {
-                        bool isNull = (mask[i / 8] & (1 << (i % 8))) != 0;
-                        if (isNull)
-                        {
-                            if (binder!.IsColumnBound(i))
-                            {
-                                binder!.BindField(rec, i, this, true);
-                            }
-                            continue;
-                        }
-
-                        if (!binder!.IsColumnBound(i))
-                        {
-                            SkipColumnValue(Schema.Columns[i].DataType);
-                        }
-                        else
-                        {
-                            binder!.BindField(rec, i, this, false);
-                        }
-                    }
-                }
-                finally
-                {
-                    if (rented != null)
-                    {
-                        ArrayPool<byte>.Shared.Return(rented);
-                    }
-                }
-
+                T rec = ReadRecord();
                 IncrementRecordCount();
 
                 // Enforce SkipRows
@@ -116,28 +88,12 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
                 // Run field validations
                 ValidateRecord(rec);
 
-                record = rec;
+                CurrentRecord = rec;
                 return true;
             }
             catch (Exception ex)
             {
-                if (ex is HtbException htbEx && (htbEx.ErrorCode == HtbErrorCode.CorruptData || htbEx.ErrorCode == HtbErrorCode.LimitExceeded))
-                {
-                    throw;
-                }
-
-                var context = new HtbDeserializeErrorContext
-                {
-                    RecordIndex = RecordsRead,
-                    TargetType = typeof(T)
-                };
-
-                var defaultAction = (options.ValidationMode == ValidationMode.Lenient && ex is HtbException hex && hex.ErrorCode == HtbErrorCode.DeserializationError)
-                    ? HtbDeserializeErrorAction.SkipRecord
-                    : HtbDeserializeErrorAction.Throw;
-
-                var action = options.OnError?.Invoke(context, ex) ?? defaultAction;
-                if (action == HtbDeserializeErrorAction.Throw)
+                if (!ShouldSkipFailedRecord(ex))
                 {
                     throw;
                 }
@@ -146,146 +102,65 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
 
         if (RecordsRead >= options.MaxRowCount && !IsEndOfStream())
         {
-            throw new HtbException(
-                HtbErrorCode.LimitExceeded,
-                $"MaxRowCount limit of {options.MaxRowCount} was exceeded.");
+            throw CreateMaxRowCountException();
         }
 
-        record = default;
+        CurrentRecord = default;
         return false;
     }
 
-    /// <summary>
-    /// Reads the next record asynchronously from the stream.
-    /// </summary>
-    [RequiresUnreferencedCode("Reflection-based HTB deserialization requires dynamic binding which is not Native AOT-safe.")]
-    public ValueTask<bool> ReadNextAsync()
-        => ReadNextAsync(CancellationToken.None);
-
-    /// <summary>
-    /// Reads the next record asynchronously from the stream with cancellation support.
-    /// </summary>
-    /// <param name="cancellationToken">Token used to cancel async I/O and stop reading.</param>
-    [RequiresUnreferencedCode("Reflection-based HTB deserialization requires dynamic binding which is not Native AOT-safe.")]
-    public async ValueTask<bool> ReadNextAsync(CancellationToken cancellationToken)
+    private T ReadRecord()
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        activeCancellationToken = cancellationToken;
-        try
+        ReadMask(nullMask);
+
+        if (bindsWholeRecords)
         {
-            if (!recordHeaderParsed)
+            if (binder!.TryReadRecord(this, nullMask, out T? whole))
             {
-                await ParseRecordHeaderAsync(cancellationToken).ConfigureAwait(false);
+                return whole;
             }
+            bindsWholeRecords = false;
+        }
 
-            while (RecordsRead < options.MaxRowCount)
+        T rec = new();
+        for (int i = 0; i < columnTypes.Length; i++)
+        {
+            bool isNull = (nullMask[i / 8] & (1 << (i % 8))) != 0;
+            if (binder!.IsColumnBound(i))
             {
-                try
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (await IsEndOfStreamAsync(cancellationToken).ConfigureAwait(false))
-                    {
-                        CurrentRecord = default;
-                        return false;
-                    }
-
-                    T rec = new();
-                    int colCount = Schema!.Columns.Count;
-                    int maskLen = (colCount + 7) / 8;
-
-                    byte[] rented = ArrayPool<byte>.Shared.Rent(maskLen);
-                    try
-                    {
-                        var mask = rented.AsMemory(0, maskLen);
-                        await ReadMaskAsync(mask, cancellationToken).ConfigureAwait(false);
-
-                        for (int i = 0; i < colCount; i++)
-                        {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            bool isNull = (rented[i / 8] & (1 << (i % 8))) != 0;
-                            if (isNull)
-                            {
-                                if (binder!.IsColumnBound(i))
-                                {
-                                    await binder!.BindFieldAsync(rec, i, this, true).ConfigureAwait(false);
-                                }
-                                continue;
-                            }
-
-                            if (!binder!.IsColumnBound(i))
-                            {
-                                await SkipColumnValueAsync(Schema.Columns[i].DataType, cancellationToken).ConfigureAwait(false);
-                            }
-                            else
-                            {
-                                await binder!.BindFieldAsync(rec, i, this, false).ConfigureAwait(false);
-                            }
-                        }
-                    }
-                    finally
-                    {
-                        ArrayPool<byte>.Shared.Return(rented);
-                    }
-
-                    IncrementRecordCount();
-
-                    // Enforce SkipRows
-                    if (RecordsRead <= options.SkipRows)
-                    {
-                        continue;
-                    }
-
-                    // Run field validations
-                    ValidateRecord(rec);
-
-                    CurrentRecord = rec;
-                    return true;
-                }
-                catch (Exception ex)
-                {
-                    if (ex is OperationCanceledException)
-                    {
-                        throw;
-                    }
-
-                    if (ex is HtbException htbEx && (htbEx.ErrorCode == HtbErrorCode.CorruptData || htbEx.ErrorCode == HtbErrorCode.LimitExceeded))
-                    {
-                        throw;
-                    }
-
-                    var context = new HtbDeserializeErrorContext
-                    {
-                        RecordIndex = RecordsRead,
-                        TargetType = typeof(T)
-                    };
-
-                    var defaultAction = (options.ValidationMode == ValidationMode.Lenient && ex is HtbException hex && hex.ErrorCode == HtbErrorCode.DeserializationError)
-                        ? HtbDeserializeErrorAction.SkipRecord
-                        : HtbDeserializeErrorAction.Throw;
-
-                    var action = options.OnError?.Invoke(context, ex) ?? defaultAction;
-                    if (action == HtbDeserializeErrorAction.Throw)
-                    {
-                        throw;
-                    }
-                }
+                binder.BindField(rec, i, this, isNull);
             }
-
-            if (RecordsRead >= options.MaxRowCount && !await IsEndOfStreamAsync(cancellationToken).ConfigureAwait(false))
+            else if (!isNull)
             {
-                throw new HtbException(
-                    HtbErrorCode.LimitExceeded,
-                    $"MaxRowCount limit of {options.MaxRowCount} was exceeded.");
+                SkipColumnValue(columnTypes[i]);
             }
+        }
+        return rec;
+    }
 
-            CurrentRecord = default;
+    private bool ShouldSkipFailedRecord(Exception ex)
+    {
+        if (ex is HtbException { ErrorCode: HtbErrorCode.CorruptData or HtbErrorCode.LimitExceeded })
+        {
             return false;
         }
-        finally
+
+        var context = new HtbDeserializeErrorContext
         {
-            activeCancellationToken = default;
-        }
+            RecordIndex = RecordsRead,
+            TargetType = typeof(T)
+        };
+
+        var defaultAction = (options.ValidationMode == ValidationMode.Lenient && ex is HtbException { ErrorCode: HtbErrorCode.DeserializationError })
+            ? HtbDeserializeErrorAction.SkipRecord
+            : HtbDeserializeErrorAction.Throw;
+
+        var action = options.OnError?.Invoke(context, ex) ?? defaultAction;
+        return action != HtbDeserializeErrorAction.Throw;
     }
+
+    private HtbException CreateMaxRowCountException()
+        => new(HtbErrorCode.LimitExceeded, $"MaxRowCount limit of {options.MaxRowCount} was exceeded.");
 
     [RequiresUnreferencedCode("Reflection schema extraction is not safe for Native AOT.")]
     private void ParseRecordHeader()
@@ -294,9 +169,7 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
         var registeredBinder = HtbRecordBinderFactory.TryGetBinder<T>(fileSchema);
         if (registeredBinder != null)
         {
-            schema = fileSchema;
-            binder = registeredBinder;
-            recordHeaderParsed = true;
+            UseBinder(fileSchema, registeredBinder);
             return;
         }
 
@@ -322,9 +195,8 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
             }
         }
 
-        schema = new HtbSchema(finalColumns);
-        binder = HtbRecordBinderFactory.GetBinder<T>(schema);
-        recordHeaderParsed = true;
+        var boundSchema = new HtbSchema(finalColumns);
+        UseBinder(boundSchema, HtbRecordBinderFactory.GetBinder<T>(boundSchema));
     }
 
     [RequiresUnreferencedCode("Reflection schema extraction is not safe for Native AOT.")]
@@ -334,9 +206,7 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
         var registeredBinder = HtbRecordBinderFactory.TryGetBinder<T>(fileSchema);
         if (registeredBinder != null)
         {
-            schema = fileSchema;
-            binder = registeredBinder;
-            recordHeaderParsed = true;
+            UseBinder(fileSchema, registeredBinder);
             return;
         }
 
@@ -362,8 +232,21 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
             }
         }
 
-        schema = new HtbSchema(finalColumns);
-        binder = HtbRecordBinderFactory.GetBinder<T>(schema);
+        var boundSchema = new HtbSchema(finalColumns);
+        UseBinder(boundSchema, HtbRecordBinderFactory.GetBinder<T>(boundSchema));
+    }
+
+    private void UseBinder(HtbSchema boundSchema, IHtbBinder<T> recordBinder)
+    {
+        schema = boundSchema;
+        binder = recordBinder;
+        reflectionBinder = recordBinder as HtbRecordBinder<T>;
+        reflectionBinder?.PrepareReading();
+        var columns = boundSchema.Columns;
+        columnTypes = new HtbDataType[columns.Count];
+        for (int i = 0; i < columnTypes.Length; i++)
+            columnTypes[i] = columns[i].DataType;
+        nullMask = new byte[(columnTypes.Length + 7) / 8];
         recordHeaderParsed = true;
     }
 
@@ -442,84 +325,9 @@ public sealed class HtbRecordReader<T> : HtbStreamReader where T : new()
     [RequiresUnreferencedCode("Validation using attributes requires reflection.")]
     private void ValidateRecord(T record)
     {
-        if (binder is HtbRecordBinder<T> refBinder)
-        {
-            int colCount = Schema!.Columns.Count;
-            for (int i = 0; i < colCount; i++)
-            {
-                var col = Schema.Columns[i];
-                if (col.Property == null)
-                    continue;
-
-                var validate = col.Property.GetCustomAttribute<ValidateAttribute>();
-                if (validate == null)
-                    continue;
-
-                object? val = refBinder.GetValue(record, i);
-
-                // 1. NotNull validation
-                if (validate.NotNull && val == null)
-                {
-                    throw new HtbException(HtbErrorCode.DeserializationError, $"Property '{col.Property.Name}' violated validation constraint: value cannot be null.");
-                }
-
-                if (val != null)
-                {
-                    // 2. NotEmpty validation
-                    if (validate.NotEmpty && val is string s && string.IsNullOrWhiteSpace(s))
-                    {
-                        throw new HtbException(HtbErrorCode.DeserializationError, $"Property '{col.Property.Name}' violated validation constraint: value cannot be empty.");
-                    }
-
-                    // 3. MinLength validation
-                    if (validate.MinLength > 0 && val is string sMin && sMin.Length < validate.MinLength)
-                    {
-                        throw new HtbException(HtbErrorCode.DeserializationError, string.Create(CultureInfo.InvariantCulture, $"Property '{col.Property.Name}' violated validation constraint: length must be at least {validate.MinLength}."));
-                    }
-
-                    // 4. MaxLength validation
-                    if (validate.MaxLength > 0 && val is string sMax && sMax.Length > validate.MaxLength)
-                    {
-                        throw new HtbException(HtbErrorCode.DeserializationError, string.Create(CultureInfo.InvariantCulture, $"Property '{col.Property.Name}' violated validation constraint: length cannot exceed {validate.MaxLength}."));
-                    }
-
-                    // 5 & 6. RangeMin / RangeMax validation
-                    // A value that is not a number (e.g. an empty or non-numeric string) is not range-checked,
-                    // as in the CSV, Fixed-Width and write-side validation runners.
-                    var rangeCheck = new NumericRangeCheck(
-                        double.IsNaN(validate.RangeMin) ? null : validate.RangeMin,
-                        double.IsNaN(validate.RangeMax) ? null : validate.RangeMax);
-                    if (rangeCheck.HasRange &&
-                        rangeCheck.TryEvaluate(val, CultureInfo.InvariantCulture, out bool belowMin, out bool aboveMax, out string formattedValue))
-                    {
-                        if (belowMin)
-                        {
-                            throw new HtbException(HtbErrorCode.DeserializationError, string.Create(CultureInfo.InvariantCulture, $"Property '{col.Property.Name}' violated validation constraint: value {formattedValue} must be at least {validate.RangeMin}."));
-                        }
-
-                        if (aboveMax)
-                        {
-                            throw new HtbException(HtbErrorCode.DeserializationError, string.Create(CultureInfo.InvariantCulture, $"Property '{col.Property.Name}' violated validation constraint: value {formattedValue} cannot exceed {validate.RangeMax}."));
-                        }
-                    }
-
-                    // 7. Pattern validation
-                    if (!string.IsNullOrEmpty(validate.Pattern) && val is string sPat)
-                    {
-                        var regex = validate.PatternTimeoutMs > 0
-                            ? new Regex(validate.Pattern, RegexOptions.None, TimeSpan.FromMilliseconds(validate.PatternTimeoutMs))
-                            : new Regex(validate.Pattern);
-
-                        if (!regex.IsMatch(sPat))
-                        {
-                            throw new HtbException(HtbErrorCode.DeserializationError, $"Property '{col.Property.Name}' violated validation constraint: value must match pattern '{validate.Pattern}'.");
-                        }
-                    }
-                }
-            }
-            return;
-        }
-
-        binder!.ValidateRecord(record);
+        if (reflectionBinder is null)
+            binder!.ValidateRecord(record);
+        else if (reflectionBinder.HasValidation)
+            ValidateWithAttributes(record, reflectionBinder);
     }
 }

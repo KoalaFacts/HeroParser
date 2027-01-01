@@ -54,7 +54,7 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
         this.stream = stream ?? throw new ArgumentNullException(nameof(stream));
         this.options = options ?? HtbReadOptions.Default;
         this.leaveOpen = leaveOpen;
-        buffer = ArrayPool<byte>.Shared.Rent(16 * 1024); // 16 KB internal read buffer
+        buffer = ArrayPool<byte>.Shared.Rent(64 * 1024); // Fewer records cross its end than with 16 KB
     }
 
     /// <summary>
@@ -216,14 +216,18 @@ public partial class HtbStreamReader : IDisposable, IAsyncDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public bool IsEndOfStream()
     {
-        if (bufferPos < bufferLen) return false;
+        return bufferPos >= bufferLen && !FillEmptyBuffer();
+    }
+
+    // Not a part of IsEndOfStream, which runs for every record and has to stay small enough to be inlined.
+    private bool FillEmptyBuffer()
+    {
         // Empty the buffer first: when the stream throws, its old bytes must not be read again.
         bufferPos = bufferLen = 0;
         int read = stream.Read(buffer, 0, buffer.Length);
         bufferLen = read;
-        if (bufferLen <= 0) return true;
-        bytesReadTotal += bufferLen;
-        return false;
+        bytesReadTotal += read;
+        return read > 0;
     }
 
     /// <summary>

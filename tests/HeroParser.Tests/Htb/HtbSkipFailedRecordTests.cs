@@ -13,7 +13,9 @@ namespace HeroParser.Tests.Htb;
 [Trait(TestCategories.CATEGORY, TestCategories.UNIT)]
 public class HtbSkipFailedRecordTests
 {
-    private const int COUNT = 700;
+    // The smallest record here takes 37 bytes, so every file is larger than the buffer.
+    private const int COUNT = 2_000;
+    private const int READ_BUFFER_BYTES = 64 * 1024;
     private const long MARKER = 0x1122334455667788;
 
     [Theory]
@@ -21,29 +23,20 @@ public class HtbSkipFailedRecordTests
     [InlineData(100)]
     public async Task InvalidValueInTheMiddle_SkipsOnlyThatRecord(int bytesPerRead)
     {
-        for (int bad = 0; bad < COUNT; bad += bytesPerRead > COUNT ? 1 : 97)
-        {
-            await SkipsOnlyAsync(bad, bytesPerRead, i => new SkipRow { Id = i, Text = Text(i), When = When(i, bad), ZTail = i, ZText = Text(i + 1) });
-            await SkipsOnlyAsync(bad, bytesPerRead, i => new SkipPlainRow { Id = i, Text = Text(i), When = When(i, bad), ZTail = i, ZText = Text(i + 1) });
-            await SkipsOnlyAsync(bad, bytesPerRead, i => new SkipFixedRow { Id = i, When = When(i, bad), ZTail = i, ZValue = i });
-        }
+        await SkipsAnywhereAsync(bytesPerRead, (i, bad) => new SkipRow { Id = i, Text = Text(i), When = When(i, bad), ZTail = i, ZText = Text(i + 1) });
+        await SkipsAnywhereAsync(bytesPerRead, (i, bad) => new SkipPlainRow { Id = i, Text = Text(i), When = When(i, bad), ZTail = i, ZText = Text(i + 1) });
+        await SkipsAnywhereAsync(bytesPerRead, (i, bad) => new SkipFixedRow { Id = i, When = When(i, bad), ZTail = i, ZValue = i });
     }
 
     [Theory]
     [InlineData(1 << 20)]
     [InlineData(100)]
-    public async Task Structs_KeepTheirValuesAtTheBufferEnd(int bytesPerRead)
-    {
-        for (int bad = 0; bad < COUNT; bad += 97)
-            await SkipsOnlyAsync(bad, bytesPerRead, i => new SkipStructRow { Id = i, Text = Text(i), When = When(i, bad), ZTail = i });
-    }
+    public Task Structs_KeepTheirValuesAtTheBufferEnd(int bytesPerRead)
+        => SkipsAnywhereAsync(bytesPerRead, (i, bad) => new SkipStructRow { Id = i, Text = Text(i), When = When(i, bad), ZTail = i });
 
     [Fact]
-    public async Task ThrowingSetter_SkipsOnlyThatRecord()
-    {
-        for (int bad = 0; bad < COUNT; bad += 13)
-            await SkipsOnlyAsync(bad, 1 << 20, i => new SkipSetterRow { Id = i, Level = i == bad ? -5 : i, Text = Text(i), ZTail = i });
-    }
+    public Task ThrowingSetter_SkipsOnlyThatRecord()
+        => SkipsAnywhereAsync(1 << 20, (i, bad) => new SkipSetterRow { Id = i, Level = i == bad ? -5 : i, Text = Text(i), ZTail = i });
 
     [Fact]
     public async Task RecordLargerThanTheBuffer_IsSkippedToItsEnd()
@@ -102,8 +95,21 @@ public class HtbSkipFailedRecordTests
 
     private static DateTime When(int i, int bad) => new(i == bad ? MARKER : 1000 + i);
 
-    private static Task SkipsOnlyAsync<T>(int bad, int bytesPerRead, Func<int, T> create) where T : new()
-        => SkipsOnlyAsync(bad, bytesPerRead, COUNT, create);
+    /// <summary>Fails a record here and there, and each of those around the end of the first full buffer.</summary>
+    private static async Task SkipsAnywhereAsync<T>(int bytesPerRead, Func<int, int, T> create) where T : new()
+    {
+        int beforeEdge = 0;
+        int size = 0;
+        while (size < READ_BUFFER_BYTES)
+        {
+            beforeEdge += 10;
+            size = HtbApi.WriteToBytes(Enumerable.Range(0, beforeEdge).Select(i => create(i, -1))).Length;
+        }
+
+        Assert.InRange(beforeEdge, 30, COUNT - 10);
+        foreach (int bad in Enumerable.Range(0, COUNT).Where(i => i % 97 == 0 || Math.Abs(i - beforeEdge) < 15))
+            await SkipsOnlyAsync(bad, bytesPerRead, COUNT, i => create(i, bad));
+    }
 
     private static async Task SkipsOnlyAsync<T>(int bad, int bytesPerRead, int count, Func<int, T> create) where T : new()
     {

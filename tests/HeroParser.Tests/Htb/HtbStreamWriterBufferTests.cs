@@ -8,7 +8,7 @@ using Xunit;
 namespace HeroParser.Tests.Htb;
 
 /// <summary>
-/// Covers the HTB writer's paths for values larger than its 16 KB write buffer.
+/// Covers the HTB paths for values larger than the write buffer of 16 KB or the read buffer of 64 KB.
 ///
 /// Strings, column names and float arrays are all length-prefixed and copied into that
 /// buffer; when one does not fit, the writer flushes and streams the value through a
@@ -46,7 +46,7 @@ public class HtbStreamWriterBufferTests
     [Fact]
     public async Task StringLongerThanTheBuffer_SurvivesTheRoundTrip()
     {
-        string text = new('x', BUFFER_SIZE * 3);
+        string text = new('x', BUFFER_SIZE * 5);
         var read = await RoundTripAsync([new BigRow { Id = 1, Text = text }]);
 
         var row = Assert.Single(read);
@@ -78,7 +78,7 @@ public class HtbStreamWriterBufferTests
     [Fact]
     public async Task FloatArrayLargerThanTheBuffer_SurvivesTheRoundTrip()
     {
-        float[] values = [.. Enumerable.Range(0, BUFFER_SIZE).Select(i => i * 0.5f)];
+        float[] values = [.. Enumerable.Range(0, BUFFER_SIZE * 2).Select(i => i * 0.5f)];
         var read = await RoundTripAsync([new BigRow { Id = 4, Values = values }]);
 
         var row = Assert.Single(read);

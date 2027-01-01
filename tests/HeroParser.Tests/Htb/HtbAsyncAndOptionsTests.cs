@@ -687,7 +687,7 @@ public class HtbAsyncAndOptionsTests : IDisposable
         using var outMs = new MemoryStream();
         HtbApi.Write<LargeTailRow>().ToStream(
             outMs,
-            [new LargeTailRow { Id = 42, LargeTail = new string('x', 20_000) }],
+            [new LargeTailRow { Id = 42, LargeTail = new string('x', 100_000) }],
             leaveOpen: true);
 
         byte[] fullBytes = outMs.ToArray();

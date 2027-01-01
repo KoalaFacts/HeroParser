@@ -8,9 +8,7 @@ namespace HeroParser.Htbs.Writing;
 /// </summary>
 internal sealed class PooledOutputStream : Stream
 {
-    private const int BLOCK_BYTES = 1024 * 1024;
-
-    private readonly List<byte[]> blocks = [];
+    private readonly List<ArraySegment<byte>> blocks = [];
     private long length;
 
     public override bool CanRead => false;
@@ -26,20 +24,25 @@ internal sealed class PooledOutputStream : Stream
 
     public override void Write(ReadOnlySpan<byte> source)
     {
-        if (length + source.Length > Array.MaxLength)
+        if (source.IsEmpty)
+            return;
+
+        byte[] block = ArrayPool<byte>.Shared.Rent(source.Length);
+        source.CopyTo(block);
+        Append(block, source.Length);
+    }
+
+    /// <summary>
+    /// Adds the first <paramref name="count"/> bytes of an array from the shared pool without copying them. The array
+    /// belongs to this stream from then on.
+    /// </summary>
+    public void Append(byte[] pooled, int count)
+    {
+        if (length + count > Array.MaxLength)
             throw new IOException("The output is too large for an array.");
 
-        while (!source.IsEmpty)
-        {
-            int used = (int)(length % BLOCK_BYTES);
-            if (used == 0)
-                blocks.Add(ArrayPool<byte>.Shared.Rent(BLOCK_BYTES));
-
-            int count = Math.Min(source.Length, BLOCK_BYTES - used);
-            source[..count].CopyTo(blocks[^1].AsSpan(used));
-            source = source[count..];
-            length += count;
-        }
+        blocks.Add(new ArraySegment<byte>(pooled, 0, count));
+        length += count;
     }
 
     public override void Write(byte[] source, int offset, int count) => Write(source.AsSpan(offset, count));
@@ -64,13 +67,14 @@ internal sealed class PooledOutputStream : Stream
     public byte[] ToArray(ReadOnlySpan<byte> last)
     {
         byte[] output = GC.AllocateUninitializedArray<byte>(checked((int)(length + last.Length)));
-        for (int i = 0; i < blocks.Count; i++)
+        int position = 0;
+        foreach (var block in blocks)
         {
-            int start = i * BLOCK_BYTES;
-            blocks[i].AsSpan(0, (int)Math.Min(BLOCK_BYTES, length - start)).CopyTo(output.AsSpan(start));
+            block.AsSpan().CopyTo(output.AsSpan(position));
+            position += block.Count;
         }
 
-        last.CopyTo(output.AsSpan((int)length));
+        last.CopyTo(output.AsSpan(position));
         return output;
     }
 
@@ -82,8 +86,8 @@ internal sealed class PooledOutputStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        foreach (byte[] block in blocks)
-            ArrayPool<byte>.Shared.Return(block);
+        foreach (var block in blocks)
+            ArrayPool<byte>.Shared.Return(block.Array!);
         blocks.Clear();
         length = 0;
         base.Dispose(disposing);

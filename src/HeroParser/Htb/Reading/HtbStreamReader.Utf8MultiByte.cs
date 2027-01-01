@@ -1,8 +1,10 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Text;
+using System.Text.Unicode;
 
 namespace HeroParser.Htbs.Reading;
 
@@ -24,9 +26,18 @@ public partial class HtbStreamReader
 
         multiByteDecodingFailed = false;
         string text = string.Create(count, (reader: this, source, start, length), static (chars, state) =>
-            state.reader.multiByteDecodingFailed = !TryDecodeMultiByte(state.source.AsSpan(state.start, state.length), chars));
+        {
+            var utf8 = state.source.AsSpan(state.start, state.length);
+            state.reader.multiByteDecodingFailed = !(IsMostlyAscii(utf8.Length, chars.Length)
+                ? Utf8.ToUtf16(utf8, chars, out int read, out int written, replaceInvalidSequences: false) == OperationStatus.Done
+                    && read == utf8.Length && written == chars.Length
+                : TryDecodeMultiByte(utf8, chars));
+        });
         return multiByteDecodingFailed ? Encoding.UTF8.GetString(bytes) : text;
     }
+
+    /// <summary>Whether the decoder of the framework, which is fastest at long ASCII runs, suits the text better.</summary>
+    private static bool IsMostlyAscii(int bytes, int characters) => characters >= 64 && bytes - characters <= bytes / 8;
 
     /// <summary>
     /// Counts the bytes that start a character. Returns <see langword="false"/> when one starts a character of four bytes.
@@ -34,7 +45,19 @@ public partial class HtbStreamReader
     private static bool TryCountCharacters(ReadOnlySpan<byte> bytes, out int count)
     {
         count = 0;
-        var fourByteStarts = Vector128<byte>.Zero;
+        var fourByteStartsOfPairs = Vector256<byte>.Zero;
+        ref byte first = ref MemoryMarshal.GetReference(bytes);
+        int position = 0;
+        for (; position <= bytes.Length - 32; position += 32)
+        {
+            var pair = Vector256.LoadUnsafe(ref first, (nuint)position);
+            uint continuations = Vector256.LessThan(pair.AsSByte(), Vector256.Create((sbyte)-64)).ExtractMostSignificantBits();
+            count += 32 - BitOperations.PopCount(continuations);
+            fourByteStartsOfPairs |= Vector256.GreaterThanOrEqual(pair, Vector256.Create((byte)0xF0));
+        }
+
+        bytes = bytes[position..];
+        var fourByteStarts = fourByteStartsOfPairs.GetLower() | fourByteStartsOfPairs.GetUpper();
         while (!bytes.IsEmpty)
         {
             // Zeros after the end are not continuation bytes, so they don't change the count.
@@ -82,7 +105,19 @@ public partial class HtbStreamReader
             if (chars.IsEmpty)
                 return false;
 
-            if (bytes[0] < 0x80 && bytes.Length >= 8 && chars.Length >= 8)
+            byte first = bytes[0];
+            if (first < 0x80 && bytes.Length >= 16 && chars.Length >= 16)
+            {
+                // Widens 16 bytes; the next step overwrites what follows the ASCII run.
+                var block = Vector128.Create(bytes);
+                Vector256.WidenLower(block.ToVector256Unsafe()).CopyTo(MemoryMarshal.Cast<char, ushort>(chars));
+                int run = BitOperations.TrailingZeroCount(block.ExtractMostSignificantBits() | 0x10000);
+                bytes = bytes[run..];
+                chars = chars[run..];
+                continue;
+            }
+
+            if (first < 0x80 && bytes.Length >= 8 && chars.Length >= 8)
             {
                 // Widens 8 bytes; the next step overwrites what follows the ASCII run.
                 ulong block = MemoryMarshal.Read<ulong>(bytes);
@@ -93,7 +128,7 @@ public partial class HtbStreamReader
                 continue;
             }
 
-            if (bytes.Length >= 16 && chars.Length >= 4 && TryDecodeFourOfThreeBytes(Vector128.Create(bytes), chars))
+            if (first >= 0xE0 && bytes.Length >= 16 && chars.Length >= 4 && TryDecodeFourOfThreeBytes(Vector128.Create(bytes), chars))
             {
                 bytes = bytes[12..];
                 chars = chars[4..];

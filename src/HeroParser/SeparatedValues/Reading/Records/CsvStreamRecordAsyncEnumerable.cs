@@ -36,6 +36,9 @@ internal sealed class CsvStreamRecordAsyncEnumerable<T>(
         private IProgress<CsvProgress>? progress;
         private int progressInterval;
         private int recordCount;
+        private bool bindsPlainFields;  // the header is resolved, and the binder can take fields without a row object
+        private bool rowTaken;          // the current row of the reader is still to be bound
+        private Exception? failure;     // thrown while a plain row was read, still to be reported
         private int state;
 
         public Enumerator(
@@ -62,6 +65,60 @@ internal sealed class CsvStreamRecordAsyncEnumerable<T>(
         public T Current { get; private set; } = default!;
 
         public ValueTask<bool> MoveNextAsync()
+        {
+            if (bindsPlainFields && state == STATE_IDLE)
+            {
+                // Not an atomic step, which would cost more than reading a short row does. A call made while another one
+                // is pending is still refused; only calls from two threads at the same instant could miss each other.
+                state = STATE_ACTIVE;
+                if (TryMoveNextPlain(reader!))
+                {
+                    Volatile.Write(ref state, STATE_IDLE);
+                    return new ValueTask<bool>(true);
+                }
+
+                Volatile.Write(ref state, STATE_IDLE);
+            }
+
+            return MoveNextInScope();
+        }
+
+        /// <summary>
+        /// Takes a scanned row whose fields the binder can use as they are. Otherwise <see cref="MoveNextCore"/> continues,
+        /// with the row in <see cref="rowTaken"/> or the exception in <see cref="failure"/> if there is one.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool TryMoveNextPlain(CsvAsyncStreamReader source)
+        {
+            ExecutionContext? context = ExecutionContext.Capture();
+            bool bound = false;
+            try
+            {
+                if (source.TryMoveNextScanned(cancellationToken))
+                {
+                    rowTaken = true;
+                    if (source.TryGetPlainFields(out CsvPlainFields fields, out int columnCount, out int quote) &&
+                        binder!.TryBindPlainFields(fields, columnCount, quote, out T record))
+                    {
+                        rowTaken = false;
+                        recordCount++;
+                        Current = record;
+                        bound = true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+
+            // Setters are user code, and what they change in the context must not reach the caller.
+            if (context is not null && ExecutionContext.Capture() != context)
+                ExecutionContext.Restore(context);
+            return bound;
+        }
+
+        private ValueTask<bool> MoveNextInScope()
         {
             var scope = new MoveNextScope(this);
             var builder = AsyncValueTaskMethodBuilder<bool>.Create();
@@ -95,22 +152,36 @@ internal sealed class CsvStreamRecordAsyncEnumerable<T>(
 
             try
             {
+                if (failure is { } plainFailure)
+                {
+                    failure = null;
+                    return FailAsync(plainFailure);
+                }
+
                 CsvAsyncStreamReader source = reader ?? Open();
                 while (true)
                 {
-                    ValueTask<bool> moveNext = source.MoveNextAsync(cancellationToken);
-                    if (!moveNext.IsCompletedSuccessfully)
+                    // state keeps calls from overlapping, so rows that are already scanned need no further check for it.
+                    if (rowTaken)
                     {
-                        return AwaitMoveNextAsync(source, moveNext);
+                        rowTaken = false;
+                    }
+                    else if (!source.TryMoveNextScanned(cancellationToken))
+                    {
+                        ValueTask<bool> moveNext = source.MoveNextAsync(cancellationToken);
+                        if (!moveNext.IsCompletedSuccessfully)
+                        {
+                            return AwaitMoveNextAsync(source, moveNext);
+                        }
+
+                        if (!moveNext.Result)
+                        {
+                            ReportFinalProgress();
+                            return FinishAsync();
+                        }
                     }
 
-                    if (!moveNext.Result)
-                    {
-                        ReportFinalProgress();
-                        return FinishAsync();
-                    }
-
-                    if (TryBind(source.Current))
+                    if (TryBind(source))
                     {
                         Volatile.Write(ref state, STATE_IDLE);
                         return new ValueTask<bool>(true);
@@ -129,6 +200,7 @@ internal sealed class CsvStreamRecordAsyncEnumerable<T>(
             reader = opened;
             binder = CsvRecordBinderFactory.GetByteBinder<T>(options);
             progress = options.Progress;
+            bindsPlainFields = !binder.NeedsHeaderResolution && binder.BindsPlainFields && progress is null;
             progressInterval = options.ProgressIntervalRows > 0 ? options.ProgressIntervalRows : DEFAULT_PROGRESS_INTERVAL;
             return opened;
         }
@@ -139,7 +211,7 @@ internal sealed class CsvStreamRecordAsyncEnumerable<T>(
             {
                 while (await moveNext.ConfigureAwait(false))
                 {
-                    if (TryBind(source.Current))
+                    if (TryBind(source))
                     {
                         Volatile.Write(ref state, STATE_IDLE);
                         return true;
@@ -159,16 +231,9 @@ internal sealed class CsvStreamRecordAsyncEnumerable<T>(
             return await FinishAsync().ConfigureAwait(false);
         }
 
-        private bool TryBind(CsvRow<byte> row)
+        private bool TryBind(CsvAsyncStreamReader source)
         {
-            ICsvSourceBinder<byte, T> activeBinder = binder!;
-            if (activeBinder.NeedsHeaderResolution)
-            {
-                activeBinder.BindHeader(row, row.LineNumber);
-                return false;
-            }
-
-            if (!activeBinder.TryBind(row.ForBinding(), row.LineNumber, out T record, errors: null))
+            if (!TryBindRow(source.Current, out T? record))
             {
                 return false;
             }
@@ -179,8 +244,22 @@ internal sealed class CsvStreamRecordAsyncEnumerable<T>(
                 Csv.ReportProgress(progress, recordCount);
             }
 
-            Current = record;
+            Current = record!;
             return true;
+        }
+
+        private bool TryBindRow(CsvRow<byte> row, out T? record)
+        {
+            ICsvSourceBinder<byte, T> activeBinder = binder!;
+            if (activeBinder.NeedsHeaderResolution)
+            {
+                activeBinder.BindHeader(row, row.LineNumber);
+                bindsPlainFields = activeBinder.BindsPlainFields && progress is null;
+                record = default;
+                return false;
+            }
+
+            return activeBinder.TryBind(row.ForBinding(), row.LineNumber, out record, errors: null);
         }
 
         private void ReportFinalProgress()

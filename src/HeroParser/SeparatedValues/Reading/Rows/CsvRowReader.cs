@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Shared;
 
@@ -36,6 +37,8 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
     private int rowCount; // rows before the current batch, or all rows so far on the per-row path
     private int batchRow = -1; // current row's index in the batch; -1 when Current's own field holds the row
     private int batchRowCount;
+    private int firstPlainRow = int.MaxValue; // the first row of the batch that plainRows can give; the later ones can be given too
+    private CsvPlainRows plainRows;
     private bool rowsOverLimit; // the batch holds more rows than MaxRowCount allows
     private int sourceLineNumber; // Track source line number (1-based), only when TrackSourceLineNumbers enabled
 
@@ -105,6 +108,35 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
         private set;
     }
 
+    /// <summary>
+    /// <see cref="Current"/> prepared with <see cref="CsvRow{T}.ForBinding"/>, built once: copying a row right after
+    /// writing its small fields makes the processor wait for those writes.
+    /// </summary>
+    internal readonly CsvRow<T> CurrentForBinding
+    {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => batchRow >= 0
+            ? cursor!.CreateRowAt(data, batchRow, rowCount + batchRow + 1, forBinding: true)
+            : Current.ForBinding();
+    }
+
+    /// <summary>Gets the fields of the current row when they need no trimming, and the quote character when they can hold it.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal readonly bool TryGetPlainFields(out CsvPlainFields fields, out int columnCount, out int quote)
+    {
+        if (batchRow >= firstPlainRow && !cursor!.IsDisposed)
+        {
+            fields = plainRows.GetFields(batchRow, out columnCount);
+            quote = plainRows.Quote;
+            return true;
+        }
+
+        fields = default;
+        columnCount = 0;
+        quote = -1;
+        return false;
+    }
+
     internal readonly int RemainingInputLength => data.Length - position;
 
     /// <summary>Returns this instance so it can be consumed by <c>foreach</c>.</summary>
@@ -142,6 +174,7 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
         rowCount += batchRowCount;
         batchRow = -1;
         batchRowCount = 0;
+        firstPlainRow = int.MaxValue;
         while (true)
         {
             switch (cursor.Advance(data, ref position, data.Length, endOfStream: true, ref sourceLineNumber))
@@ -164,6 +197,8 @@ public ref struct CsvRowReader<T> where T : unmanaged, IEquatable<T>
                     rowsOverLimit = rows > allowed;
                     batchRowCount = Math.Min(rows, allowed);
                     batchRow = 0;
+                    if (typeof(T) == typeof(byte))
+                        plainRows = cursor.GetPlainRows(ref Unsafe.As<T, byte>(ref MemoryMarshal.GetReference(data)), rows, out firstPlainRow);
                     return true;
 
                 case CsvBatchStep.EndOfInput:

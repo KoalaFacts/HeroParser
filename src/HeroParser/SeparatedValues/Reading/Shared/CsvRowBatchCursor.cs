@@ -1,5 +1,8 @@
 using System.Buffers;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using HeroParser.Internal;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.SeparatedValues.Reading.Rows;
 
@@ -64,6 +67,7 @@ internal sealed class CsvRowBatchCursor : IDisposable
     private int rowCount;
     private int index;
     private bool plainRows;         // no row of the batch holds a quote character
+    private ulong rowFlags;         // the same and the trim setting, as rows store them
     private bool pendingPerRow;     // a flagged row follows the batch and must be parsed per-row once it drains
 
     private CsvRowBatchCursor(CsvReadOptions options, int endsCapacity)
@@ -187,6 +191,7 @@ internal sealed class CsvRowBatchCursor : IDisposable
 
         // Scan-ahead excludes escape characters, so without quotes every field is its own value.
         plainRows = !sawQuote;
+        rowFlags = (plainRows ? CsvRow<T>.IS_PLAIN : 0) | (options.TrimFields ? CsvRow<T>.TRIM_FIELDS : 0);
         index = 0;
         rowFlagged = errorRowStart >= 0;
         return rowCount;
@@ -243,32 +248,85 @@ internal sealed class CsvRowBatchCursor : IDisposable
 
     /// <summary>
     /// Builds row <paramref name="r"/> of a batch taken with <see cref="TakeAll"/>. <paramref name="buffer"/>
-    /// must be the buffer that was passed to <see cref="Advance{T}"/>.
+    /// must be the buffer that was passed to <see cref="Advance{T}"/>. <paramref name="forBinding"/> prepares
+    /// the row as <see cref="CsvRow{T}.ForBinding"/> does.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal CsvRow<T> CreateRowAt<T>(ReadOnlySpan<T> buffer, int r, int rowNumber)
+    internal CsvRow<T> CreateRowAt<T>(ReadOnlySpan<T> buffer, int r, int rowNumber, bool forBinding = false)
         where T : unmanaged, IEquatable<T>
     {
         int[]? e = ends;
         if (e is null)
             ThrowDisposed();
 
-        int[] starts = rowStarts!;
-        int endsStart = starts[r];
-        int endsLength = starts[r + 1] - endsStart;
-        var rowEnds = e.AsSpan(endsStart, endsLength);
-        int rowStart = rowEnds[0] + 1;
-        return new CsvRow<T>(
-            buffer.Slice(WindowBase + rowStart, rowEnds[^1] - rowStart),
-            rowEnds,
-            endsLength - 1,
-            rowNumber,
-            trackLineNumbers ? sourceLines![r] : rowNumber,
-            options.TrimFields,
-            baseOffset: rowStart,
-            parserOptions: options,
-            isPlain: plainRows);
+        Debug.Assert((uint)r < (uint)rowCount);
+        // The scanner wrote these entries for this batch, so nothing here is checked again for every row.
+        ref int starts = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(rowStarts!), (nint)(uint)r);
+        int endsStart = starts;
+        int columnCount = Unsafe.Add(ref starts, 1) - endsStart - 1;
+        ref int rowEnds = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(e), (nint)(uint)endsStart);
+        int rowStart = rowEnds + 1;
+        int length = Unsafe.Add(ref rowEnds, (nint)(uint)columnCount) - rowStart;
+        Debug.Assert(length >= 0 && WindowBase + rowStart + length <= buffer.Length);
+        ref T line = ref Unsafe.Add(ref MemoryMarshal.GetReference(buffer), (nint)(uint)(WindowBase + rowStart));
+
+        ulong flags = rowFlags;
+        if (forBinding && (flags & CsvRow<T>.IS_PLAIN) == 0 && CsvRow<T>.IsPlainLine(MemoryMarshal.CreateReadOnlySpan(ref line, length), options))
+            flags |= CsvRow<T>.IS_PLAIN;
+
+        return new CsvRow<T>(ref line, length, ref rowEnds, columnCount, rowNumber,
+            trackLineNumbers ? sourceLines![r] : rowNumber, rowStart, options, flags);
     }
+
+    /// <summary>
+    /// The rows of a batch taken with <see cref="TakeAll"/> as plain fields. <paramref name="buffer"/> is the start of the
+    /// UTF-8 buffer passed to <see cref="Advance{T}"/>. Rows before <paramref name="first"/> can't be read that way: they
+    /// are too near the start of the buffer, or the batch needs trimming.
+    /// </summary>
+    internal CsvPlainRows GetPlainRows(ref byte buffer, int count, out int first)
+    {
+        first = int.MaxValue;
+        // Text that can be part of a number or a date must not be a quote as well.
+        if (options.TrimFields || !(plainRows || options.Quote is '"' or '\''))
+            return default;
+
+        int[] rows = rowStarts!;
+        int[] rowEnds = ends!;
+        for (int r = 0; r < count; r++)
+        {
+            if (WindowBase + rowEnds[rows[r]] + 1 < PlainDigits.LOOK_BEHIND)
+                continue;
+            first = r;
+            break;
+        }
+
+        return new CsvPlainRows(
+            ref Unsafe.Add(ref buffer, WindowBase), ref MemoryMarshal.GetArrayDataReference(rows),
+            ref MemoryMarshal.GetArrayDataReference(rowEnds), plainRows ? -1 : options.Quote);
+    }
+
+    /// <summary>
+    /// The fields of one row taken from the current batch, under the conditions of <see cref="GetPlainRows"/>.
+    /// <paramref name="buffer"/> must be the buffer that was passed to <see cref="Advance{T}"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryGetPlainFields(byte[] buffer, int rowStart, int endsStart, out CsvPlainFields fields, out int quote)
+    {
+        quote = plainRows ? -1 : options.Quote;
+        if (WindowBase + rowStart < PlainDigits.LOOK_BEHIND || options.TrimFields || quote is not (-1 or '"' or '\''))
+        {
+            fields = default;
+            return false;
+        }
+
+        fields = new CsvPlainFields(
+            ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(buffer), WindowBase),
+            ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(ends!), (nint)(uint)endsStart));
+        return true;
+    }
+
+    /// <summary>Whether the arrays went back to the pool.</summary>
+    internal bool IsDisposed => ends is null;
 
     /// <summary>Returns the pooled arrays; safe to call more than once.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]

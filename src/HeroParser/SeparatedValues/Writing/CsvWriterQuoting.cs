@@ -1,25 +1,31 @@
-using HeroParser.SeparatedValues.Reading.Shared;
-using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.Arm;
 using System.Runtime.Intrinsics.X86;
 
 namespace HeroParser.SeparatedValues.Writing;
 
-internal readonly struct CsvWriterQuoting(
+internal readonly partial struct CsvWriterQuoting(
     char delimiter,
     char quote,
     IReadOnlySet<char>? additionalDangerousChars = null)
 {
+    // Holds each special character at the place of its low four bits. The other places hold a value that the lookup of a
+    // character can't give back. The table is all zero when two special characters would need the same place.
+    private readonly Vector128<byte> specialTable = CreateSpecialTable(delimiter, quote);
+
     /// <summary>Checks that a value needs neither quotes nor injection protection under any setting.</summary>
     internal bool IsPlain(ReadOnlySpan<char> value)
         => !IsDangerousField(value) && !AnalyzeFieldForQuoting(value).needsQuoting;
 
     /// <summary>Whether text made of digits, points and minus signs in front of digits never needs quotes or protection.</summary>
-    internal bool AreNumbersPlain()
+    internal bool AreNumbersPlain() => AreCharactersPlain("0123456789-.");
+
+    /// <summary>Whether none of the characters needs quotes or, at the start of a field, protection.</summary>
+    internal bool AreCharactersPlain(string characters)
     {
-        foreach (char character in "0123456789-.")
+        foreach (char character in characters)
         {
             if (!IsPlain([character]))
                 return false;
@@ -28,294 +34,169 @@ internal readonly struct CsvWriterQuoting(
         return true;
     }
 
+    /// <summary>
+    /// Copies a value and tells whether it can stay without quotes. When it can't, the destination holds a part of it.
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal (bool needsQuoting, int quoteCount) AnalyzeFieldForQuoting(ReadOnlySpan<char> value)
+    internal bool TryCopyPlain(ReadOnlySpan<char> value, ref char destination)
     {
-        if (HardwareCapabilities.Current.Avx512BWIsSupported && value.Length >= Vector512<ushort>.Count)
+        ref ushort source = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(value));
+        ref ushort target = ref Unsafe.As<char, ushort>(ref destination);
+        int length = value.Length;
+        if (length > 2 * Vector128<ushort>.Count)
+            return TryCopyLong(ref source, ref target, length);
+
+        if (length >= Vector128<ushort>.Count)
         {
-            return AnalyzeFieldSimd512(value);
-        }
-        else if (Avx2.IsSupported && value.Length >= Vector256<ushort>.Count)
-        {
-            return AnalyzeFieldSimd256(value);
-        }
-        else if (Sse2.IsSupported && value.Length >= Vector128<ushort>.Count)
-        {
-            return AnalyzeFieldSimd128(value);
-        }
-        else if (Sse2.IsSupported && value.Length >= 4)
-        {
-            return AnalyzeFieldSimdShort(value);
+            var start = Vector128.LoadUnsafe(ref source);
+            var end = Vector128.LoadUnsafe(ref Unsafe.Add(ref source, length - Vector128<ushort>.Count));
+            start.StoreUnsafe(ref target);
+            end.StoreUnsafe(ref Unsafe.Add(ref target, length - Vector128<ushort>.Count));
+            return Vector256.IsHardwareAccelerated
+                ? FindSpecial(Vector256.Create(start, end)) == Vector256<ushort>.Zero
+                : (FindSpecial(start) | FindSpecial(end)) == Vector128<ushort>.Zero;
         }
 
-        return AnalyzeFieldScalar(value);
+        if (length >= 4)
+        {
+            ulong first = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<ushort, byte>(ref source));
+            ulong last = Unsafe.ReadUnaligned<ulong>(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref source, length - 4)));
+            Unsafe.WriteUnaligned(ref Unsafe.As<ushort, byte>(ref target), first);
+            Unsafe.WriteUnaligned(ref Unsafe.As<ushort, byte>(ref Unsafe.Add(ref target, length - 4)), last);
+            return FindSpecial(Vector128.Create(first, last).AsUInt16()) == Vector128<ushort>.Zero;
+        }
+
+        bool plain = true;
+        for (int i = 0; i < length; i++)
+        {
+            ushort character = Unsafe.Add(ref source, i);
+            Unsafe.Add(ref target, i) = character;
+            plain &= character != delimiter && character != quote && character != '\r' && character != '\n';
+        }
+
+        return plain;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private (bool needsQuoting, int quoteCount) AnalyzeFieldSimdShort(ReadOnlySpan<char> value)
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryCopyLong(ref ushort source, ref ushort target, int length)
     {
-        ref byte byteRef = ref Unsafe.As<char, byte>(ref MemoryMarshal.GetReference(value));
-        ulong lo = Unsafe.ReadUnaligned<ulong>(ref byteRef);
-        ulong hi = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref byteRef, (value.Length - 4) * sizeof(char)));
-        var chars = Vector128.Create(lo, hi).AsUInt16();
+        if (Avx2.IsSupported && length >= Vector256<byte>.Count && specialTable != Vector128<byte>.Zero)
+            return TryCopyLongWide(ref source, ref target, length);
 
-        var matchDelimiter = Vector128.Equals(chars, Vector128.Create((ushort)delimiter));
-        var matchQuote = Vector128.Equals(chars, Vector128.Create((ushort)quote));
-        var matchCr = Vector128.Equals(chars, Vector128.Create((ushort)'\r'));
-        var matchLf = Vector128.Equals(chars, Vector128.Create((ushort)'\n'));
-
-        var combined = Vector128.BitwiseOr(
-            Vector128.BitwiseOr(matchDelimiter, matchQuote),
-            Vector128.BitwiseOr(matchCr, matchLf));
-
-        if (combined == Vector128<ushort>.Zero)
+        nuint i = 0;
+        if (Vector256.IsHardwareAccelerated)
         {
-            return (false, 0);
+            var special = Vector256<ushort>.Zero;
+            nuint last = (nuint)(length - Vector256<ushort>.Count);
+            while (true)
+            {
+                var characters = Vector256.LoadUnsafe(ref source, i);
+                characters.StoreUnsafe(ref target, i);
+                special |= FindSpecial(characters);
+                if (i == last)
+                    return special == Vector256<ushort>.Zero;
+                i = Math.Min(i + (nuint)Vector256<ushort>.Count, last);
+            }
         }
-
-        if (matchQuote == Vector128<ushort>.Zero)
+        else if (NarrowsWithSaturation && specialTable != Vector128<byte>.Zero)
         {
-            return (true, 0);
+            return TryCopyLongNarrowed(ref source, ref target, length);
         }
-
-        ulong validBits = 0x0Ful | ((0xF0ul << (8 - value.Length)) & 0xF0ul);
-        int quoteCount = BitOperations.PopCount(matchQuote.ExtractMostSignificantBits() & validBits);
-        return (true, quoteCount);
+        else
+        {
+            var special = Vector128<ushort>.Zero;
+            nuint last = (nuint)(length - Vector128<ushort>.Count);
+            while (true)
+            {
+                var characters = Vector128.LoadUnsafe(ref source, i);
+                characters.StoreUnsafe(ref target, i);
+                special |= FindSpecial(characters);
+                if (i == last)
+                    return special == Vector128<ushort>.Zero;
+                i = Math.Min(i + (nuint)Vector128<ushort>.Count, last);
+            }
+        }
     }
 
-    private (bool needsQuoting, int quoteCount) AnalyzeFieldSimd512(ReadOnlySpan<char> value)
+    // The same as TryCopyLongNarrowed for 32 characters. Narrowing changes their order, which doesn't matter here.
+    private bool TryCopyLongWide(ref ushort source, ref ushort target, int length)
     {
-        var delimiterVec = Vector512.Create((ushort)delimiter);
-        var quoteVec = Vector512.Create((ushort)quote);
-        var crVec = Vector512.Create((ushort)'\r');
-        var lfVec = Vector512.Create((ushort)'\n');
-
-        bool needsQuoting = false;
-        int quoteCount = 0;
-        int i = 0;
-        int vectorLength = Vector512<ushort>.Count;
-        int lastVectorStart = value.Length - vectorLength;
-
-        while (i <= lastVectorStart)
+        var table = Vector256.Create(specialTable, specialTable);
+        var special = Vector256<byte>.Zero;
+        nuint i = 0;
+        nuint last = (nuint)(length - Vector256<byte>.Count);
+        while (true)
         {
-            var chars = Vector512.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.AsRef(in value[i])));
-
-            var matchDelimiter = Vector512.Equals(chars, delimiterVec);
-            var matchQuote = Vector512.Equals(chars, quoteVec);
-            var matchCr = Vector512.Equals(chars, crVec);
-            var matchLf = Vector512.Equals(chars, lfVec);
-
-            var combined = Vector512.BitwiseOr(
-                Vector512.BitwiseOr(matchDelimiter, matchQuote),
-                Vector512.BitwiseOr(matchCr, matchLf));
-
-            if (combined != Vector512<ushort>.Zero)
-            {
-                needsQuoting = true;
-                if (matchQuote != Vector512<ushort>.Zero)
-                {
-                    quoteCount += BitOperations.PopCount(matchQuote.ExtractMostSignificantBits());
-                }
-            }
-
-            i += vectorLength;
+            var low = Vector256.LoadUnsafe(ref source, i);
+            var high = Vector256.LoadUnsafe(ref source, i + (nuint)Vector256<ushort>.Count);
+            low.StoreUnsafe(ref target, i);
+            high.StoreUnsafe(ref target, i + (nuint)Vector256<ushort>.Count);
+            var bytes = Avx2.PackUnsignedSaturate(low.AsInt16(), high.AsInt16());
+            special |= Vector256.Equals(bytes, Avx2.Shuffle(table, bytes & Vector256.Create((byte)0x0F)));
+            if (i == last)
+                return special == Vector256<byte>.Zero;
+            i = Math.Min(i + (nuint)Vector256<byte>.Count, last);
         }
-
-        if (i < value.Length)
-        {
-            var chars = Vector512.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.AsRef(in value[lastVectorStart])));
-
-            var matchDelimiter = Vector512.Equals(chars, delimiterVec);
-            var matchQuote = Vector512.Equals(chars, quoteVec);
-            var matchCr = Vector512.Equals(chars, crVec);
-            var matchLf = Vector512.Equals(chars, lfVec);
-
-            var combined = Vector512.BitwiseOr(
-                Vector512.BitwiseOr(matchDelimiter, matchQuote),
-                Vector512.BitwiseOr(matchCr, matchLf));
-
-            if (combined != Vector512<ushort>.Zero)
-            {
-                needsQuoting = true;
-                if (matchQuote != Vector512<ushort>.Zero)
-                {
-                    ulong tailQuotes = matchQuote.ExtractMostSignificantBits() >> (vectorLength - (value.Length - i));
-                    quoteCount += BitOperations.PopCount(tailQuotes);
-                }
-            }
-        }
-
-        return (needsQuoting, quoteCount);
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    internal int CountQuotes(ReadOnlySpan<char> value)
+    private static bool NarrowsWithSaturation
     {
-        int count = 0;
-        foreach (char c in value)
-        {
-            if (c == quote) count++;
-        }
-        return count;
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        get => AdvSimd.Arm64.IsSupported || Ssse3.IsSupported;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private (bool needsQuoting, int quoteCount) AnalyzeFieldScalar(ReadOnlySpan<char> value)
+    // Sixteen characters are tested together as bytes, with one table lookup and one comparison.
+    private bool TryCopyLongNarrowed(ref ushort source, ref ushort target, int length)
     {
-        bool needsQuoting = false;
-        int quoteCount = 0;
-
-        foreach (char c in value)
+        var table = specialTable;
+        var special = Vector128<byte>.Zero;
+        nuint i = 0;
+        nuint last = (nuint)(length - Vector128<byte>.Count);
+        while (true)
         {
-            if (c == quote)
-            {
-                needsQuoting = true;
-                quoteCount++;
-            }
-            else if (c == delimiter || c == '\r' || c == '\n')
-            {
-                needsQuoting = true;
-            }
-        }
+            var low = Vector128.LoadUnsafe(ref source, i);
+            var high = Vector128.LoadUnsafe(ref source, i + (nuint)Vector128<ushort>.Count);
+            low.StoreUnsafe(ref target, i);
+            high.StoreUnsafe(ref target, i + (nuint)Vector128<ushort>.Count);
 
-        return (needsQuoting, quoteCount);
+            // Characters above 255 become 255, or 0 for some of them on x86. Neither is a special character.
+            var bytes = AdvSimd.Arm64.IsSupported
+                ? AdvSimd.ExtractNarrowingSaturateUpper(AdvSimd.ExtractNarrowingSaturateLower(low), high)
+                : Sse2.PackUnsignedSaturate(low.AsInt16(), high.AsInt16());
+            var places = bytes & Vector128.Create((byte)0x0F);
+            special |= Vector128.Equals(
+                bytes, AdvSimd.Arm64.IsSupported ? AdvSimd.Arm64.VectorTableLookup(table, places) : Ssse3.Shuffle(table, places));
+            if (i == last)
+                return special == Vector128<byte>.Zero;
+            i = Math.Min(i + (nuint)Vector128<byte>.Count, last);
+        }
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private (bool needsQuoting, int quoteCount) AnalyzeFieldSimd256(ReadOnlySpan<char> value)
+    private static Vector128<byte> CreateSpecialTable(char delimiter, char quote)
     {
-        var delimiterVec = Vector256.Create((ushort)delimiter);
-        var quoteVec = Vector256.Create((ushort)quote);
-        var crVec = Vector256.Create((ushort)'\r');
-        var lfVec = Vector256.Create((ushort)'\n');
-
-        bool needsQuoting = false;
-        int quoteCount = 0;
-        int i = 0;
-        int vectorLength = Vector256<ushort>.Count;
-        int lastVectorStart = value.Length - vectorLength;
-
-        while (i <= lastVectorStart)
+        Span<byte> table = stackalloc byte[Vector128<byte>.Count];
+        table.Clear();
+        table[0] = 1; // so that the character 0 is not found
+        foreach (char character in (ReadOnlySpan<char>)[delimiter, quote, '\r', '\n'])
         {
-            var chars = Vector256.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.AsRef(in value[i])));
-
-            var matchDelimiter = Vector256.Equals(chars, delimiterVec);
-            var matchQuote = Vector256.Equals(chars, quoteVec);
-            var matchCr = Vector256.Equals(chars, crVec);
-            var matchLf = Vector256.Equals(chars, lfVec);
-
-            var combined = Vector256.BitwiseOr(
-                Vector256.BitwiseOr(matchDelimiter, matchQuote),
-                Vector256.BitwiseOr(matchCr, matchLf));
-
-            if (combined != Vector256<ushort>.Zero)
-            {
-                needsQuoting = true;
-                if (matchQuote != Vector256<ushort>.Zero)
-                {
-                    quoteCount += BitOperations.PopCount(matchQuote.ExtractMostSignificantBits());
-                }
-            }
-
-            i += vectorLength;
+            int place = character & 0x0F;
+            if (character is '\0' or > '\u007F' || (table[place] & 0x0F) == place)
+                return default;
+            table[place] = (byte)character;
         }
 
-        if (i < value.Length)
-        {
-            var chars = Vector256.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.AsRef(in value[lastVectorStart])));
-
-            var matchDelimiter = Vector256.Equals(chars, delimiterVec);
-            var matchQuote = Vector256.Equals(chars, quoteVec);
-            var matchCr = Vector256.Equals(chars, crVec);
-            var matchLf = Vector256.Equals(chars, lfVec);
-
-            var combined = Vector256.BitwiseOr(
-                Vector256.BitwiseOr(matchDelimiter, matchQuote),
-                Vector256.BitwiseOr(matchCr, matchLf));
-
-            if (combined != Vector256<ushort>.Zero)
-            {
-                needsQuoting = true;
-                if (matchQuote != Vector256<ushort>.Zero)
-                {
-                    ulong tailQuotes = matchQuote.ExtractMostSignificantBits() >> (vectorLength - (value.Length - i));
-                    quoteCount += BitOperations.PopCount(tailQuotes);
-                }
-            }
-        }
-
-        return (needsQuoting, quoteCount);
+        return Vector128.Create<byte>(table);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private (bool needsQuoting, int quoteCount) AnalyzeFieldSimd128(ReadOnlySpan<char> value)
-    {
-        var delimiterVec = Vector128.Create((ushort)delimiter);
-        var quoteVec = Vector128.Create((ushort)quote);
-        var crVec = Vector128.Create((ushort)'\r');
-        var lfVec = Vector128.Create((ushort)'\n');
+    private Vector256<ushort> FindSpecial(Vector256<ushort> characters)
+        => Vector256.Equals(characters, Vector256.Create((ushort)delimiter)) | Vector256.Equals(characters, Vector256.Create((ushort)quote)) |
+            Vector256.Equals(characters, Vector256.Create((ushort)'\r')) | Vector256.Equals(characters, Vector256.Create((ushort)'\n'));
 
-        bool needsQuoting = false;
-        int quoteCount = 0;
-        int i = 0;
-        int vectorLength = Vector128<ushort>.Count;
-        int lastVectorStart = value.Length - vectorLength;
-
-        while (i <= lastVectorStart)
-        {
-            var chars = Vector128.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.AsRef(in value[i])));
-
-            var matchDelimiter = Vector128.Equals(chars, delimiterVec);
-            var matchQuote = Vector128.Equals(chars, quoteVec);
-            var matchCr = Vector128.Equals(chars, crVec);
-            var matchLf = Vector128.Equals(chars, lfVec);
-
-            var combined = Vector128.BitwiseOr(
-                Vector128.BitwiseOr(matchDelimiter, matchQuote),
-                Vector128.BitwiseOr(matchCr, matchLf));
-
-            if (combined != Vector128<ushort>.Zero)
-            {
-                needsQuoting = true;
-                if (matchQuote != Vector128<ushort>.Zero)
-                {
-                    quoteCount += BitOperations.PopCount(matchQuote.ExtractMostSignificantBits());
-                }
-            }
-
-            i += vectorLength;
-        }
-
-        if (i < value.Length)
-        {
-            var chars = Vector128.LoadUnsafe(ref Unsafe.As<char, ushort>(ref Unsafe.AsRef(in value[lastVectorStart])));
-
-            var matchDelimiter = Vector128.Equals(chars, delimiterVec);
-            var matchQuote = Vector128.Equals(chars, quoteVec);
-            var matchCr = Vector128.Equals(chars, crVec);
-            var matchLf = Vector128.Equals(chars, lfVec);
-
-            var combined = Vector128.BitwiseOr(
-                Vector128.BitwiseOr(matchDelimiter, matchQuote),
-                Vector128.BitwiseOr(matchCr, matchLf));
-
-            if (combined != Vector128<ushort>.Zero)
-            {
-                needsQuoting = true;
-                if (matchQuote != Vector128<ushort>.Zero)
-                {
-                    ulong tailQuotes = matchQuote.ExtractMostSignificantBits() >> (vectorLength - (value.Length - i));
-                    quoteCount += BitOperations.PopCount(tailQuotes);
-                }
-            }
-        }
-
-        return (needsQuoting, quoteCount);
-    }
-
-    // Default dangerous characters for CSV injection (always dangerous)
-    // Note: '-' and '+' are handled separately with smart detection
-    private static ReadOnlySpan<char> AlwaysDangerousChars => ['=', '@', '\t', '\r'];
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private Vector128<ushort> FindSpecial(Vector128<ushort> characters)
+        => Vector128.Equals(characters, Vector128.Create((ushort)delimiter)) | Vector128.Equals(characters, Vector128.Create((ushort)quote)) |
+            Vector128.Equals(characters, Vector128.Create((ushort)'\r')) | Vector128.Equals(characters, Vector128.Create((ushort)'\n'));
 
     /// <summary>
     /// Checks if a field starts with a dangerous character that could trigger formula execution.
@@ -365,7 +246,7 @@ internal readonly struct CsvWriterQuoting(
         {
             char c = value[start];
             // Strip always-dangerous chars, plus '-' and '+' that aren't followed by digit/decimal
-            bool isDangerous = AlwaysDangerousChars.Contains(c) ||
+            bool isDangerous = c is '=' or '@' or '\t' or '\r' ||
                                (additionalDangerousChars is not null && additionalDangerousChars.Contains(c));
 
             // Smart handling for '-' and '+': check if followed by digit or decimal (safe pattern)

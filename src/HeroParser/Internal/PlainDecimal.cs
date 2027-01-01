@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 
 namespace HeroParser.Internal;
@@ -35,6 +36,14 @@ internal readonly ref struct PlainDecimal(IFormatProvider? provider)
         where TChar : unmanaged, IBinaryInteger<TChar>
     {
         result = default;
+        if (typeof(TChar) == typeof(byte) && info.NegativeSign is "-" && info.NumberDecimalSeparator is "." &&
+            PlainDigits.TryRead(MemoryMarshal.CreateReadOnlySpan(ref Unsafe.As<TChar, byte>(ref MemoryMarshal.GetReference(text)), text.Length), out ulong plainDigits, out int plainScale, out bool plainNegative))
+        {
+            // The framework decides about the sign of zero.
+            result = Create(plainDigits, plainNegative, plainScale);
+            return plainDigits != 0 || !plainNegative;
+        }
+
         bool negative = !text.IsEmpty && uint.CreateTruncating(text[0]) == '-';
         if (negative)
         {
@@ -71,6 +80,44 @@ internal readonly ref struct PlainDecimal(IFormatProvider? provider)
             return false;
 
         int scale = pointIndex < 0 ? 0 : text.Length - pointIndex - 1;
+        result = Create(digits, negative, scale);
+        return true;
+    }
+
+    /// <summary>
+    /// Parses UTF-8 text with the invariant culture, for a field that starts at least
+    /// <see cref="PlainDigits.LOOK_BEHIND"/> bytes into <paramref name="buffer"/>.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool TryReadInvariant(ref byte buffer, int start, int length, out decimal result)
+    {
+        ulong number = ReadPacked(ref buffer, start, length);
+        if (number == PlainDigits.NOT_PACKED)
+        {
+            bool read = TryReadOther(ref buffer, start, length, out decimal other);
+            result = other;
+            return read;
+        }
+
+        // Built here from registers. A decimal that a call returns goes through memory, and not in one piece everywhere.
+        result = new decimal(
+            (int)number, (int)(number >> 32) & ((1 << (PlainDigits.SCALE_PLACE - 32)) - 1), 0,
+            number >> PlainDigits.SIGN_PLACE != 0, (byte)((number >> PlainDigits.SCALE_PLACE) & 0xF));
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong ReadPacked(ref byte buffer, int start, int length) => PlainDigits.ReadPacked(ref buffer, start, length);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryReadOther(ref byte buffer, int start, int length, out decimal result)
+    {
+        if (!PlainDigits.TryRead(ref buffer, start, length, out ulong digits, out int scale, out bool negative) || (digits == 0 && negative))
+        {
+            result = default;
+            return false;
+        }
+
         result = Create(digits, negative, scale);
         return true;
     }

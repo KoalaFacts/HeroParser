@@ -79,8 +79,7 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
     {
         if (typeof(T) == typeof(byte))
         {
-            return new Utf8SpanParser(GetByteSpan()).TryParseShortInt32(out result) ||
-                (Utf8Parser.TryParse(GetByteSpan(), out result, out int consumed) && consumed == data.Length);
+            return new Utf8SpanParser(GetByteSpan()).TryParseShortInt32(out result) || TryParseGeneral(GetByteSpan(), out result);
         }
         if (typeof(T) == typeof(char))
         {
@@ -144,7 +143,7 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
     {
         if (typeof(T) == typeof(byte))
         {
-            return Utf8Parser.TryParse(GetByteSpan(), out result, out int consumed) && consumed == data.Length;
+            return new Utf8SpanParser(GetByteSpan()).TryParseShortInt64(out result) || TryParseGeneral(GetByteSpan(), out result);
         }
         if (typeof(T) == typeof(char))
         {
@@ -176,7 +175,7 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
     {
         if (typeof(T) == typeof(byte))
         {
-            return Utf8Parser.TryParse(GetByteSpan(), out result, out int consumed) && consumed == data.Length;
+            return new Utf8SpanParser(GetByteSpan()).TryParsePlainDouble(out result) || TryParseGeneral(GetByteSpan(), out result);
         }
         if (typeof(T) == typeof(char))
         {
@@ -240,8 +239,7 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
     {
         if (typeof(T) == typeof(byte))
         {
-            return new PlainDecimal(CultureInfo.InvariantCulture).TryParse(GetByteSpan(), out result) ||
-                (Utf8Parser.TryParse(GetByteSpan(), out result, out int consumed) && consumed == data.Length);
+            return TryParseInvariant(GetByteSpan(), out result);
         }
         if (typeof(T) == typeof(char))
         {
@@ -273,16 +271,7 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
     {
         if (typeof(T) == typeof(byte))
         {
-            ReadOnlySpan<byte> trimmed = GetByteSpan();
-            while (!trimmed.IsEmpty && trimmed[0] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
-                trimmed = trimmed[1..];
-            while (!trimmed.IsEmpty && trimmed[^1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
-                trimmed = trimmed[..^1];
-
-            if (!trimmed.IsEmpty && (trimmed[0] >= 0x80 || trimmed[^1] >= 0x80))
-                return bool.TryParse(Encoding.UTF8.GetString(trimmed), out result);
-
-            return Utf8Parser.TryParse(trimmed, out result, out int consumed) && consumed == trimmed.Length;
+            return new Utf8SpanParser(GetByteSpan()).TryParseShortBoolean(out result) || TryParseGeneral(GetByteSpan(), out result);
         }
         if (typeof(T) == typeof(char))
         {
@@ -292,4 +281,36 @@ public readonly ref partial struct CsvColumn<T> where T : unmanaged, IEquatable<
         return false;
     }
 
+    // The general parsers stay out of the generated binders: inlined, their locals enlarge the stack frame that a
+    // binder clears for every record.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryParseGeneral(ReadOnlySpan<byte> utf8, out int result)
+        => Utf8Parser.TryParse(utf8, out result, out int consumed) && consumed == utf8.Length;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryParseGeneral(ReadOnlySpan<byte> utf8, out long result)
+        => Utf8Parser.TryParse(utf8, out result, out int consumed) && consumed == utf8.Length;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryParseGeneral(ReadOnlySpan<byte> utf8, out double result)
+        => Utf8Parser.TryParse(utf8, out result, out int consumed) && consumed == utf8.Length;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryParseInvariant(ReadOnlySpan<byte> utf8, out decimal result)
+        => new PlainDecimal(CultureInfo.InvariantCulture).TryParse(utf8, out result) ||
+            (Utf8Parser.TryParse(utf8, out result, out int consumed) && consumed == utf8.Length);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool TryParseGeneral(ReadOnlySpan<byte> utf8, out bool result)
+    {
+        while (!utf8.IsEmpty && utf8[0] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            utf8 = utf8[1..];
+        while (!utf8.IsEmpty && utf8[^1] is (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n')
+            utf8 = utf8[..^1];
+
+        if (!utf8.IsEmpty && (utf8[0] >= 0x80 || utf8[^1] >= 0x80))
+            return bool.TryParse(Encoding.UTF8.GetString(utf8), out result);
+
+        return Utf8Parser.TryParse(utf8, out result, out int consumed) && consumed == utf8.Length;
+    }
 }

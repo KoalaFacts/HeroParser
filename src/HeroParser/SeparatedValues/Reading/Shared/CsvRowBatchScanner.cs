@@ -186,7 +186,7 @@ internal readonly partial struct CsvRowBatchScanner(CsvReadOptions options)
         // pairs halve its per-chunk cost (measured -12% quoted, same runner, AVX-512 disabled). ScanCore's
         // unquoted 4-chunk block already holds four chunks and their line-ending compares; with pairs that is more
         // than the sixteen 256-bit registers and it spilled (+41-49% unquoted), so it keeps single vectors.
-        // ARM64 AdvSimd and other 128-bit SIMD targets fall back to 16-element Vector128 lanes.
+        // ARM64 AdvSimd and other 128-bit SIMD targets do the same with four Vector128 or a single one.
         var capabilities = HardwareCapabilities.Current;
         int position = capabilities.Avx512BWIsSupported
             ? ScanCore<T, Vector512<byte>, Avx512Lanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount)
@@ -194,7 +194,9 @@ internal readonly partial struct CsvRowBatchScanner(CsvReadOptions options)
                 ? typeof(TQuotePolicy) == typeof(QuotesEnabled) || CanScanFast<T, TTrack>(ref ctx)
                     ? ScanCore<T, Vector256Pair, Avx2PairLanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount)
                     : ScanCore<T, Vector256<byte>, Avx2Lanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount)
-                : ScanCore<T, Vector128<byte>, Vector128Lanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount);
+                : typeof(TQuotePolicy) == typeof(QuotesEnabled) || CanScanFast<T, TTrack>(ref ctx)
+                    ? ScanCore<T, Vector128Quad, Vector128QuadLanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount)
+                    : ScanCore<T, Vector128<byte>, Vector128Lanes, TTrack, TQuotePolicy>(start, ref ctx, ref endsCount);
 
         if (ctx.ErrorRowStart < 0 && !ctx.Stopped && position < data.Length && ctx.RowCount == 0)
         {

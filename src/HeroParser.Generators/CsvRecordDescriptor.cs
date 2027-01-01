@@ -42,6 +42,7 @@ internal readonly struct CsvGeneratorTypes
     internal const string BINDER_FACTORY_TYPE = "global::HeroParser.SeparatedValues.Reading.Binders.CsvRecordBinderFactory";
     internal const string BYTE_BINDER_INTERFACE_TYPE = "global::HeroParser.SeparatedValues.Reading.Binders.ICsvSourceBinder<byte, ";
     internal const string BYTE_ROW_TYPE = "global::HeroParser.SeparatedValues.Reading.Rows.CsvRow<byte>";
+    internal const string PLAIN_FIELDS_TYPE = "global::HeroParser.SeparatedValues.Reading.Rows.CsvPlainFields";
     internal const string OPTIONS_TYPE = "global::HeroParser.SeparatedValues.Reading.Records.CsvRecordOptions";
     internal const string EXCEPTION_TYPE = "global::HeroParser.SeparatedValues.Core.CsvException";
     internal const string ERROR_CODE_TYPE = "global::HeroParser.SeparatedValues.Core.CsvErrorCode";

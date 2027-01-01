@@ -83,6 +83,12 @@ internal readonly struct CsvByteParsingEmitter
         }
     }
 
+    /// <summary>Whether the emitted statements parse <c>column</c> itself and need no <c>utf8</c> local.</summary>
+    internal static bool ParsesColumn(CsvMemberDescriptor member)
+        => PrimitiveParseDescriptor.TryResolve(member.BaseTypeName, out var primitive) &&
+            primitive.Category is PrimitiveParseCategory.Integer or PrimitiveParseCategory.Decimal or PrimitiveParseCategory.Float
+                or PrimitiveParseCategory.Boolean or PrimitiveParseCategory.DateTime or PrimitiveParseCategory.Guid;
+
     private static void EmitByteNumericParsing(
         SourceBuilder builder,
         CsvMemberDescriptor member,

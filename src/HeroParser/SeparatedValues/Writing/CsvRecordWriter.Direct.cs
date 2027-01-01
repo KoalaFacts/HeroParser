@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using HeroParser.SeparatedValues.Core;
 using HeroParser.Validation;
 
@@ -7,6 +8,8 @@ public sealed partial class CsvRecordWriter<T>
 {
     // The generated writer, or null when it cannot reproduce what the property accessors write.
     private ICsvSourceWriter<T>? directWriter;
+    // The same writer when it can write whole rows, which it does without checking ranges.
+    private ICsvPlainRowWriter<T>? plainRowWriter;
     // Rules on numbers are checked while they are written, without boxing them. The other rules are checked before.
     private NumericRangeCheck?[]? ranges;
     private bool hasOtherRules;
@@ -26,6 +29,7 @@ public sealed partial class CsvRecordWriter<T>
                 ranges = [.. accessors.Select(accessor => accessor.Range)];
         }
 
+        plainRowWriter = ranges is null ? directWriter as ICsvPlainRowWriter<T> : null;
         return this;
     }
 
@@ -60,6 +64,15 @@ public sealed partial class CsvRecordWriter<T>
             return;
         }
 
+        if (plainRowWriter is not null && TryWritePlain(plainRowWriter, writer, new ReadOnlySpan<T>(in record)) > 0)
+            return;
+
+        WriteRecordInParts(generated, writer, record, rowNumber);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void WriteRecordInParts(ICsvSourceWriter<T> generated, CsvStreamWriter writer, T record, int rowNumber)
+    {
         bool failed = false;
         var rowStart = writer.MarkRow();
         writer.BeginRecord(ranges);

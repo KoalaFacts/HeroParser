@@ -4,6 +4,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Unicode;
 
@@ -33,8 +34,7 @@ internal readonly ref partial struct Utf8SpanParser
     internal bool TryParseInt64(IFormatProvider? provider, out long result)
     {
         if (IsInvariant(provider) &&
-            Utf8Parser.TryParse(utf8, out result, out int consumed) &&
-            consumed == utf8.Length)
+            (TryParseShortInt64(out result) || (Utf8Parser.TryParse(utf8, out result, out int consumed) && consumed == utf8.Length)))
         {
             return true;
         }
@@ -180,6 +180,15 @@ internal readonly ref partial struct Utf8SpanParser
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryParseDouble(IFormatProvider? provider, NumberStyles styles, out double result)
     {
+        if (IsInvariant(provider) && styles == (NumberStyles.Float | NumberStyles.AllowThousands) && TryParsePlainDouble(out result))
+            return true;
+
+        return TryParseDoubleGeneral(provider, styles, out result);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryParseDoubleGeneral(IFormatProvider? provider, NumberStyles styles, out double result)
+    {
         if (IsInvariant(provider) &&
             styles == (NumberStyles.Float | NumberStyles.AllowThousands) &&
             Utf8Parser.TryParse(utf8, out result, out int consumed) &&
@@ -199,6 +208,15 @@ internal readonly ref partial struct Utf8SpanParser
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal bool TryParseSingle(IFormatProvider? provider, NumberStyles styles, out float result)
     {
+        if (IsInvariant(provider) && styles == (NumberStyles.Float | NumberStyles.AllowThousands) && TryParsePlainSingle(out result))
+            return true;
+
+        return TryParseSingleGeneral(provider, styles, out result);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool TryParseSingleGeneral(IFormatProvider? provider, NumberStyles styles, out float result)
+    {
         if (IsInvariant(provider) &&
             styles == (NumberStyles.Float | NumberStyles.AllowThousands) &&
             Utf8Parser.TryParse(utf8, out result, out int consumed) &&
@@ -214,4 +232,21 @@ internal readonly ref partial struct Utf8SpanParser
             out result);
     }
 
+    /// <summary>Parses a number with only digits, a minus and a point; <see langword="false"/> means "not handled here".</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TryParsePlainDouble(out double result)
+    {
+        result = PlainDigits.ReadDouble(ref MemoryMarshal.GetReference(utf8), utf8.Length);
+        return !double.IsNaN(result);
+    }
+
+    /// <summary>Parses a number with only digits, a minus and a point; <see langword="false"/> means "not handled here".</summary>
+    internal bool TryParsePlainSingle(out float result)
+    {
+        if (PlainDigits.TryRead(utf8, out ulong digits, out int scale, out bool negative))
+            return PlainDigits.TryToSingle(digits, scale, negative, out result);
+
+        result = 0;
+        return false;
+    }
 }

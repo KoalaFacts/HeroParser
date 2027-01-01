@@ -7,6 +7,8 @@ This guide records benchmark scope, reproducible commands, and historical eviden
 
 ---
 
+To see where HeroParser is first and where it is not, against the other .NET libraries in every format and on several kinds of hardware, use the [library comparisons](../benchmarks/HeroParser.Comparisons/README.md).
+
 Dependency versions are defined in [HeroParser.Benchmarks.csproj](../benchmarks/HeroParser.Benchmarks/HeroParser.Benchmarks.csproj). A benchmark result applies to its recorded source revision, fixture, runtime, and hardware; it is not a guarantee for other APIs or inputs.
 
 The [2026-10-24 validity report](perf/2026-10-24-benchmark-validity.md) records the CSV/JSONL benchmark repairs, characterization tests, and the withdrawn wrapper candidate's complete local diagnostic evidence. It makes no parser speedup claim.

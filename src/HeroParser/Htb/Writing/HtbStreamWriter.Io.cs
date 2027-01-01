@@ -14,6 +14,9 @@ public partial class HtbStreamWriter
     // Keeps what one writer borrows from the shared pool bounded; larger output is flushed in pieces of this size.
     private const int MAX_GROWN_BUFFER_BYTES = 1024 * 1024;
 
+    // Blocks of collected output. Their number matters little, but a smaller block is more likely to be in the CPU cache.
+    private const int MAX_BLOCK_BYTES = 256 * 1024;
+
     // Fits every buffer, so Reserve always finds room after a flush.
     private const uint MAX_FIXED_BYTES = 256;
 
@@ -177,6 +180,9 @@ public partial class HtbStreamWriter
 
     private bool TryGrowBuffer(int count)
     {
+        if (collectedOutput is not null)
+            return TryStartNextBlock(collectedOutput, count);
+
         long needed = (long)bufferPos + count;
         if (!growsBuffer || needed > MAX_GROWN_BUFFER_BYTES)
             return false;
@@ -189,11 +195,26 @@ public partial class HtbStreamWriter
         return true;
     }
 
+    /// <summary>Hands the buffer over instead of copying it, and continues in a new one.</summary>
+    private bool TryStartNextBlock(PooledOutputStream output, int count)
+    {
+        if (count > MAX_BLOCK_BYTES)
+            return false;
+
+        byte[] next = ArrayPool<byte>.Shared.Rent(Math.Max(count, Math.Min(buffer.Length * 2, MAX_BLOCK_BYTES)));
+        output.Append(buffer, bufferPos);
+        buffer = next;
+        bytesWrittenTotal += bufferPos;
+        bufferPos = 0;
+        SetMaxOutputSize(maxOutputSizeLimit);
+        return true;
+    }
+
     /// <summary>Gets everything written as an array, when the destination is a <see cref="PooledOutputStream"/>.</summary>
     internal byte[] ToArray()
     {
         EnsureCanWriteBytes(0);
-        byte[] output = ((PooledOutputStream)stream).ToArray(buffer.AsSpan(0, bufferPos));
+        byte[] output = collectedOutput!.ToArray(buffer.AsSpan(0, bufferPos));
         bufferPos = 0;
         return output;
     }

@@ -51,7 +51,7 @@ public class HtbStructRecordTests
     [Fact]
     public async Task FileCutInsideALargeStruct_ReportsCorruptData()
     {
-        byte[] file = HtbApi.WriteToBytes([new StructRow { Id = 1, Text = new string('x', 50_000) }]);
+        byte[] file = HtbApi.WriteToBytes([new StructRow { Id = 1, Text = new string('x', 200_000) }]);
 
         await ReportsCorruptDataAsync<StructRow>(file[..^1]);
         await ReportsCorruptDataAsync<StructPlainRow>(file[..^1]);

@@ -21,6 +21,9 @@ public partial class HtbStreamWriter : IDisposable, IAsyncDisposable
 
     // A MemoryStream grows by allocating and copying, so its output is collected in the pooled buffer instead.
     private readonly bool growsBuffer;
+
+    // Takes over full buffers, so that they are copied only once, into the array that the caller gets.
+    private readonly PooledOutputStream? collectedOutput;
     private int bufferPos;
 
     // Buffer end for the fast path of Reserve; 0 when an output limit makes every write take the checked path.
@@ -54,8 +57,9 @@ public partial class HtbStreamWriter : IDisposable, IAsyncDisposable
         this.stream = stream ?? throw new ArgumentNullException(nameof(stream));
         this.options = options ?? HtbWriteOptions.Default;
         this.leaveOpen = leaveOpen;
-        growsBuffer = stream is PooledOutputStream || stream.GetType() == typeof(MemoryStream);
-        buffer = ArrayPool<byte>.Shared.Rent(growsBuffer ? 64 * 1024 : 16 * 1024);
+        collectedOutput = stream as PooledOutputStream;
+        growsBuffer = stream.GetType() == typeof(MemoryStream);
+        buffer = ArrayPool<byte>.Shared.Rent(growsBuffer || collectedOutput is not null ? 64 * 1024 : 16 * 1024);
         SetMaxOutputSize(this.options.MaxOutputSize);
     }
 

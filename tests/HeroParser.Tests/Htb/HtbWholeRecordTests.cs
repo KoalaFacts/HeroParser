@@ -61,6 +61,71 @@ public class HtbWholeRecordTests
     }
 
     [Fact]
+    public void LongText_IsReadLikeTheFrameworkDecoder()
+    {
+        string[] endings = ["a", "é", "中", "😀", "\uD800"];
+        for (int length = 250; length < 2_300; length += length is > 300 and < 1_000 or > 1_100 ? 97 : 1)
+        {
+            foreach (string ending in endings)
+            {
+                // One character that is not ASCII, at the end, in the middle, and regularly.
+                string ascii = new('a', length);
+                string[] texts = [ascii + ending, ascii[..100] + ending + ascii, string.Concat(Enumerable.Repeat(ascii[..20] + ending, length / 20))];
+                foreach (string text in texts)
+                {
+                    byte[] bytes = Encoding.UTF8.GetBytes(text);
+                    byte[] file = HtbApi.WriteToBytes([new WholeRecordRow { Name = text }]);
+                    Assert.Equal(Encoding.UTF8.GetString(bytes), HtbApi.Read<WholeRecordRow>().FromStream(new MemoryStream(file)).Single().Name);
+
+                    bytes[^(length / 3)] = 0xFF;
+                    bytes.CopyTo(file, file.Length - bytes.Length);
+                    Assert.Equal(Encoding.UTF8.GetString(bytes), HtbApi.Read<WholeRecordRow>().FromStream(new MemoryStream(file)).Single().Name);
+                }
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(300, 5_000)]
+    [InlineData(70_000, 40)]
+    [InlineData(400_000, 5)]
+    public async Task ByteArrayOutputOfSeveralBlocks_EqualsStreamOutput(int length, int count)
+    {
+        // Short values between the long ones, so that blocks end at different places.
+        var rows = Enumerable.Range(0, count * 2)
+            .Select(i => new WholeRecordRow { Id = i, Name = new string((char)('a' + i % 26), i % 2 == 0 ? length + i % 7 : i % 50) })
+            .ToList();
+        using var stream = new WriteOnlyStream();
+        HtbApi.Write<WholeRecordRow>().ToStream(stream, rows);
+        byte[] expected = stream.Written.ToArray();
+
+        Assert.Equal(expected, HtbApi.WriteToBytes(rows));
+        Assert.Equal(expected, await HtbApi.WriteToBytesAsync(rows, cancellationToken: TestContext.Current.CancellationToken));
+        Assert.Equal(rows, HtbApi.Read<WholeRecordRow>().FromStream(new MemoryStream(expected)));
+
+        var limit = new HtbWriteOptions { MaxOutputSize = expected.Length };
+        Assert.Equal(expected, HtbApi.WriteToBytes(rows, limit));
+        var exception = Assert.Throws<HtbException>(() => HtbApi.WriteToBytes(rows, limit with { MaxOutputSize = expected.Length - 1 }));
+        Assert.Equal(HtbErrorCode.LimitExceeded, exception.ErrorCode);
+    }
+
+    /// <summary>Not a <see cref="MemoryStream"/>, for which the writer collects the output differently.</summary>
+    private sealed class WriteOnlyStream : Stream
+    {
+        public MemoryStream Written { get; } = new();
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => Written.Write(buffer, offset, count);
+    }
+
+    [Fact]
     public async Task MixedAndDamagedText_IsReadLikeTheFrameworkDecoder()
     {
         string[] parts = ["a", "plain ASCII text", "é", "ß", "中", "上海市浦东新区", "€", "한국어", "😀", "\u0800", "\uFFFF"];

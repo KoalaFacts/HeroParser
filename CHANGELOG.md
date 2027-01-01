@@ -62,7 +62,7 @@ Reading and writing fixed-width records with `[GenerateBinder]` is faster too, w
 
 HTB is faster too. The file format is unchanged. Rebuild your app so the source generator runs again:
 
-- **HTB records**: reading types with `[GenerateBinder]` takes less time when the file has the same columns as the record, and so does writing them, to a stream or with `Htb.WriteToBytes`. Text longer than 32 bytes and text with accented or Chinese characters is decoded faster too, for every record type.
+- **HTB records**: reading types with `[GenerateBinder]` takes less time when the file has the same columns as the record, and so does writing them, to a stream or with `Htb.WriteToBytes`. Text longer than 32 bytes and text with accented or Chinese characters is decoded faster too, for every record type. Long text takes less time still, and `Htb.WriteToBytes` no longer copies its output while it grows.
 - **HTB memory**: reads and writes now allocate the records, their strings, and the result, plus a small amount for each call that barely depends on the number of rows. Before, output to a byte array or `MemoryStream` was copied several times while it grew, types without `[GenerateBinder]` boxed every value, and converting between CSV and HTB created a string for every text field.
 
 Reading and writing Excel records with `[GenerateBinder]` is faster too, and allocates far less:

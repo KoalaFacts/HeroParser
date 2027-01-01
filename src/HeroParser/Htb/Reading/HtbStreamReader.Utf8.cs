@@ -10,7 +10,7 @@ public partial class HtbStreamReader
     private const ulong NON_ASCII_BITS = 0x8080808080808080;
 
     // Longer text is rare in a table, and the methods of the framework catch up with the loop below.
-    private const int MAX_DIRECT_LENGTH = 256;
+    private const int MAX_DIRECT_LENGTH = 1024;
 
     /// <summary>
     /// Decodes UTF-8 bytes to the same string as <see cref="Encoding.UTF8"/>. ASCII values up to
@@ -20,8 +20,10 @@ public partial class HtbStreamReader
     private string DecodeUtf8(byte[] source, int start, int length)
     {
         var bytes = source.AsSpan(start, length);
-        if (length > MAX_DIRECT_LENGTH || !Vector128.IsHardwareAccelerated || !BitConverter.IsLittleEndian)
+        if (!Vector128.IsHardwareAccelerated || !BitConverter.IsLittleEndian)
             return Encoding.UTF8.GetString(bytes);
+        if (length > MAX_DIRECT_LENGTH)
+            return Ascii.IsValid(bytes) ? Encoding.Latin1.GetString(bytes) : DecodeMultiByte(source, start, length);
         if (length < 4)
             return DecodeMultiByte(source, start, length);
 
@@ -61,11 +63,20 @@ public partial class HtbStreamReader
 
     private static bool IsAscii33OrMore(ref byte source, int length)
     {
+        nuint i = 0;
+        for (; i + 128 <= (nuint)length; i += 128)
+        {
+            var block = Vector256.LoadUnsafe(ref source, i) | Vector256.LoadUnsafe(ref source, i + 32)
+                | Vector256.LoadUnsafe(ref source, i + 64) | Vector256.LoadUnsafe(ref source, i + 96);
+            if (block.ExtractMostSignificantBits() != 0)
+                return false;
+        }
+
         nuint last = (nuint)(length - 32);
-        var all = Vector256.LoadUnsafe(ref source, last);
-        for (nuint i = 0; i < last; i += 32)
-            all |= Vector256.LoadUnsafe(ref source, i);
-        return all.ExtractMostSignificantBits() == 0;
+        var rest = Vector256.LoadUnsafe(ref source, last);
+        for (; i < last; i += 32)
+            rest |= Vector256.LoadUnsafe(ref source, i);
+        return rest.ExtractMostSignificantBits() == 0;
     }
 
     private static void Widen33OrMore(Span<char> chars, ref byte source)

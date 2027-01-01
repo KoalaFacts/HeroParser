@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using HeroParser.FixedWidths;
 using HeroParser.FixedWidths.Records.Binding;
 using HeroParser.Internal;
 using Xunit;
@@ -168,6 +169,140 @@ public class FixedWidthPooledReadTests
                 Assert.Equal(expectedDate, FixedWidthUtf8BindingHelper.TryParseDateOnly(text, culture, format, out var actualDate));
                 Assert.Equal(date, actualDate);
             }
+        }
+    }
+
+    public static TheoryData<string, string, int> BlockInputs
+    {
+        get
+        {
+            var data = new TheoryData<string, string, int>();
+            foreach (string newLine in new[] { "\n", "\r\n", "\r" })
+            {
+                foreach (string encoding in new[] { "utf-8", "utf-16", "iso-8859-1" })
+                {
+                    // Shifts the rows, so that the block boundaries fall on every part of a row and its line ending.
+                    for (int shift = 0; shift < 20; shift++)
+                        data.Add(newLine, encoding, shift);
+                }
+            }
+            return data;
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(BlockInputs))]
+    public void ReadingInBlocks_GivesTheRowsOfTheText(string newLine, string encodingName, int shift)
+    {
+        var random = new Random(shift);
+        var builder = new StringBuilder(new string('h', shift)).Append(newLine);
+        for (int i = 0; i < 2_500; i++)
+        {
+            // Mostly rows of 16 characters, some blank or comment lines, and a few rows longer than a block.
+            string line = random.Next(20) switch
+            {
+                0 => "",
+                1 => "#" + new string('c', random.Next(40)),
+                2 when random.Next(20) == 0 => $"{i,8}é" + new string('x', random.Next(40_000)),
+                _ => $"{i,8}é{i % 7,-7}"
+            };
+            builder.Append(line).Append(i == 2_499 && shift % 2 == 0 ? "" : newLine);
+        }
+
+        string text = builder.ToString();
+        var encoding = Encoding.GetEncoding(encodingName);
+        var options = new FixedWidthReadOptions { SkipRows = 1, CommentCharacter = '#', TrackSourceLineNumbers = true, MaxRecordCount = int.MaxValue };
+        byte[] bytes = [.. encoding.GetPreamble(), .. encoding.GetBytes(text)];
+
+        Assert.Equal(Rows(new FixedWidthCharSpanReader(text, options)), RowsInBlocks(bytes, encoding, options));
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(8_192)]
+    [InlineData(50_000)]
+    public void ReadingInBlocks_GivesTheRecordsOfFixedLength(int recordLength)
+    {
+        string text = string.Create(recordLength * 6, 0, static (chars, _) =>
+        {
+            for (int i = 0; i < chars.Length; i++)
+                chars[i] = i % 97 == 0 ? '\n' : (char)('a' + i % 26);
+        });
+        var options = new FixedWidthReadOptions { RecordLength = recordLength, SkipRows = 1, HasHeaderRow = true, TrackSourceLineNumbers = true };
+
+        Assert.Equal(Rows(new FixedWidthCharSpanReader(text, options)), RowsInBlocks(Encoding.UTF8.GetBytes(text), Encoding.UTF8, options));
+
+        // An incomplete last record fails in the same way.
+        byte[] cut = Encoding.UTF8.GetBytes(text[..^1]);
+        var expected = Assert.Throws<FixedWidthException>(() => Rows(new FixedWidthCharSpanReader(text.AsSpan()[..^1], options)));
+        var actual = Assert.Throws<FixedWidthException>(() => RowsInBlocks(cut, Encoding.UTF8, options));
+        Assert.Equal(expected.Message, actual.Message);
+    }
+
+    [Fact]
+    public void FailingRecord_IsReportedAtTheSamePlace_WhenReadInBlocks()
+    {
+        string text = string.Concat(Enumerable.Repeat("       1abc     \n", 4_000)) + "  broken\n";
+        var expected = Record.Exception(() => FixedWidth.Read<Short>().FromText(text));
+        var actual = Record.Exception(() => FixedWidth.Read<Short>().FromStream(new MemoryStream(Encoding.UTF8.GetBytes(text))));
+
+        Assert.NotNull(expected);
+        Assert.IsType(expected.GetType(), actual);
+        Assert.Equal(expected.Message, actual.Message);
+    }
+
+    private static List<string> RowsInBlocks(byte[] bytes, Encoding encoding, FixedWidthReadOptions options)
+    {
+        using var text = PooledText.FromStreamInBlocks(new MemoryStream(bytes), encoding);
+        return Rows(new FixedWidthCharSpanReader(text, options));
+    }
+
+    private static List<string> Rows(FixedWidthCharSpanReader reader)
+    {
+        var rows = new List<string>();
+        foreach (var row in reader)
+            rows.Add($"{row.RecordNumber}/{row.SourceLineNumber}: {row.RawRecord}");
+        return rows;
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(100)]
+    [InlineData(1_300)] // Two bytes more a row than characters: just under, then over, one 64 KB read
+    [InlineData(1_400)]
+    [InlineData(5_000)]
+    public async Task AsyncRecords_EqualTheRecordsOfTheText(int count)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var text = new StringBuilder();
+        for (int i = 0; i < count; i++)
+            text.Append(CultureInfo.InvariantCulture, $"{i,8}{"名" + i,-8}{i * 0.25m,10}{new DateTime(2026, 1, 1).AddDays(i % 365):yyyy-MM-dd}2026-02-03\n");
+
+        var expected = FixedWidth.Read<Row>().FromText(text.ToString()).Records.Select(Describe).ToList();
+        byte[] bytes = Encoding.UTF8.GetBytes(text.ToString());
+        string path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllBytesAsync(path, bytes, token);
+            Assert.Equal(expected, await Collect(FixedWidth.Read<Row>().FromFileAsync(path, token)));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+
+        Assert.Equal(expected, await Collect(FixedWidth.Read<Row>().FromStreamAsync(new MemoryStream(bytes), token)));
+        Assert.Equal(expected, await Collect(FixedWidth.Read<Row>().FromStreamAsync(new DripStream(bytes), token)));
+
+        static string Describe(Row row) => string.Create(CultureInfo.InvariantCulture, $"{row.Id}|{row.Name}|{row.Price}|{row.Day:O}|{row.Date:O}");
+
+        static async Task<List<string>> Collect(IAsyncEnumerable<Row> rows)
+        {
+            var result = new List<string>();
+            await foreach (var row in rows)
+                result.Add(Describe(row));
+            return result;
         }
     }
 }

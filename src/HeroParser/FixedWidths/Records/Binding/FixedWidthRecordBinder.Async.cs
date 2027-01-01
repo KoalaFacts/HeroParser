@@ -29,7 +29,7 @@ internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinde
         "AOT",
         "IL3050:Calling members annotated with 'RequiresDynamicCodeAttribute' may break functionality when AOT compiling.",
         Justification = "Generated records preserve public property metadata for error-handler and custom-converter reflection fallback. Setters use PropertyInfo.SetValue, not runtime code generation. Ungenerated records require preserved reflection metadata.")]
-    internal static async IAsyncEnumerable<T> BindAsync(
+    internal static IAsyncEnumerable<T> BindAsync(
         FixedWidthAsyncStreamReader reader,
         CultureInfo? culture,
         FixedWidthDeserializeErrorHandler? errorHandler,
@@ -37,7 +37,7 @@ internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinde
         CustomConverterDictionary? customConverters = null,
         IProgress<FixedWidthProgress>? progress = null,
         int progressIntervalRows = 1000,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default)
     {
         var binder =
             errorHandler is null && customConverters is null &&
@@ -48,15 +48,8 @@ internal sealed partial class FixedWidthRecordBinder<T> : IFixedWidthSourceBinde
                     ? descriptorBinder!
                     : Create(culture, errorHandler, nullValues, customConverters);
 
-        await foreach (var record in BindAsync(
-            reader,
-            binder,
-            progress,
-            progressIntervalRows,
-            cancellationToken).ConfigureAwait(false))
-        {
-            yield return record;
-        }
+        // Returned as is: another iterator around it would add its cost to every record.
+        return BindAsync(reader, binder, progress, progressIntervalRows, cancellationToken);
     }
 
     /// <summary>

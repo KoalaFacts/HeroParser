@@ -55,6 +55,10 @@ Reading and writing fixed-width records with `[GenerateBinder]` is faster too, w
 - **Writing**: the generated writer now also runs with the default options, as for CSV, and with `[Validate]` rules and `OnError`.
 - **Memory**: reading and writing records now allocates only the records, their strings, the list or text that is returned, and a small amount for each call that does not grow with the number of rows. `ToFileAsync` allocates a little more for larger files. With `[Validate]`, rules on dates, nullable numbers, and number types other than `int`, `long`, `double`, and `decimal` still allocate once per value.
 - **Async writes**: `ToStreamAsync`, `ToFileAsync`, and `FixedWidth.WriteTo...Async` no longer block on the output while they write, so they also work with streams that refuse synchronous writes, such as ASP.NET Core response bodies.
+- **Large and long-text files**: `FromFile`, `FromStream`, and `ForEachFromFile` decode a small block at a time instead of the whole text, so large files need less memory. `ForEachFromFile` therefore keeps the file open while it calls your code.
+- **Async reads**: `FromFileAsync` and `FromStreamAsync` ask for up to 64 KB at a time instead of 16 KB.
+- **Rows from UTF-8**: line ends are now found with SIMD.
+- **Numbers**: with the invariant culture, doubles are read and written without the general .NET parser and formatter, with the same results. Whole numbers in right-aligned columns are written straight into place.
 
 HTB is faster too. The file format is unchanged. Rebuild your app so the source generator runs again:
 

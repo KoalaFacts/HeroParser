@@ -374,6 +374,16 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
         var field = buffer.AsSpan(bufferPosition, width);
 
         // The casts through object do not box: the JIT removes them for these exact types.
+        if ((typeof(T) == typeof(int) || typeof(T) == typeof(long)) && format is null && alignment == FieldAlignment.Right)
+        {
+            long number = typeof(T) == typeof(int) ? (int)(object)value : (long)(object)value;
+            if (number >= 0 && TryWriteDigitsAtEnd((ulong)number, field, padChar))
+            {
+                bufferPosition += width;
+                return;
+            }
+        }
+
         if (typeof(T) == typeof(decimal) && format is null &&
             new PlainDecimal(culture).TryFormatAtEnd((decimal)(object)value, field, out int start))
         {
@@ -391,7 +401,7 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
             return;
         }
 
-        if (TryFormat(value, field, format, out int length))
+        if (TryFormatPlainDouble(value, width, format, out int length) || TryFormat(value, field, format, out length))
         {
             formatter.AlignInPlace(field, length, alignment, padChar);
             bufferPosition += width;
@@ -399,6 +409,39 @@ public sealed class FixedWidthStreamWriter : IDisposable, IAsyncDisposable
         }
 
         WriteOverflowingValue(value, width, alignment, padChar, format);
+    }
+
+    // Digits without a sign are the same in every culture. Written from the end they need no move to the right.
+    private static bool TryWriteDigitsAtEnd(ulong digits, Span<char> field, char padChar)
+    {
+        int position = field.Length;
+        do
+        {
+            if (position == 0)
+                return false;
+            ulong rest = digits / 10;
+            field[--position] = (char)('0' + (uint)(digits - rest * 10));
+            digits = rest;
+        }
+        while (digits != 0);
+
+        field[..position].Fill(padChar);
+        return true;
+    }
+
+    // Needs more room than the field may have, and must not flush to get it: a record that fails is taken back.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TryFormatPlainDouble<T>(T value, int width, string? format, out int length)
+    {
+        length = 0;
+        if (typeof(T) != typeof(double) || format is not null || !ReferenceEquals(culture, CultureInfo.InvariantCulture) ||
+            buffer.Length - bufferPosition < PlainNumberText.MAX_LENGTH)
+        {
+            return false;
+        }
+
+        length = PlainNumberText.Write(ref buffer[bufferPosition], (double)(object)value!);
+        return length != PlainNumberText.NOT_WRITTEN && length <= width;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -366,4 +366,91 @@ public class FixedWidthDirectRecordWriterTests
         Assert.Equal("Id", contexts[0].MemberName);
         Assert.Equal(12345, contexts[0].Value);
     }
+
+    [Theory]
+    [InlineData(OverflowBehavior.Truncate)]
+    [InlineData(OverflowBehavior.Throw)]
+    public void Integers_EqualTheirText(OverflowBehavior overflow)
+    {
+        long[] values = [0, 1, 9, 10, 99, 100, 12345, int.MaxValue, 1L + int.MaxValue, long.MaxValue, -1, -10, int.MinValue, long.MinValue];
+        var options = new FixedWidthWriteOptions { OverflowBehavior = overflow };
+
+        foreach (long value in values)
+        {
+            foreach (int width in new[] { 1, 2, 3, 5, 10, 19, 20, 25 })
+            {
+                foreach (var alignment in Enum.GetValues<FieldAlignment>())
+                {
+                    string expected = Write(writer => writer.WriteField(value.ToString(CultureInfo.InvariantCulture), width, alignment, '*'));
+                    Assert.Equal(expected, Write(writer => writer.WriteField(value, width, alignment, '*')));
+                    if (value is >= int.MinValue and <= int.MaxValue)
+                        Assert.Equal(expected, Write(writer => writer.WriteField((int)value, width, alignment, '*')));
+                }
+            }
+        }
+
+        string Write(Action<FixedWidthStreamWriter> write)
+        {
+            var text = new StringWriter();
+            try
+            {
+                using var writer = new FixedWidthStreamWriter(text, options, leaveOpen: true);
+                write(writer);
+                writer.Flush();
+            }
+            catch (FixedWidthException exception)
+            {
+                return exception.ErrorCode.ToString();
+            }
+
+            return text.ToString();
+        }
+    }
+
+    [GenerateBinder]
+    public class Real
+    {
+        [PositionalMap(Start = 0, Length = 26, Alignment = FieldAlignment.Right)] public double Value { get; set; }
+        [PositionalMap(Start = 26, Length = 12)] public double Short { get; set; }
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("de-DE")]
+    public void Doubles_EqualTheFramework(string cultureName)
+    {
+        var culture = CultureInfo.GetCultureInfo(cultureName);
+        var random = new Random(7);
+        var values = new List<double> { 0, -0.0, 1, -1, 0.1, 1e-5, 1e15, 1e22, 123456789.125, double.MaxValue, double.Epsilon, double.NaN, double.PositiveInfinity, double.NegativeInfinity };
+        for (int i = 0; i < 2_000; i++)
+        {
+            values.Add(BitConverter.Int64BitsToDouble(random.NextInt64()));
+            values.Add(Math.Round(random.NextDouble() * 100_000, i % 8) * (i % 3 - 1));
+            values.Add(random.NextDouble());
+        }
+
+        var records = values.Select(value => new Real { Value = value, Short = value }).ToList();
+        string text = FixedWidth.Write<Real>().WithCulture(culture).WithNewLine("\n").ToText(records);
+        var expected = new StringBuilder();
+        foreach (double value in values)
+        {
+            string number = value.ToString(culture);
+            expected.Append(number.PadLeft(26)).Append((number.Length > 12 ? number[..12] : number).PadRight(12)).Append('\n');
+        }
+
+        Assert.Equal(expected.ToString(), text);
+
+        var read = FixedWidth.Read<Real>().WithCulture(culture).FromText(string.Concat(values.Select(value => value.ToString(culture).PadLeft(26) + "1".PadRight(12) + "\n"))).Records;
+        // Through text, because a NaN loses its other bits there.
+        Assert.Equal(values.Select(value => BitConverter.DoubleToInt64Bits(double.Parse(value.ToString(culture), culture))), read.Select(record => BitConverter.DoubleToInt64Bits(record.Value)));
+    }
+
+    [Theory]
+    [InlineData("\u0131\u0132")] // the low bytes are digits
+    [InlineData("1\uFF11")]
+    [InlineData("1.2.3")]
+    [InlineData(".")]
+    [InlineData("-")]
+    public void TextThatIsNoDouble_IsRejected(string number)
+        => Assert.ThrowsAny<FixedWidthException>(() => FixedWidth.Read<Real>().FromText(number.PadLeft(26) + "1".PadRight(12)));
 }

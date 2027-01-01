@@ -27,6 +27,7 @@ tests/
   HeroParser.AotTests/         # AOT compatibility tests
 benchmarks/
   HeroParser.Benchmarks/       # BenchmarkDotNet perf tests (vs Sep 0.19.0)
+  HeroParser.Comparisons/      # Every format against the other .NET libraries; run by hand, not a release requirement
 examples/                      # Example projects
 docs/                          # User documentation, one page per format; docs/perf/ holds benchmark evidence
 npm/                           # npm workspace: WebAssembly package, browser demo, WASM tests

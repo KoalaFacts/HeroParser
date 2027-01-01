@@ -52,6 +52,7 @@ dlldata.c
 
 # Benchmark Results
 BenchmarkDotNet.Artifacts/
+comparison-results/
 # BenchmarkDotNet 0.16 builds generated benchmark projects here
 .bdn/
 

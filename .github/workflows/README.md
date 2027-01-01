@@ -182,6 +182,17 @@ This directory contains automated CI/CD workflows for HeroParser.
 
 ---
 
+### 🏁 [library-comparison.yml](./library-comparison.yml) - Library Comparison
+
+**Triggers:**
+- Manual `workflow_dispatch`, with an optional name filter
+
+**What it does:**
+- Runs [HeroParser.Comparisons](../../benchmarks/HeroParser.Comparisons/README.md) on Linux, Windows and macOS runners, x64 and ARM64, and puts each report in the job summary
+- Not a release requirement: it reports the current standing and fails only when a library reads or writes wrong values
+
+---
+
 ### 📊 [benchmarks.yml](./benchmarks.yml) - Performance Benchmarks
 
 **Triggers:**

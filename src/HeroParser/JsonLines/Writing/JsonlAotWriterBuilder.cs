@@ -127,7 +127,7 @@ public sealed class JsonlAotWriterBuilder<T>
         }
 
         using var stream = new MemoryStream(capacity);
-        WriteToStreamInternal(stream, records, leaveOpen: true);
+        WriteToStreamInternal(stream, records, leaveOpen: true, combineWrites: true);
         return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
     }
 
@@ -137,7 +137,7 @@ public sealed class JsonlAotWriterBuilder<T>
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(records);
         using var stream = new CompressedFile(path).OpenWrite();
-        WriteToStreamInternal(stream, records, leaveOpen: false);
+        WriteToStreamInternal(stream, records, leaveOpen: false, combineWrites: true);
     }
 
     /// <summary>Serializes records to an existing stream.</summary>
@@ -145,7 +145,7 @@ public sealed class JsonlAotWriterBuilder<T>
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
-        WriteToStreamInternal(stream, records, leaveOpen);
+        WriteToStreamInternal(stream, records, leaveOpen, JsonlStreamWriter.AreInMemory(records));
     }
 
     /// <summary>Asynchronously serializes an <see cref="IEnumerable{T}"/> sequence of records to a file.</summary>
@@ -156,7 +156,7 @@ public sealed class JsonlAotWriterBuilder<T>
         cancellationToken.ThrowIfCancellationRequested();
         var stream = new CompressedFile(path).OpenWrite(bufferSize: 4096, FileOptions.Asynchronous);
         await using var streamDisposal = stream.ConfigureAwait(false);
-        await WriteToStreamInternalAsync(stream, records, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+        await WriteToStreamInternalAsync(stream, records, leaveOpen: true, combineWrites: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Asynchronously serializes records to a file.</summary>
@@ -167,7 +167,7 @@ public sealed class JsonlAotWriterBuilder<T>
         cancellationToken.ThrowIfCancellationRequested();
         var stream = new CompressedFile(path).OpenWrite(bufferSize: 4096, FileOptions.Asynchronous);
         await using var streamDisposal = stream.ConfigureAwait(false);
-        await WriteToStreamInternalAsync(stream, records, leaveOpen: true, cancellationToken).ConfigureAwait(false);
+        await WriteToStreamInternalAsync(stream, records, leaveOpen: true, combineWrites: true, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>Asynchronously serializes an <see cref="IEnumerable{T}"/> sequence of records to an existing stream.</summary>
@@ -175,7 +175,7 @@ public sealed class JsonlAotWriterBuilder<T>
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
-        return WriteToStreamInternalAsync(stream, records, leaveOpen, cancellationToken);
+        return WriteToStreamInternalAsync(stream, records, leaveOpen, JsonlStreamWriter.AreInMemory(records), cancellationToken);
     }
 
     /// <summary>Asynchronously serializes records to an existing stream.</summary>
@@ -183,12 +183,12 @@ public sealed class JsonlAotWriterBuilder<T>
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
-        return WriteToStreamInternalAsync(stream, records, leaveOpen, cancellationToken);
+        return WriteToStreamInternalAsync(stream, records, leaveOpen, combineWrites: false, cancellationToken);
     }
 
-    private void WriteToStreamInternal(Stream stream, IEnumerable<T> records, bool leaveOpen)
+    private void WriteToStreamInternal(Stream stream, IEnumerable<T> records, bool leaveOpen, bool combineWrites)
     {
-        using var writer = new JsonlStreamWriter(stream, BuildOptions(), leaveOpen);
+        using var writer = new JsonlStreamWriter(stream, BuildOptions(), leaveOpen) { CombinesWrites = combineWrites };
         foreach (T record in records)
         {
             writer.WriteRecord(record, typeInfo);
@@ -196,9 +196,9 @@ public sealed class JsonlAotWriterBuilder<T>
         writer.Flush();
     }
 
-    private async ValueTask WriteToStreamInternalAsync(Stream stream, IEnumerable<T> records, bool leaveOpen, CancellationToken cancellationToken)
+    private async ValueTask WriteToStreamInternalAsync(Stream stream, IEnumerable<T> records, bool leaveOpen, bool combineWrites, CancellationToken cancellationToken)
     {
-        var writer = new JsonlStreamWriter(stream, BuildOptions(), leaveOpen);
+        var writer = new JsonlStreamWriter(stream, BuildOptions(), leaveOpen) { CombinesWrites = combineWrites };
         await using var writerDisposal = writer.ConfigureAwait(false);
         foreach (T record in records)
         {
@@ -208,9 +208,9 @@ public sealed class JsonlAotWriterBuilder<T>
         await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
-    private async ValueTask WriteToStreamInternalAsync(Stream stream, IAsyncEnumerable<T> records, bool leaveOpen, CancellationToken cancellationToken)
+    private async ValueTask WriteToStreamInternalAsync(Stream stream, IAsyncEnumerable<T> records, bool leaveOpen, bool combineWrites, CancellationToken cancellationToken)
     {
-        var writer = new JsonlStreamWriter(stream, BuildOptions(), leaveOpen);
+        var writer = new JsonlStreamWriter(stream, BuildOptions(), leaveOpen) { CombinesWrites = combineWrites };
         await using var writerDisposal = writer.ConfigureAwait(false);
         await foreach (T record in records.WithCancellation(cancellationToken).ConfigureAwait(false))
         {

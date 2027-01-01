@@ -6,7 +6,7 @@ All notable changes to HeroParser are documented in this file. This project foll
 
 ## [3.1.0] - 2026-12-27
 
-HeroParser 3.1.0 speeds up reading and writing CSV, fixed-width, HTB, and Excel records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
+HeroParser 3.1.0 speeds up reading and writing CSV, fixed-width, HTB, Excel, and JSONL records and async CSV, JSONL, and fixed-width reading, adds a local MCP server for AI clients to the CLI, lets the CLI convert fixed-width files, and fixes several problems in CLI conversions and in CSV files with comments. It has no breaking API changes from 3.0.0.
 
 ### Added
 - `heroparser mcp [directory ...]` runs a local MCP (Model Context Protocol) server, so AI clients such as Claude Code or VS Code can inspect, validate, profile, read, and convert tabular files in the directories you list. It writes files only when converting, and never overwrites one. The native binaries include it; the .NET tool needs the .NET 10 runtime or later for it. It supports protocol versions 2026-07-28 and 2025-11-25. See [the CLI guide](docs/cli.md#310-mcp-ai).
@@ -32,6 +32,9 @@ These are medians on one Windows 11 computer with .NET 10 and four-column rows. 
 - **CSV files and streams into records**: `FromFileAsync` and `FromStreamAsync` now read through a 128 KB buffer instead of 4 KB at a time, and no longer do async work for each record that is already in memory. Records from a live stream still arrive as soon as they are available. The first read in a process allocates about 120 KB more; later reads reuse the buffer.
 - **CSV from a `Pipe` or network body**: the fast SIMD scanner now also runs when the data arrives in several segments. This does not speed up `PipeReader.Create(stream)` over your own file. There, a 64 KB buffer helps; see the performance tip in [PipeReader integration](docs/csv.md#63-pipereader-integration).
 - **JSONL files and streams**: async reads now ask for up to 64 KB at a time instead of 4 KB.
+- **JSONL records with `[GenerateBinder]`**: generated code now reads and writes common lines itself, also when you pass a `JsonTypeInfo<T>` or plain `JsonSerializerOptions`. Unusual input and custom serializer settings still go through `System.Text.Json`, and the results are the same. Rebuild your project to get the new generated code. Records without `[GenerateBinder]` gain less.
+- **JSONL memory use**: reading or writing records with `[GenerateBinder]` now allocates only the records and their strings, plus a fixed 200 to 1,600 bytes per call. Before, `FromText`, `DeserializeRecords`, and `WriteToText` made a second copy of the whole text, and checking `[Validate]` rules allocated for every record.
+- **JSONL output**: records written to a file or text, or from an in-memory collection, are now combined into larger writes instead of one write per record. Records from a lazy source to your own stream are still written one by one.
 
 Reading and writing CSV records with `[GenerateBinder]` is also faster, most of all for records with dates and for writes with the default options:
 
@@ -78,6 +81,8 @@ Earlier changes in this release, as less time than the code before each change, 
 - HTB now fills records that are structs in every case. Before, all their properties silently kept their default values.
 - Reading HTB with `OnError` or lenient validation now continues with the next record after skipping one with an invalid value, or one whose constructor or property setter throws. Before, it continued in the middle of the skipped record, so later records could fail or contain wrong values.
 - `[Validate]` with `MinLength` or `MaxLength` on a `float[]` property of a `[GenerateBinder]` type now compiles, and HTB reads check the array length. Before, the generated HTB binder failed with CS8121.
+- `Jsonl.Read<T>().FromFile(path)` now closes the file after the last record, even if you never dispose the reader. The same goes for a stream opened with `leaveOpen: false`.
+- JSONL stream reads now accept a line of exactly the maximum size when it ends with a carriage return and line feed.
 - `heroparser convert` from CSV/TSV to JSONL now accepts line breaks inside quoted fields and up to 16,384 columns instead of 100, and no longer stops at 100,000 rows. A single row can be at most 512 KiB. The library's `CsvToJsonlOptions` defaults are unchanged.
 - `heroparser convert` now keeps an existing output file if the conversion fails, instead of leaving it damaged. This fixes CSV/TSV to JSONL, JSONL to CSV/TSV, and Excel to CSV or JSONL; the other conversions already did this.
 - `Csv.CreateAsyncStreamReader` no longer returns extra rows when a comment character is set and a read ends inside a comment line.

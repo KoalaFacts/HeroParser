@@ -24,6 +24,21 @@ internal sealed class JsonlTypeInfoRecordValidator
 
     public static JsonlTypeInfoRecordValidator Instance { get; } = new();
 
+    /// <summary>Gets how many members have rules, or -1 when only <see cref="Validate"/> can tell what to check.</summary>
+    public static int CountRules(JsonTypeInfo typeInfo)
+    {
+        try
+        {
+            ContractResolution resolution = cache.GetValue(typeInfo, ResolveContract);
+            return resolution is { HasTrimmedMetadata: false, RequiresEmptyObjectCheck: false } ? resolution.Properties.Length : -1;
+        }
+        catch (JsonlException)
+        {
+            // Strict validation cannot enforce this contract. The first strict record reports that.
+            return -1;
+        }
+    }
+
     public bool Validate<T>(
         T record,
         JsonTypeInfo typeInfo,

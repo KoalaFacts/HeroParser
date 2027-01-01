@@ -1,8 +1,9 @@
 using System;
-using System.Buffers;
 using System.Diagnostics.CodeAnalysis;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.Json.Serialization.Metadata;
@@ -14,21 +15,25 @@ using HeroParser.Validation;
 namespace HeroParser.JsonLines.Writing;
 
 /// <summary>
-/// Low-level JSONL stream writer. Serializes each record via <see cref="Utf8JsonWriter"/> and emits a configurable newline.
+/// Low-level JSONL stream writer. Serializes each record as <see cref="JsonSerializer"/> does and emits a configurable newline.
 /// </summary>
 public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
 {
+    // Combined writes go to the stream once this many bytes are ready.
+    private const int COMBINED_WRITE_SIZE = 32 * 1024;
+
     private readonly Stream stream;
     private readonly bool leaveOpen;
-    private readonly ArrayBufferWriter<byte> bufferWriter = new();
-    private readonly Utf8JsonWriter writer;
+    private readonly JsonlOutputBuffer output = new();
+    private Utf8JsonWriter? writer;
     private readonly byte[] newlineBytes;
     private readonly JsonlWriteOptions options;
     private JsonSerializerOptions? effectiveSerializerOptions;
-    private long jsonBytesCommitted;
-    private long newlineBytesWritten;
+    private object? generatedWriter;
+    private object? generatedWriterKey;
     private long recordIndex;
     private bool needsTrailingNewline;
+    private (long Records, long Bytes, bool NeedsTrailingNewline) delivered;
     private bool disposed;
 
     /// <summary>
@@ -46,20 +51,24 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
         this.options.Validate();
 
         newlineBytes = Encoding.UTF8.GetBytes(this.options.NewLine);
-
-        writer = new Utf8JsonWriter(bufferWriter, new JsonWriterOptions
-        {
-            Indented = false,
-            SkipValidation = false,
-            Encoder = this.options.SerializerOptions?.Encoder
-        });
     }
+
+    /// <summary>
+    /// Gets whether records may wait in memory for later ones, so that the stream sees fewer and larger writes.
+    /// </summary>
+    internal bool CombinesWrites { get; init; }
+
+    /// <summary>
+    /// Whether all records exist already. If not, the source may be slow, and each record should reach a caller's stream at once.
+    /// </summary>
+    internal static bool AreInMemory<T>(IEnumerable<T> records)
+        => records is ICollection<T> or IReadOnlyCollection<T> or System.Collections.ICollection;
 
     /// <summary>Gets the number of records successfully written.</summary>
     public long RecordsWritten { get; private set; }
 
     /// <summary>Gets the total byte count written to the underlying stream.</summary>
-    public long BytesWritten => jsonBytesCommitted + newlineBytesWritten;
+    public long BytesWritten { get; private set; }
 
     /// <summary>
     /// Writes a record using a <see cref="JsonTypeInfo{T}"/> (AOT-safe).
@@ -68,28 +77,8 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         ArgumentNullException.ThrowIfNull(typeInfo);
-        EnforcePreWriteLimits();
-        long currentIndex = recordIndex++;
-
-        bufferWriter.Clear();
-        writer.Reset(bufferWriter);
-
-        try
-        {
-            JsonSerializer.Serialize(writer, value, typeInfo);
-            writer.Flush();
-        }
-        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
-        {
-            HandleSerializeFailure(ex, currentIndex);
-            return;
-        }
-
-        bool requiresEmptyObjectCheck = ValidateAotRecord(value, typeInfo, currentIndex);
-        if (requiresEmptyObjectCheck && !JsonlTypeInfoRecordValidator.IsEmptyJsonObject(bufferWriter.WrittenSpan))
-            throw JsonlTypeInfoRecordValidator.CreateUnsupportedStrictContractException(value?.GetType() ?? typeInfo.Type);
-
-        CommitRecord();
+        if (TryAppendRecord(value, typeInfo) && MustWriteOut)
+            WriteOut();
     }
 
     /// <summary>
@@ -100,59 +89,25 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
     public void WriteRecord<T>(T value)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        EnforcePreWriteLimits();
-        long currentIndex = recordIndex++;
-
-        bufferWriter.Clear();
-        writer.Reset(bufferWriter);
-
-        try
-        {
-            JsonSerializer.Serialize(writer, value, GetEffectiveSerializerOptions());
-            writer.Flush();
-        }
-        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
-        {
-            HandleSerializeFailure(ex, currentIndex);
-            return;
-        }
-
-        bool requiresEmptyObjectCheck = ValidateReflectionRecord(value, currentIndex);
-        if (requiresEmptyObjectCheck && !JsonlTypeInfoRecordValidator.IsEmptyJsonObject(bufferWriter.WrittenSpan))
-            throw JsonlTypeInfoRecordValidator.CreateUnsupportedStrictContractException(value?.GetType() ?? typeof(T));
-
-        CommitRecord();
+        if (TryAppendRecord(value) && MustWriteOut)
+            WriteOut();
     }
 
     /// <summary>
     /// Asynchronously writes a record using a <see cref="JsonTypeInfo{T}"/>.
     /// </summary>
-    public async ValueTask WriteRecordAsync<T>(T value, JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken = default)
+    public ValueTask WriteRecordAsync<T>(T value, JsonTypeInfo<T> typeInfo, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        ArgumentNullException.ThrowIfNull(typeInfo);
-        EnforcePreWriteLimits();
-        long currentIndex = recordIndex++;
-
-        bufferWriter.Clear();
-        writer.Reset(bufferWriter);
-
         try
         {
-            JsonSerializer.Serialize(writer, value, typeInfo);
-            writer.Flush();
+            ObjectDisposedException.ThrowIf(disposed, this);
+            ArgumentNullException.ThrowIfNull(typeInfo);
+            return TryAppendRecord(value, typeInfo) && MustWriteOut ? WriteOutAsync(cancellationToken) : ValueTask.CompletedTask;
         }
-        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
+        catch (Exception ex)
         {
-            HandleSerializeFailure(ex, currentIndex);
-            return;
+            return ValueTask.FromException(ex);
         }
-
-        bool requiresEmptyObjectCheck = ValidateAotRecord(value, typeInfo, currentIndex);
-        if (requiresEmptyObjectCheck && !JsonlTypeInfoRecordValidator.IsEmptyJsonObject(bufferWriter.WrittenSpan))
-            throw JsonlTypeInfoRecordValidator.CreateUnsupportedStrictContractException(value?.GetType() ?? typeInfo.Type);
-
-        await CommitRecordAsync(cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -160,32 +115,228 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
     /// </summary>
     [RequiresUnreferencedCode("JSONL serialization without a JsonTypeInfo<T> uses reflection. Use the JsonTypeInfo<T> overload for AOT.")]
     [RequiresDynamicCode("JSONL serialization without a JsonTypeInfo<T> uses runtime code generation.")]
-    public async ValueTask WriteRecordAsync<T>(T value, CancellationToken cancellationToken = default)
+    public ValueTask WriteRecordAsync<T>(T value, CancellationToken cancellationToken = default)
     {
-        ObjectDisposedException.ThrowIf(disposed, this);
-        EnforcePreWriteLimits();
-        long currentIndex = recordIndex++;
-
-        bufferWriter.Clear();
-        writer.Reset(bufferWriter);
-
         try
         {
-            JsonSerializer.Serialize(writer, value, GetEffectiveSerializerOptions());
-            writer.Flush();
+            ObjectDisposedException.ThrowIf(disposed, this);
+            return TryAppendRecord(value) && MustWriteOut ? WriteOutAsync(cancellationToken) : ValueTask.CompletedTask;
         }
-        catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
+        catch (Exception ex)
         {
-            HandleSerializeFailure(ex, currentIndex);
-            return;
+            return ValueTask.FromException(ex);
         }
-
-        bool requiresEmptyObjectCheck = ValidateReflectionRecord(value, currentIndex);
-        if (requiresEmptyObjectCheck && !JsonlTypeInfoRecordValidator.IsEmptyJsonObject(bufferWriter.WrittenSpan))
-            throw JsonlTypeInfoRecordValidator.CreateUnsupportedStrictContractException(value?.GetType() ?? typeof(T));
-
-        await CommitRecordAsync(cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// Gets whether all output stays in memory for <see cref="GetText"/>, and nothing goes to the stream.
+    /// </summary>
+    internal bool KeepsOutput { get; init; }
+
+    /// <summary>Gets the text of all records. Requires <see cref="KeepsOutput"/>.</summary>
+    internal string GetText() => Encoding.UTF8.GetString(output.WrittenMemory.Span);
+
+    private bool MustWriteOut => !KeepsOutput && (!CombinesWrites || output.Length >= COMBINED_WRITE_SIZE);
+
+    /// <summary>Appends a record to the output buffer.</summary>
+    /// <returns><see langword="false"/> when the error handler skipped the record.</returns>
+    private bool TryAppendRecord<T>(T value, JsonTypeInfo<T> typeInfo)
+    {
+        EnforcePreWriteLimits();
+        long currentIndex = recordIndex++;
+        int start = output.Length;
+        int jsonStart = BeginRecord();
+        bool appended = false;
+        try
+        {
+            bool needsValidation = true;
+            try
+            {
+                if (!ReferenceEquals(generatedWriterKey, typeInfo))
+                {
+                    generatedWriter = JsonlGeneratedWriter<T>.Create(typeInfo);
+                    generatedWriterKey = typeInfo;
+                }
+                if (generatedWriter is JsonlGeneratedWriter<T> generated && generated.TryWrite(value, output, Encoder))
+                    needsValidation = generated.NeedsValidation(value);
+                else
+                    SerializeTo(jsonStart, value, typeInfo);
+            }
+            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
+            {
+                HandleSerializeFailure(ex, currentIndex);
+                return false;
+            }
+
+            if (needsValidation
+                && ValidateAotRecord(value, typeInfo, currentIndex, output.WrittenMemory.Span[jsonStart..])
+                && !JsonlTypeInfoRecordValidator.IsEmptyJsonObject(output.WrittenMemory.Span[jsonStart..]))
+            {
+                throw JsonlTypeInfoRecordValidator.CreateUnsupportedStrictContractException(value?.GetType() ?? typeInfo.Type);
+            }
+
+            CompleteRecord(start);
+            appended = true;
+            return true;
+        }
+        finally
+        {
+            if (!appended)
+                output.Truncate(start);
+        }
+    }
+
+    /// <summary>Appends a record to the output buffer, using reflection when no generated writer applies.</summary>
+    /// <returns><see langword="false"/> when the error handler skipped the record.</returns>
+    [RequiresUnreferencedCode("JSONL serialization without a JsonTypeInfo<T> uses reflection. Use the JsonTypeInfo<T> overload for AOT.")]
+    [RequiresDynamicCode("JSONL serialization without a JsonTypeInfo<T> uses runtime code generation.")]
+    private bool TryAppendRecord<T>(T value)
+    {
+        EnforcePreWriteLimits();
+        long currentIndex = recordIndex++;
+        int start = output.Length;
+        int jsonStart = BeginRecord();
+        bool appended = false;
+        try
+        {
+            bool needsValidation = true;
+            try
+            {
+                JsonSerializerOptions serializerOptions = GetEffectiveSerializerOptions();
+                if (!ReferenceEquals(generatedWriterKey, typeof(T)))
+                {
+                    if (!serializerOptions.IsReadOnly)
+                        serializerOptions.MakeReadOnly(populateMissingResolver: true);
+                    generatedWriter = JsonlGeneratedWriter<T>.Create(serializerOptions.GetTypeInfo(typeof(T)));
+                    generatedWriterKey = typeof(T);
+                }
+                if (generatedWriter is JsonlGeneratedWriter<T> generated && generated.TryWrite(value, output, Encoder))
+                {
+                    needsValidation = generated.NeedsValidation(value);
+                }
+                else
+                {
+                    Utf8JsonWriter target = ResetWriter(jsonStart);
+                    JsonSerializer.Serialize(target, value, serializerOptions);
+                    target.Flush();
+                }
+            }
+            catch (Exception ex) when (ex is not (OutOfMemoryException or OperationCanceledException))
+            {
+                HandleSerializeFailure(ex, currentIndex);
+                return false;
+            }
+
+            if (needsValidation
+                && ValidateReflectionRecord(value, currentIndex, output.WrittenMemory.Span[jsonStart..])
+                && !JsonlTypeInfoRecordValidator.IsEmptyJsonObject(output.WrittenMemory.Span[jsonStart..]))
+            {
+                throw JsonlTypeInfoRecordValidator.CreateUnsupportedStrictContractException(value?.GetType() ?? typeof(T));
+            }
+
+            CompleteRecord(start);
+            appended = true;
+            return true;
+        }
+        finally
+        {
+            if (!appended)
+                output.Truncate(start);
+        }
+    }
+
+    private JavaScriptEncoder? Encoder => options.SerializerOptions?.Encoder;
+
+    private void SerializeTo<T>(int jsonStart, T value, JsonTypeInfo<T> typeInfo)
+    {
+        Utf8JsonWriter target = ResetWriter(jsonStart);
+        JsonSerializer.Serialize(target, value, typeInfo);
+        target.Flush();
+    }
+
+    private Utf8JsonWriter ResetWriter(int jsonStart)
+    {
+        output.Truncate(jsonStart);
+        if (writer is null)
+        {
+            writer = new Utf8JsonWriter(output, new JsonWriterOptions
+            {
+                Indented = false,
+                SkipValidation = false,
+                Encoder = Encoder
+            });
+        }
+        else
+        {
+            writer.Reset(output);
+        }
+        return writer;
+    }
+
+    /// <summary>Separates the next record from the one before it, and returns where its JSON starts.</summary>
+    private int BeginRecord()
+    {
+        if (needsTrailingNewline)
+            output.Write(newlineBytes);
+        return output.Length;
+    }
+
+    private void CompleteRecord(int start)
+    {
+        long added = output.Length - start;
+        long finalNewline = options.WriteFinalNewline ? newlineBytes.Length : 0;
+        EnforceMaxOutputSize(BytesWritten + added + finalNewline);
+        BytesWritten += added;
+        RecordsWritten++;
+        needsTrailingNewline = true;
+    }
+
+    private void WriteOut()
+    {
+        if (output.Length == 0 || KeepsOutput)
+            return;
+        try
+        {
+            stream.Write(output.WrittenMemory.Span);
+            MarkDelivered();
+        }
+        catch
+        {
+            RestoreDelivered();
+            throw;
+        }
+        finally
+        {
+            // After a failure nobody knows how much arrived, so the bytes are never sent again.
+            output.Truncate(0);
+        }
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    private async ValueTask WriteOutAsync(CancellationToken cancellationToken)
+    {
+        if (output.Length == 0 || KeepsOutput)
+            return;
+        try
+        {
+            await stream.WriteAsync(output.WrittenMemory, cancellationToken).ConfigureAwait(false);
+            MarkDelivered();
+        }
+        catch
+        {
+            RestoreDelivered();
+            throw;
+        }
+        finally
+        {
+            output.Truncate(0);
+        }
+    }
+
+    private void MarkDelivered() => delivered = (RecordsWritten, BytesWritten, needsTrailingNewline);
+
+    /// <summary>Forgets the records of a failed write, so that the caller can write them again.</summary>
+    private void RestoreDelivered() => (RecordsWritten, BytesWritten, needsTrailingNewline) = delivered;
 
     private JsonSerializerOptions GetEffectiveSerializerOptions()
         => effectiveSerializerOptions ??= BigIntegerJsonConverter.ResolveOptions(options.SerializerOptions);
@@ -199,11 +350,11 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
         if (options.WriteFinalNewline && needsTrailingNewline)
         {
             EnforceMaxOutputSize(BytesWritten + newlineBytes.Length);
-            stream.Write(newlineBytes, 0, newlineBytes.Length);
-            newlineBytesWritten += newlineBytes.Length;
+            output.Write(newlineBytes);
+            BytesWritten += newlineBytes.Length;
             needsTrailingNewline = false;
         }
-        writer.Flush();
+        WriteOut();
         stream.Flush();
     }
 
@@ -216,11 +367,11 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
         if (options.WriteFinalNewline && needsTrailingNewline)
         {
             EnforceMaxOutputSize(BytesWritten + newlineBytes.Length);
-            await stream.WriteAsync(newlineBytes.AsMemory(), cancellationToken).ConfigureAwait(false);
-            newlineBytesWritten += newlineBytes.Length;
+            output.Write(newlineBytes);
+            BytesWritten += newlineBytes.Length;
             needsTrailingNewline = false;
         }
-        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+        await WriteOutAsync(cancellationToken).ConfigureAwait(false);
         await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
@@ -247,7 +398,7 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
             && typeInfo.Options.DefaultIgnoreCondition == JsonIgnoreCondition.Never
             && typeInfo.Options.Converters.Count == 0;
 
-    private bool ValidateAotRecord<T>(T value, JsonTypeInfo<T> typeInfo, long currentIndex)
+    private bool ValidateAotRecord<T>(T value, JsonTypeInfo<T> typeInfo, long currentIndex, ReadOnlySpan<byte> json)
     {
         if (options.ValidationMode != ValidationMode.Strict || value is null)
             return false;
@@ -264,12 +415,12 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
             return false;
         }
 
-        return JsonlTypeInfoRecordValidator.Instance.Validate(value, effectiveTypeInfo, bufferWriter.WrittenSpan, rowNumber, validator);
+        return JsonlTypeInfoRecordValidator.Instance.Validate(value, effectiveTypeInfo, json, rowNumber, validator);
     }
 
     [RequiresUnreferencedCode("JSONL write validation without [GenerateBinder] uses reflection to inspect [Validate] attributes.")]
     [RequiresDynamicCode("JSONL serialization without a JsonTypeInfo<T> uses runtime code generation.")]
-    private bool ValidateReflectionRecord<T>(T value, long currentIndex)
+    private bool ValidateReflectionRecord<T>(T value, long currentIndex, ReadOnlySpan<byte> json)
     {
         if (options.ValidationMode != ValidationMode.Strict || value is null)
             return false;
@@ -280,53 +431,11 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
             effectiveOptions.MakeReadOnly(populateMissingResolver: true);
         JsonTypeInfo declaredTypeInfo = effectiveOptions.GetTypeInfo(typeof(T));
         JsonTypeInfo effectiveTypeInfo = JsonlTypeInfoRecordValidator.ResolveEffectiveWriteTypeInfo(value, declaredTypeInfo);
-        return JsonlTypeInfoRecordValidator.Instance.Validate(value, effectiveTypeInfo, bufferWriter.WrittenSpan, rowNumber);
-    }
-
-    private void CommitRecord()
-    {
-        ReadOnlySpan<byte> data = bufferWriter.WrittenSpan;
-        long pendingNewline = needsTrailingNewline ? newlineBytes.Length : 0;
-        long finalNewline = options.WriteFinalNewline ? newlineBytes.Length : 0;
-        EnforceMaxOutputSize(BytesWritten + pendingNewline + data.Length + finalNewline);
-
-        if (needsTrailingNewline)
-        {
-            stream.Write(newlineBytes, 0, newlineBytes.Length);
-            newlineBytesWritten += newlineBytes.Length;
-            needsTrailingNewline = false;
-        }
-
-        stream.Write(data);
-        jsonBytesCommitted += data.Length;
-        RecordsWritten++;
-        needsTrailingNewline = true;
-    }
-
-    private async ValueTask CommitRecordAsync(CancellationToken cancellationToken)
-    {
-        ReadOnlyMemory<byte> data = bufferWriter.WrittenMemory;
-        long pendingNewline = needsTrailingNewline ? newlineBytes.Length : 0;
-        long finalNewline = options.WriteFinalNewline ? newlineBytes.Length : 0;
-        EnforceMaxOutputSize(BytesWritten + pendingNewline + data.Length + finalNewline);
-
-        if (needsTrailingNewline)
-        {
-            await stream.WriteAsync(newlineBytes.AsMemory(), cancellationToken).ConfigureAwait(false);
-            newlineBytesWritten += newlineBytes.Length;
-            needsTrailingNewline = false;
-        }
-
-        await stream.WriteAsync(data, cancellationToken).ConfigureAwait(false);
-        jsonBytesCommitted += data.Length;
-        RecordsWritten++;
-        needsTrailingNewline = true;
+        return JsonlTypeInfoRecordValidator.Instance.Validate(value, effectiveTypeInfo, json, rowNumber);
     }
 
     private void HandleSerializeFailure(Exception ex, long failedIndex)
     {
-        bufferWriter.Clear();
-        writer.Reset(bufferWriter);
         if (options.OnError is not null)
         {
             var ctx = new JsonlSerializeErrorContext
@@ -355,7 +464,8 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
     {
         if (disposed) return;
         try { Flush(); } catch { /* swallow to avoid masking earlier exception */ }
-        writer.Dispose();
+        writer?.Dispose();
+        output.Dispose();
         if (!leaveOpen) stream.Dispose();
         disposed = true;
     }
@@ -365,7 +475,8 @@ public sealed class JsonlStreamWriter : IDisposable, IAsyncDisposable
     {
         if (disposed) return;
         try { await FlushAsync().ConfigureAwait(false); } catch { /* swallow to avoid masking earlier exception */ }
-        await writer.DisposeAsync().ConfigureAwait(false);
+        writer?.Dispose();
+        output.Dispose();
         if (!leaveOpen) await stream.DisposeAsync().ConfigureAwait(false);
         disposed = true;
     }

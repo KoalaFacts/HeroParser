@@ -88,17 +88,15 @@ internal readonly struct JsonlLineCursorBinderEmitter
             builder.AppendLine($"{m.TypeName} _val_{m.MemberName} = default!;");
         if (usesReader && JsonlGeneratorTypes.NeedsCharDecodeHelper(members))
             builder.AppendLine("global::System.Span<char> chars = stackalloc char[128];");
-        builder.AppendLine("int next = 0;");
+        string? first = FormatExpectedName(0, members, keys);
+        builder.AppendLine(first is null ? "int index = -1;" : $"int index = {first} ? 0 : -1;");
         builder.AppendLine("while (true)");
         builder.AppendLine("{");
         builder.Indent();
-
-        EmitExpectedMemberSwitch(builder, members, keys);
-
         builder.AppendLine("if (index < 0)");
         builder.AppendLine("{");
         builder.Indent();
-        builder.AppendLine("if (!cursor.TryReadName(out var name))");
+        builder.AppendLine("if (cursor.TryReadEnd() || !cursor.TryReadName(out var name))");
         builder.AppendLine("{");
         builder.Indent();
         builder.AppendLine("if (!cursor.IsComplete)");
@@ -133,6 +131,12 @@ internal readonly struct JsonlLineCursorBinderEmitter
             builder.AppendLine("{");
             builder.Indent();
             EmitValue(builder, members[i]);
+            // Lines usually hold every member in declaration order, so the next name is compared directly.
+            if (i + 1 < members.Count && FormatExpectedName(i + 1, members, keys) is { } following)
+            {
+                builder.AppendLine($"if ({following})");
+                builder.AppendLine($"    goto case {i + 1};");
+            }
             builder.AppendLine("break;");
             builder.Unindent();
             builder.AppendLine("}");
@@ -140,13 +144,10 @@ internal readonly struct JsonlLineCursorBinderEmitter
         builder.AppendLine("default:");
         builder.AppendLine("    if (declineUnknown || !cursor.TrySkipValue())");
         builder.AppendLine("        return false;");
-        // The first member is only expected together with the opening brace, which has been read now.
-        builder.AppendLine("    if (next == 0)");
-        builder.AppendLine("        next = -1;");
-        builder.AppendLine("    continue;");
+        builder.AppendLine("    break;");
         builder.Unindent();
         builder.AppendLine("}");
-        builder.AppendLine("next = index + 1;");
+        builder.AppendLine("index = -1;");
         builder.Unindent();
         builder.AppendLine("}");
         builder.Unindent();
@@ -188,41 +189,31 @@ internal readonly struct JsonlLineCursorBinderEmitter
         return $"new(\"{new CSharpStringLiteral(declared).Escaped}\", \"{new CSharpStringLiteral(camel).Escaped}\", typeof({member.TypeOfTypeName}))";
     }
 
-    /// <summary>Lines usually hold every member in declaration order, so the next name is compared directly.</summary>
-    private static void EmitExpectedMemberSwitch(
-        SourceBuilder builder, IReadOnlyList<JsonlMemberDescriptor> members, IReadOnlyList<string>[] keys)
+    /// <summary>Formats the condition that the name of a member follows, or returns null when it has to be unescaped.</summary>
+    private static string? FormatExpectedName(
+        int index, IReadOnlyList<JsonlMemberDescriptor> members, IReadOnlyList<string>[] keys)
     {
-        builder.AppendLine("int index = -1;");
-        builder.AppendLine("switch (next)");
-        builder.AppendLine("{");
-        builder.Indent();
-        for (int i = 0; i < members.Count; i++)
+        if (index >= members.Count)
+            return null;
+        string declared = members[index].CustomJsonName ?? members[index].MemberName;
+        string camel = members[index].CustomJsonName ?? JsonlGeneratorTypes.JsonCamelCase(members[index].MemberName);
+        var conditions = new List<string>();
+        if (IsPlainName(declared))
         {
-            string declared = members[i].CustomJsonName ?? members[i].MemberName;
-            string camel = members[i].CustomJsonName ?? JsonlGeneratorTypes.JsonCamelCase(members[i].MemberName);
-            var conditions = new List<string>();
-            if (IsPlainName(declared))
-            {
-                string guard = declared == camel ? "" : $"names != {NAMES_TYPE}.CamelCase && ";
-                conditions.Add($"{guard}cursor.TryReadToken({FormatToken(i, declared)})");
-            }
-            if (declared != camel && IsPlainName(camel))
-            {
-                string guard = keys[i].Contains(camel) ? $"names != {NAMES_TYPE}.Declared" : $"names == {NAMES_TYPE}.CamelCase";
-                conditions.Add($"{guard} && cursor.TryReadToken({FormatToken(i, camel)})");
-            }
-            if (conditions.Count == 0)
-                continue;
-
-            builder.AppendLine($"case {i}:");
-            builder.AppendLine($"    if ({string.Join(" || ", conditions.Select(c => conditions.Count > 1 ? $"({c})" : c))})");
-            builder.AppendLine($"        index = {i};");
-            builder.AppendLine("    break;");
+            string guard = declared == camel ? "" : $"names != {NAMES_TYPE}.CamelCase && ";
+            conditions.Add($"{guard}cursor.TryReadToken({FormatToken(index, declared)})");
         }
-        builder.AppendLine("default:");
-        builder.AppendLine("    break;");
-        builder.Unindent();
-        builder.AppendLine("}");
+        if (declared != camel && IsPlainName(camel))
+        {
+            string guard = keys[index].Contains(camel) ? $"names != {NAMES_TYPE}.Declared" : $"names == {NAMES_TYPE}.CamelCase";
+            conditions.Add($"{guard} && cursor.TryReadToken({FormatToken(index, camel)})");
+        }
+        return conditions.Count switch
+        {
+            0 => null,
+            1 => conditions[0],
+            _ => string.Join(" || ", conditions.Select(c => $"({c})"))
+        };
     }
 
     private static string FormatToken(int index, string name)
@@ -307,15 +298,24 @@ internal readonly struct JsonlLineCursorBinderEmitter
         {
             builder.AppendLine("if (cursor.TryReadNull())");
             builder.AppendLine("{");
+            builder.Indent();
             EmitAssignment(builder, member, useLocal, "null");
-            builder.AppendLine("    break;");
+            builder.Unindent();
             builder.AppendLine("}");
+            builder.AppendLine("else");
+            builder.AppendLine("{");
+            builder.Indent();
         }
         builder.AppendLine($"if (!cursor.{method}(out {(member.IsReferenceType ? "string?" : member.UnderlyingTypeName)} value))");
         builder.AppendLine("    return false;");
         EmitAssignment(builder, member, useLocal, member.IsReferenceType ? "value!" : "value");
         if (JsonlValidationEmitter.RequiresValueTypePresenceFlag(member))
             builder.AppendLine($"_has_{member.MemberName} = true;");
+        if (isNullableValue)
+        {
+            builder.Unindent();
+            builder.AppendLine("}");
+        }
     }
 
     private static void EmitAssignment(SourceBuilder builder, JsonlMemberDescriptor member, bool useLocal, string value)

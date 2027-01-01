@@ -3,7 +3,6 @@ using System.ComponentModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
-using System.Runtime.Intrinsics;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
@@ -39,19 +38,6 @@ public ref partial struct JsonlLineWriter
         free = output.GetSpan();
     }
 
-    /// <summary>Marks for each ASCII character whether the default encoder leaves it unchanged.</summary>
-    private static ReadOnlySpan<byte> Unescaped =>
-    [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        1, 1, 0, 1, 1, 1, 0, 0, 1, 1, 1, 0, 1, 1, 1, 1, // "  &  '  +
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 0, 1, // <  >
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, // \
-        0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // `
-        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0
-    ];
-
     /// <summary>Writes bytes that are already valid JSON, such as <c>,"Name":</c>.</summary>
     /// <param name="token">The bytes.</param>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -75,15 +61,22 @@ public ref partial struct JsonlLineWriter
 
         if (free.Length - written < value.Length + 2)
             Grow(value.Length + 2);
-        Span<byte> target = free[written..];
-        if (usesDefaultEncoder && TryCopyUnescaped(value, target.Slice(1, value.Length)))
+        if (!usesDefaultEncoder)
         {
-            target[0] = (byte)'"';
-            target[value.Length + 1] = (byte)'"';
-            written += value.Length + 2;
+            WriteEncodedString(value);
             return;
         }
-        WriteEncodedString(value);
+
+        Span<byte> target = free[written..];
+        int copied = CopyUnescaped(value, target.Slice(1, value.Length));
+        if (copied != value.Length)
+        {
+            WriteEscapedString(value, copied);
+            return;
+        }
+        target[0] = (byte)'"';
+        target[value.Length + 1] = (byte)'"';
+        written += value.Length + 2;
     }
 
     /// <summary>Makes sure that <see cref="WriteReserved"/> has enough space.</summary>
@@ -138,45 +131,6 @@ public ref partial struct JsonlLineWriter
         output.Advance(written);
         written = 0;
         free = default;
-    }
-
-    /// <summary>Copies text that needs no escaping. May leave part of the target overwritten when it fails.</summary>
-    private static bool TryCopyUnescaped(ReadOnlySpan<char> text, Span<byte> target)
-    {
-        if (text.Length < Vector128<ushort>.Count)
-        {
-            for (int i = 0; i < text.Length; i++)
-            {
-                char c = text[i];
-                if (c >= 128 || Unescaped[c] == 0)
-                    return false;
-                target[i] = (byte)c;
-            }
-            return true;
-        }
-
-        ref ushort source = ref Unsafe.As<char, ushort>(ref MemoryMarshal.GetReference(text));
-        ref byte destination = ref MemoryMarshal.GetReference(target[..text.Length]);
-        int last = text.Length - Vector128<ushort>.Count;
-        for (int i = 0; ; i += Vector128<ushort>.Count)
-        {
-            // The last step overlaps the one before it, so no remainder is left over.
-            i = Math.Min(i, last);
-            Vector128<ushort> chunk = Vector128.LoadUnsafe(ref source, (nuint)i);
-            Vector128<ushort> escaped =
-                Vector128.GreaterThan(chunk - Vector128.Create((ushort)' '), Vector128.Create((ushort)('~' - ' ')))
-                | Vector128.Equals(chunk, Vector128.Create((ushort)'"'))
-                | Vector128.Equals(chunk | Vector128.Create((ushort)1), Vector128.Create((ushort)'\''))
-                | Vector128.Equals(chunk, Vector128.Create((ushort)'+'))
-                | Vector128.Equals(chunk | Vector128.Create((ushort)2), Vector128.Create((ushort)'>'))
-                | Vector128.Equals(chunk, Vector128.Create((ushort)'\\'))
-                | Vector128.Equals(chunk, Vector128.Create((ushort)'`'));
-            if (escaped != Vector128<ushort>.Zero)
-                return false;
-            Vector128.Narrow(chunk, chunk).GetLower().StoreUnsafe(ref destination, (nuint)i);
-            if (i == last)
-                return true;
-        }
     }
 
     private void WriteEncodedString(string value)

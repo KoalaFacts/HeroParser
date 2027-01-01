@@ -63,6 +63,18 @@ public ref partial struct JsonlLineCursor
         return true;
     }
 
+    /// <summary>Reads a closing brace that ends the line, which saves most lines the more general <see cref="TryReadName"/>.</summary>
+    /// <returns><see langword="true"/> when the object and the line are complete.</returns>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool TryReadEnd()
+    {
+        if (!started || position != line.Length - 1 || line[position] != (byte)'}')
+            return false;
+        position++;
+        IsComplete = true;
+        return true;
+    }
+
     /// <summary>Reads the next property name and its colon.</summary>
     /// <param name="name">The unescaped UTF-8 name.</param>
     /// <returns><see langword="false"/> at the end of the object (see <see cref="IsComplete"/>) or on unusual input.</returns>

@@ -198,7 +198,7 @@ public class JsonlSerializerParityTests
             string line = i % 10 == 0 ? JsonSerializer.Serialize(CreateRecord(random), typeInfo) : CreateLine(random);
             byte[] utf8 = Encoding.UTF8.GetBytes(line);
 
-            Assert.Equal(ReadWithSerializer(), ReadWithHeroParser());
+            SerializerTimeout.Retry(() => Assert.Equal(ReadWithSerializer(), ReadWithHeroParser()));
 
             string ReadWithSerializer()
             {
@@ -222,7 +222,7 @@ public class JsonlSerializerParityTests
                 {
                     return Describe(Assert.Single(JsonlApi.DeserializeRecordsFromBytes(utf8, typeInfo)));
                 }
-                catch (JsonlException)
+                catch (JsonlException ex) when (!SerializerTimeout.IsCauseOf(ex))
                 {
                     return "failed: " + line;
                 }

@@ -1,6 +1,7 @@
 using System.Buffers.Text;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 
 namespace HeroParser.JsonLines.Reading.Binders;
@@ -37,10 +38,19 @@ public ref partial struct JsonlLineCursor
 
         int start = i;
         ulong magnitude = 0;
-        while ((uint)i < (uint)line.Length && IsDigit(line[i]))
+        if (TryLoadEight(i, out ulong text))
         {
-            magnitude = (magnitude * 10) + (ulong)(line[i] - '0');
-            i++;
+            magnitude = ReadDigits(text, out int count);
+            i += count;
+        }
+        if (i == start || i - start == sizeof(ulong))
+        {
+            // The line is too short for the load above, or the number is longer.
+            while ((uint)i < (uint)line.Length && IsDigit(line[i]))
+            {
+                magnitude = (magnitude * 10) + (ulong)(line[i] - '0');
+                i++;
+            }
         }
 
         int digits = i - start;
@@ -228,6 +238,42 @@ public ref partial struct JsonlLineCursor
         uint tens = (uint)(bytes[index] - '0');
         uint ones = (uint)(bytes[index + 1] - '0');
         return tens > 9 || ones > 9 ? 1_000_000 : (tens * 10) + ones;
+    }
+
+    /// <summary>Loads the next eight bytes, the first one lowest. After the end of the line come zeros.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private readonly bool TryLoadEight(int index, out ulong bytes)
+    {
+        int rest = line.Length - index;
+        if (!BitConverter.IsLittleEndian || line.Length < sizeof(ulong) || rest <= 0)
+        {
+            bytes = 0;
+            return false;
+        }
+
+        ref byte first = ref MemoryMarshal.GetReference(line);
+        bytes = rest >= sizeof(ulong)
+            ? Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref first, index))
+            : Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref first, line.Length - sizeof(ulong))) >> ((sizeof(ulong) - rest) * 8);
+        return true;
+    }
+
+    /// <summary>Reads the digits at the start of eight bytes without a loop, whose end would be hard to predict.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong ReadDigits(ulong text, out int count)
+    {
+        // Digits turn into 0 to 9. The highest bit marks all other bytes, reliably up to the first of them.
+        ulong digits = text ^ 0x3030303030303030;
+        ulong others = ((digits + 0x7676767676767676) | digits) & 0x8080808080808080;
+        count = BitOperations.TrailingZeroCount(others) >> 3;
+        if (count == 0)
+            return 0;
+
+        // Zeros in front make it a number of eight digits. Each step joins neighbors into pairs.
+        digits <<= 64 - (count * 8);
+        digits = (digits * 10) + (digits >> 8);
+        digits = ((digits & 0x00FF00FF00FF00FF) * 100) + ((digits >> 16) & 0x00FF00FF00FF00FF);
+        return (((digits & 0x0000FFFF0000FFFF) * 10_000) + ((digits >> 32) & 0x0000FFFF)) & uint.MaxValue;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

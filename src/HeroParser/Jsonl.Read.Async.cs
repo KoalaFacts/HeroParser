@@ -20,7 +20,7 @@ public static partial class Jsonl
     {
         ArgumentNullException.ThrowIfNull(stream);
         options ??= JsonlReadOptions.Default;
-        return new JsonlStreamRecordEnumerator<T>(() => stream, leaveOpen, () => (options, new JsonlLineDeserializer<T>(options))).EnumerateAsync(cancellationToken);
+        return new JsonlStreamRecordAsyncEnumerable<T>(() => stream, leaveOpen, () => (options, new JsonlLineDeserializer<T>(options)), cancellationToken);
     }
 
     /// <summary>
@@ -36,7 +36,7 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(typeInfo);
         options ??= JsonlReadOptions.Default;
-        return new JsonlStreamRecordEnumerator<T>(() => stream, leaveOpen, () => (options, new JsonlLineDeserializer<T>(typeInfo, options))).EnumerateAsync(cancellationToken);
+        return new JsonlStreamRecordAsyncEnumerable<T>(() => stream, leaveOpen, () => (options, new JsonlLineDeserializer<T>(typeInfo, options)), cancellationToken);
     }
 
     /// <summary>

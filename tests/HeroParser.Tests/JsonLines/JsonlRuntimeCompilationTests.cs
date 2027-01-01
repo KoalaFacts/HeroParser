@@ -229,6 +229,9 @@ public class JsonlRuntimeCompilationTests
     }
 
     private static void AssertReadsLikeSerializer<T>(string line, JsonTypeInfo<T> typeInfo)
+        => SerializerTimeout.Retry(() => CompareWithSerializer(line, typeInfo));
+
+    private static void CompareWithSerializer<T>(string line, JsonTypeInfo<T> typeInfo)
     {
         T? expected;
         try
@@ -238,6 +241,8 @@ public class JsonlRuntimeCompilationTests
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or ArgumentException)
         {
             var actual = Assert.Throws<JsonlException>(() => JsonlApi.DeserializeRecords(line, typeInfo).ToList());
+            if (SerializerTimeout.IsCauseOf(actual))
+                throw actual;
             Assert.Equal(ex.GetType(), actual.InnerException!.GetType());
             return;
         }

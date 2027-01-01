@@ -207,10 +207,10 @@ public sealed class JsonlAotRecordReaderBuilder<T>
     private IAsyncEnumerable<T> EnumerateStreamAsync(Func<Stream> openStream, bool leaveOpen, CancellationToken cancellationToken)
     {
         // The settings of the builder count when enumeration starts.
-        return new JsonlStreamRecordEnumerator<T>(openStream, leaveOpen, () =>
+        return new JsonlStreamRecordAsyncEnumerable<T>(openStream, leaveOpen, () =>
         {
             JsonlReadOptions options = BuildOptions();
             return (options, new JsonlLineDeserializer<T>(typeInfo, options));
-        }).EnumerateAsync(cancellationToken);
+        }, cancellationToken);
     }
 }

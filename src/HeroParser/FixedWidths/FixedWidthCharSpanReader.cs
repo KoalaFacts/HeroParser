@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using HeroParser.Internal;
 
 namespace HeroParser.FixedWidths;
 
@@ -11,8 +12,10 @@ namespace HeroParser.FixedWidths;
 /// </remarks>
 public ref struct FixedWidthCharSpanReader
 {
-    private readonly ReadOnlySpan<char> chars;
     private readonly FixedWidthReadOptions options;
+    // Gives the text block by block; null when chars holds all of it.
+    private readonly PooledText? source;
+    private ReadOnlySpan<char> chars;
     private int position;
     private int recordCount;
     private int sourceLineNumber;
@@ -29,14 +32,32 @@ public ref struct FixedWidthCharSpanReader
     /// <see cref="FixedWidth.ReadFromFile"/>, or <see cref="FixedWidth.ReadFromStream"/> to create instances.
     /// </remarks>
     internal FixedWidthCharSpanReader(ReadOnlySpan<char> chars, FixedWidthReadOptions options)
+        : this(chars, source: null, options)
+    {
+    }
+
+    /// <summary>
+    /// Reads from a text that may still have to be loaded. A row is then valid only until the next call of
+    /// <see cref="MoveNext"/>, so this is not for readers that are given to callers.
+    /// </summary>
+    internal FixedWidthCharSpanReader(PooledText source, FixedWidthReadOptions options)
+        : this(source.Span, source, options)
+    {
+    }
+
+    private FixedWidthCharSpanReader(ReadOnlySpan<char> chars, PooledText? source, FixedWidthReadOptions options)
     {
         this.chars = chars;
+        this.source = source;
         this.options = options;
         position = 0;
         recordCount = 0;
         sourceLineNumber = options.TrackSourceLineNumbers ? 1 : 0;
         previousRecordEndedWithCr = false;
         Current = default;
+
+        if (source is not null)
+            LoadMore();
 
         // Skip initial rows if configured
         if (options.SkipRows > 0)
@@ -60,10 +81,10 @@ public ref struct FixedWidthCharSpanReader
         }
 
         int skipped = 0;
-        while (skipped < rowsToSkip && position < chars.Length)
+        while (skipped < rowsToSkip && (position < chars.Length || LoadMore()))
         {
+            int lineEnd = FindLineEnd();
             var remaining = chars[position..];
-            var lineEnd = new FixedWidthLineScanner().FindLineEnd(remaining);
 
             if (lineEnd == -1)
             {
@@ -90,9 +111,9 @@ public ref struct FixedWidthCharSpanReader
     private void SkipInitialFixedLengthRows(int rowsToSkip, int recordLength)
     {
         int skipped = 0;
-        while (skipped < rowsToSkip && position < chars.Length)
+        while (skipped < rowsToSkip && (position < chars.Length || LoadMore()))
         {
-            if (position + recordLength > chars.Length)
+            if (!HasLength(recordLength))
             {
                 position = chars.Length;
                 return;
@@ -108,6 +129,63 @@ public ref struct FixedWidthCharSpanReader
         }
     }
 
+    // Loads the next block. The text moves in the buffer, but position still points at the same character.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private bool LoadMore()
+    {
+        if (source is null)
+            return false;
+
+        bool loaded = source.ReadMore(position);
+        chars = source.Span;
+        position = 0;
+        return loaded;
+    }
+
+    private bool HasLength(int length)
+    {
+        while (length > chars.Length - position)
+        {
+            if (!LoadMore())
+                return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// Returns the length of the current line, or -1 if no line ending follows. The character after the line ending
+    /// is loaded too, if there is one, because it can belong to it.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int FindLineEnd()
+    {
+        var remaining = chars[position..];
+        int lineEnd = new FixedWidthLineScanner().FindLineEnd(remaining);
+        return source is null || (lineEnd >= 0 && lineEnd + 1 < remaining.Length)
+            ? lineEnd
+            : FindLineEndInNextBlocks(lineEnd);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private int FindLineEndInNextBlocks(int lineEnd)
+    {
+        while (lineEnd < 0)
+        {
+            int scanned = chars.Length - position;
+            if (!LoadMore())
+                return -1;
+
+            lineEnd = new FixedWidthLineScanner().FindLineEnd(chars[scanned..]);
+            if (lineEnd >= 0)
+                lineEnd += scanned;
+        }
+
+        if (position + lineEnd + 1 == chars.Length)
+            LoadMore();
+        return lineEnd;
+    }
+
     /// <summary>Gets the current record.</summary>
     public FixedWidthCharSpanRow Current { get; private set; }
 
@@ -117,13 +195,14 @@ public ref struct FixedWidthCharSpanReader
     /// </summary>
     internal readonly int EstimateRowCount()
     {
-        var remaining = chars.Length - position;
-        if (remaining <= 0) return 0;
+        int loaded = chars.Length - position;
+        if (loaded <= 0) return 0;
 
+        long remaining = loaded + (source?.EstimateUnreadLength() ?? 0);
         if (options.RecordLength is { } fixedLength)
         {
             // Exact count for fixed-length records
-            return remaining / fixedLength;
+            return (int)Math.Min(remaining / fixedLength, Array.MaxLength);
         }
 
         int lineEnd = new FixedWidthLineScanner().FindLineEnd(chars[position..]);
@@ -137,7 +216,7 @@ public ref struct FixedWidthCharSpanReader
         int lineLength = Math.Max(minimumLineLength, lineEnd + (endsWithCrLf ? 2 : 1));
 
         // Rounded up, because the last line may have no line ending.
-        return (int)(((long)remaining + lineLength - 1) / lineLength);
+        return (int)Math.Min((remaining + lineLength - 1) / lineLength, Array.MaxLength);
     }
 
     /// <summary>Returns this instance as an enumerator.</summary>
@@ -150,7 +229,7 @@ public ref struct FixedWidthCharSpanReader
     /// <returns><see langword="true"/> if a record was read; <see langword="false"/> if at end of data.</returns>
     public bool MoveNext()
     {
-        if (position >= chars.Length)
+        if (position >= chars.Length && !LoadMore())
             return false;
 
         if (options.RecordLength is { } fixedLength)
@@ -171,7 +250,7 @@ public ref struct FixedWidthCharSpanReader
     private bool MoveNextFixedLength(int recordLength)
     {
         // Check if we have enough data for another record
-        if (position + recordLength > chars.Length)
+        if (!HasLength(recordLength))
         {
             // Handle partial record at end
             if (position < chars.Length)
@@ -201,10 +280,10 @@ public ref struct FixedWidthCharSpanReader
 
     private bool MoveNextLineBased()
     {
-        while (position < chars.Length)
+        while (position < chars.Length || LoadMore())
         {
+            int lineEnd = FindLineEnd();
             var remaining = chars[position..];
-            var lineEnd = new FixedWidthLineScanner().FindLineEnd(remaining);
 
             ReadOnlySpan<char> line;
             int consumed;

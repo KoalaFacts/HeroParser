@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -82,7 +83,25 @@ public static class FixedWidthUtf8BindingHelper
             return true;
         }
 
+        if (typeof(TNumber) == typeof(double) && styles == (NumberStyles.Float | NumberStyles.AllowThousands) &&
+            ReferenceEquals(provider, CultureInfo.InvariantCulture) && TryParsePlainDouble(chars, out double real))
+        {
+            value = (TNumber)(object)real;
+            return true;
+        }
+
         return new CultureNumberParser(provider).TryParse(chars, styles, out value);
+    }
+
+    // False means "not handled here". The digits are read from registers, which takes bytes.
+    private static bool TryParsePlainDouble(ReadOnlySpan<char> chars, out double value)
+    {
+        Span<byte> bytes = stackalloc byte[32];
+        if (chars.Length <= bytes.Length && Ascii.FromUtf16(chars, bytes, out int length) == OperationStatus.Done)
+            return new Utf8SpanParser(bytes[..length]).TryParsePlainDouble(out value);
+
+        value = 0;
+        return false;
     }
 
     /// <summary>

@@ -15,14 +15,7 @@ internal readonly struct FixedWidthLineScanner
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int FindLineEnd(ReadOnlySpan<byte> span)
-    {
-        for (int i = 0; i < span.Length; i++)
-        {
-            if (span[i] == CR || span[i] == LF)
-                return i;
-        }
-        return -1;
-    }
+        => span.IndexOfAny(CR, LF);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public int FindLineEnd(ReadOnlySpan<char> span)

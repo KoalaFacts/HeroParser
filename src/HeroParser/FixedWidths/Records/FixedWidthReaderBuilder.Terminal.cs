@@ -41,8 +41,20 @@ public sealed partial class FixedWidthReaderBuilder<T>
                 FixedWidthFactory.ReadFromCharSpan(text, options), binder, progress, progressIntervalRows, validationMode);
         }
 
-        return FixedWidthRecordBinder<T>.Bind(
-            FixedWidthFactory.ReadFromCharSpan(text, options),
+        return Bind(FixedWidthFactory.ReadFromCharSpan(text, options));
+    }
+
+    // Reads and binds block by block, for records that are not described by a map: a map may need the header row first.
+    private FixedWidthReadResult<T> FromBlocks(Stream stream, FixedWidthReadOptions options)
+    {
+        options.Validate();
+        using var text = PooledText.FromStreamInBlocks(stream, encoding);
+        return Bind(new FixedWidthCharSpanReader(text, options));
+    }
+
+    private FixedWidthReadResult<T> Bind(FixedWidthCharSpanReader reader)
+        => FixedWidthRecordBinder<T>.Bind(
+            reader,
             culture,
             onDeserializeError,
             nullValues,
@@ -50,7 +62,6 @@ public sealed partial class FixedWidthReaderBuilder<T>
             progress,
             progressIntervalRows,
             validationMode);
-    }
 
     private FixedWidthRecordDescriptor<T> BuildDescriptorFromText(ReadOnlySpan<char> text, FixedWidthReadOptions options)
     {
@@ -121,6 +132,10 @@ public sealed partial class FixedWidthReaderBuilder<T>
         ArgumentException.ThrowIfNullOrEmpty(path);
 
         var options = GetOptions();
+        using var file = readMapSource is null ? FixedWidthFactory.OpenFileForBlocks(path, options) : null;
+        if (file is not null)
+            return FromBlocks(file, options);
+
         using var text = FixedWidthFactory.ReadFilePooledText(path, options, encoding);
         return FromText(text.Span);
     }
@@ -139,6 +154,9 @@ public sealed partial class FixedWidthReaderBuilder<T>
         {
             options.ValidateInputSize(stream.Length);
         }
+
+        if (readMapSource is null)
+            return FromBlocks(stream, options);
 
         using var text = PooledText.FromStream(stream, encoding);
         return FromText(text.Span);
@@ -520,10 +538,10 @@ public sealed partial class FixedWidthReaderBuilder<T>
     }
 
     private void ForEachFromText(ReadOnlySpan<char> text, Action<T> callback)
-    {
-        var reader = FixedWidthFactory.ReadFromCharSpan(text, GetOptions());
-        FixedWidthRecordBinder<T>.ForEach(reader, culture, nullValues, customConverters, callback);
-    }
+        => ForEach(FixedWidthFactory.ReadFromCharSpan(text, GetOptions()), callback);
+
+    private void ForEach(FixedWidthCharSpanReader reader, Action<T> callback)
+        => FixedWidthRecordBinder<T>.ForEach(reader, culture, nullValues, customConverters, callback);
 
     /// <summary>
     /// Iterates over records from a file using a callback, reusing a single instance for minimal allocation.
@@ -544,6 +562,15 @@ public sealed partial class FixedWidthReaderBuilder<T>
             throw new NotSupportedException("ForEach methods are not supported with fluent maps. Use FromFile() instead.");
 
         var options = GetOptions();
+        using var file = FixedWidthFactory.OpenFileForBlocks(path, options);
+        if (file is not null)
+        {
+            options.Validate();
+            using var blocks = PooledText.FromStreamInBlocks(file, encoding);
+            ForEach(new FixedWidthCharSpanReader(blocks, options), callback);
+            return;
+        }
+
         using var text = FixedWidthFactory.ReadFilePooledText(path, options, encoding);
         ForEachFromText(text.Span, callback);
     }

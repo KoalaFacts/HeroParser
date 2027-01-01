@@ -182,6 +182,20 @@ public static partial class FixedWidth
         return reader.ReadToEnd();
     }
 
+    /// <summary>
+    /// Opens a file for a reader that gets it in blocks, or returns <see langword="null"/> for a compressed file,
+    /// whose decompressed length is unknown and has a limit.
+    /// </summary>
+    internal static FileStream? OpenFileForBlocks(string path, FixedWidthReadOptions options)
+    {
+        var file = new CompressedFile(path);
+        if (file.IsCompressed)
+            return null;
+
+        options.ValidateInputSize(new FileInfo(path).Length);
+        return (FileStream)file.OpenRead(bufferSize: 0, FileOptions.SequentialScan);
+    }
+
     /// <summary>Reads a file like <see cref="ReadFileText"/>, for callers that finish with the text before they return.</summary>
     internal static PooledText ReadFilePooledText(string path, FixedWidthReadOptions options, Encoding encoding)
     {

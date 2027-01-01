@@ -12,6 +12,10 @@ namespace HeroParser;
 
 public static partial class FixedWidth
 {
+    // Each read of a file costs a switch to another thread, which takes longer than binding the records in 16 KB.
+    private const int DESERIALIZATION_BUFFER_SIZE = 64 * 1024;
+    private const int MIN_DESERIALIZATION_BUFFER_SIZE = 4 * 1024;
+
     /// <summary>
     /// Asynchronously reads fixed-width data from a file on disk.
     /// </summary>
@@ -96,20 +100,22 @@ public static partial class FixedWidth
         string path,
         FixedWidthReadOptions? options = null,
         Encoding? encoding = null,
-        int bufferSize = 16 * 1024)
+        int bufferSize = DESERIALIZATION_BUFFER_SIZE)
         => CreateAsyncStreamReaderCore(
             path,
             options,
             encoding,
             bufferSize,
-            Array.MaxLength);
+            Array.MaxLength,
+            limitBufferToInput: true);
 
     private static FixedWidthAsyncStreamReader CreateAsyncStreamReaderCore(
         string path,
         FixedWidthReadOptions? options,
         Encoding? encoding,
         int bufferSize,
-        int maxBufferSize)
+        int maxBufferSize,
+        bool limitBufferToInput = false)
     {
         ArgumentException.ThrowIfNullOrEmpty(path);
         encoding ??= Encoding.UTF8;
@@ -117,7 +123,12 @@ public static partial class FixedWidth
         options.Validate();
         var file = new CompressedFile(path);
         if (!file.IsCompressed)
-            options.ValidateInputSize(new FileInfo(path).Length);
+        {
+            long fileLength = new FileInfo(path).Length;
+            options.ValidateInputSize(fileLength);
+            if (limitBufferToInput)
+                bufferSize = LimitToInput(bufferSize, fileLength);
+        }
 
         var stream = file.OpenAsyncSequentialRead();
 
@@ -167,14 +178,15 @@ public static partial class FixedWidth
         FixedWidthReadOptions? options = null,
         Encoding? encoding = null,
         bool leaveOpen = true,
-        int bufferSize = 16 * 1024)
+        int bufferSize = DESERIALIZATION_BUFFER_SIZE)
         => CreateAsyncStreamReaderCore(
             stream,
             options,
             encoding,
             leaveOpen,
             bufferSize,
-            Array.MaxLength);
+            Array.MaxLength,
+            limitBufferToInput: true);
 
     private static FixedWidthAsyncStreamReader CreateAsyncStreamReaderCore(
         Stream stream,
@@ -182,7 +194,8 @@ public static partial class FixedWidth
         Encoding? encoding,
         bool leaveOpen,
         int bufferSize,
-        int maxBufferSize)
+        int maxBufferSize,
+        bool limitBufferToInput = false)
     {
         ArgumentNullException.ThrowIfNull(stream);
         encoding ??= Encoding.UTF8;
@@ -190,7 +203,10 @@ public static partial class FixedWidth
         options.Validate();
         if (stream.CanSeek)
         {
-            options.ValidateInputSize(stream.Length - stream.Position);
+            long remaining = stream.Length - stream.Position;
+            options.ValidateInputSize(remaining);
+            if (limitBufferToInput)
+                bufferSize = LimitToInput(bufferSize, remaining);
         }
 
         return new FixedWidthAsyncStreamReader(
@@ -202,4 +218,8 @@ public static partial class FixedWidth
             maxBufferSize: maxBufferSize);
     }
 
+    // The pools clear a buffer when it is returned, which a small input should not pay for. The input can still grow, so
+    // its length only sets the size of one read.
+    private static int LimitToInput(int bufferSize, long inputLength)
+        => (int)Math.Clamp(inputLength + 1, Math.Min(MIN_DESERIALIZATION_BUFFER_SIZE, bufferSize), bufferSize);
 }

@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.InteropServices;
 
 namespace HeroParser.Htbs.Reading;
 
@@ -13,8 +14,22 @@ public sealed partial class HtbRecordReader<T>
     internal List<T> ReadToList(long? streamLength)
     {
         var records = new List<T>(FIRST_LIST_CAPACITY);
-        while (Advance())
+        while (true)
         {
+            int count = records.Count;
+            if (count < records.Capacity && MayReadBatch() && CountBufferedRecords() is > 0 and var buffered)
+            {
+                // Fills the list directly. Slots that stay empty are cut off again, which clears them, so take only
+                // as many as there are records in the buffer.
+                CollectionsMarshal.SetCount(records, Math.Min(records.Capacity, count + buffered));
+                int read = ReadBatch(CollectionsMarshal.AsSpan(records)[count..]);
+                CollectionsMarshal.SetCount(records, count + read);
+                if (read > 0)
+                    continue;
+            }
+
+            if (!Advance())
+                break;
             if (CurrentRecord is not { } record)
                 continue;
 

@@ -35,6 +35,8 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     private readonly ulong lengths; // line length, column count
     private readonly ulong lineNumbers; // logical, source
     private readonly ulong offsetAndFlags; // base offset, flags
+    // Set only for rows without parser options, which come from other formats.
+    private readonly CsvRowStrings? strings;
 
     internal const ulong TRIM_FIELDS = 1ul << 32;
     internal const ulong IS_PLAIN = 1ul << 33;
@@ -49,7 +51,8 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         bool trimFields = false,
         int baseOffset = 0,
         CsvReadOptions? parserOptions = null,
-        bool isPlain = false)
+        bool isPlain = false,
+        CsvRowStrings? strings = null)
     {
         // columnEnds has columnCount + 1 entries (including the leading sentinel)
         if ((uint)columnCount >= (uint)columnEndsBuffer.Length)
@@ -58,6 +61,7 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
         firstElement = ref MemoryMarshal.GetReference(line);
         firstEnd = ref MemoryMarshal.GetReference(columnEndsBuffer);
         this.parserOptions = parserOptions;
+        this.strings = strings;
         lengths = Pack(line.Length, columnCount);
         lineNumbers = Pack(lineNumber, sourceLineNumber);
         offsetAndFlags = (uint)baseOffset | (trimFields ? TRIM_FIELDS : 0) | (isPlain ? IS_PLAIN : 0);
@@ -206,8 +210,10 @@ public readonly ref struct CsvRow<T> where T : unmanaged, IEquatable<T>
     public string GetValueString(int index)
     {
         var column = this[index];
-        if (IsPlain || parserOptions is null)
+        if (IsPlain)
             return column.ToString();
+        if (parserOptions is null)
+            return strings?.Get(index) ?? column.ToString();
 
         return DecodeValueString(column.Span);
     }

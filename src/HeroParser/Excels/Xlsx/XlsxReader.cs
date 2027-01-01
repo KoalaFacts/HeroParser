@@ -82,6 +82,7 @@ internal sealed class XlsxReader : IDisposable
     /// <inheritdoc />
     public void Dispose()
     {
+        sharedStrings.Dispose();
         archive.Dispose();
     }
 

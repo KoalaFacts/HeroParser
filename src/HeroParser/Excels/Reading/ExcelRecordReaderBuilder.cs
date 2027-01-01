@@ -356,12 +356,10 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
 
     internal List<T> ReadRecords(XlsxSheetReader sheetReader, string currentSheetName)
     {
-        var results = new List<T>();
+        using var results = new ExcelRecordList<T>();
         foreach (var record in EnumerateRecords(sheetReader, currentSheetName))
-        {
             results.Add(record);
-        }
-        return results;
+        return results.ToList();
     }
 
     private IEnumerable<T> EnumerateRecords(XlsxSheetReader sheetReader, string currentSheetName)
@@ -369,7 +367,7 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
         // Skip configured rows
         for (int i = 0; i < skipRows; i++)
         {
-            if (sheetReader.ReadNextRow() is null)
+            if (!sheetReader.MoveToNextRow(forBinding: false))
                 yield break;
         }
 
@@ -390,31 +388,15 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
                 recordOptions = registration(recordOptions);
         }
 
-        ICsvSourceBinder<char, T> binder;
-        if (mapSource is not null)
-        {
-            var descriptor = mapSource.BuildReadDescriptor().ToCsvRecordDescriptor();
-            binder = new CsvDescriptorBinder<T>(descriptor, recordOptions);
-        }
-        else
-        {
-            binder = CsvRecordBinderFactory.GetCharBinder<T>(recordOptions, delimiter: '\x01');
-        }
-
-        var rowAdapter = new XlsxRowAdapter();
+        var rowBinder = mapSource is not null
+            ? new XlsxRowBinder<T>(sheetReader, new CsvDescriptorBinder<T>(mapSource.BuildReadDescriptor().ToCsvRecordDescriptor(), recordOptions))
+            : new XlsxRowBinder<T>(sheetReader, recordOptions);
 
         // Read header row if configured
         if (hasHeaderRow)
         {
-            var headerCells = sheetReader.ReadNextRow();
-            if (headerCells is null)
+            if (!rowBinder.ReadHeader())
                 yield break;
-
-            if (binder.NeedsHeaderResolution)
-            {
-                var headerRow = rowAdapter.CreateRow(headerCells, 0);
-                binder.BindHeader(headerRow, 0);
-            }
         }
 
         // Numeric cells are stored in invariant notation; present data cells (not header names) in the culture the
@@ -426,21 +408,18 @@ public sealed class ExcelRecordReaderBuilder<T> where T : new()
 
         while (true)
         {
-            var cells = sheetReader.ReadNextRow();
-            if (cells is null)
+            if (!rowBinder.ReadRow())
                 break;
 
             if (maxRows.HasValue && rowsRead >= maxRows.Value)
                 break;
-
-            var csvRow = rowAdapter.CreateRow(cells, sheetReader.CurrentRowNumber);
 
             T record = default!;
             bool produced = false;
             bool skipDueToError = false;
             try
             {
-                produced = binder.TryBind(csvRow, sheetReader.CurrentRowNumber, out record, errors);
+                produced = rowBinder.TryBind(out record, errors);
             }
             catch (Exception ex) when (onDeserializeError is not null)
             {

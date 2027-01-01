@@ -94,7 +94,7 @@ await foreach (ChatExample example in Jsonl.Read<ChatExample>().FromFileAsync("t
 }
 ```
 
-Deserialization is performed by `System.Text.Json`. JSONL is line-delimited: HeroParser splits on `\n`, transparently strips `\r` from `\r\n`, removes any UTF-8 BOM, and enforces a per-line size cap (default 1 MiB).
+Records are read as `System.Text.Json` reads them. For types with `[GenerateBinder]`, generated code reads and writes common lines itself, which is faster, and leaves unusual input and custom serializer settings to `System.Text.Json`. Types without it start on `System.Text.Json`. Once a type has been used for 10,000 records in a process, HeroParser compiles code for it in the background and reads and writes the rest with that. The results are the same. When that code or generated code meets something unusual in a record, `System.Text.Json` starts that record again, so a constructor, getter, or setter with side effects outside the record can run twice. This needs a runtime that can compile code, so with Native AOT only `[GenerateBinder]` is faster, and it also skips the slower start. JSONL is line-delimited: HeroParser splits on `\n`, transparently strips `\r` from `\r\n`, removes any UTF-8 BOM, and enforces a per-line size cap (default 1 MiB).
 
 > **.NET 8 and .NET 9:** if you reference `System.Text.Json` directly, stay on 10.0.x. Version 11 has no build for these targets, and the fallback build does not support `DateOnly` and `TimeOnly`. Such values can be written in the wrong format without an error, and reading them without `[GenerateBinder]` fails.
 
@@ -287,6 +287,8 @@ var recordsFromChain = Jsonl.Read<ChatExample>()
 ```
 
 `Jsonl.Read(typeInfo)` / `Jsonl.Write(typeInfo)` and `.WithTypeInfo(...)` return dedicated `JsonlAotRecordReaderBuilder<T>` / `JsonlAotWriterBuilder<T>` builders with zero `[RequiresUnreferencedCode]` or `[RequiresDynamicCode]` attributes, giving zero `IL2026`/`IL3050` warnings under `PublishAot=true`. Reflection-based overloads carry `[RequiresUnreferencedCode]` and `[RequiresDynamicCode]` so AOT/trim users get a clear build warning telling them to add `[GenerateBinder]` or pass `WithTypeInfo`. Both `[GenerateBinder]` and `JsonTypeInfo<T>` are fully trim/AOT-safe.
+
+> **.NET 8 with Native AOT:** add `[GenerateBinder]` to records that have `[Validate]` rules. Without it, reading through `JsonTypeInfo<T>` does not check those rules and reports no error, because the rules are not available in the native program. Writing in `Strict` mode, the default, throws a `JsonlException` for any record type without `[GenerateBinder]`, even one without rules; see [below](#23-async-writing). .NET 9 and later check the rules in both directions.
 
 ---
 

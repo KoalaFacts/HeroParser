@@ -1,5 +1,4 @@
 using System.Diagnostics.CodeAnalysis;
-using System.Text;
 using System.Text.Json.Serialization.Metadata;
 using HeroParser.Internal;
 using HeroParser.JsonLines.Writing;
@@ -33,24 +32,11 @@ public static partial class Jsonl
     {
         ArgumentNullException.ThrowIfNull(records);
 
-        int capacity = 4096;
-        if (records is System.Collections.ICollection collection)
-        {
-            capacity = collection.Count * 128;
-        }
-        else if (records is IReadOnlyCollection<T> readOnlyCollection)
-        {
-            capacity = readOnlyCollection.Count * 128;
-        }
-
-        using var stream = new MemoryStream(capacity);
-        using (var writer = new JsonlStreamWriter(stream, options, leaveOpen: true))
-        {
-            foreach (T record in records)
-                writer.WriteRecord(record);
-            writer.Flush();
-        }
-        return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
+        using var writer = new JsonlStreamWriter(Stream.Null, options, leaveOpen: true) { KeepsOutput = true };
+        foreach (T record in records)
+            writer.WriteRecord(record);
+        writer.Flush();
+        return writer.GetText();
     }
 
     /// <summary>
@@ -61,24 +47,11 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(records);
         ArgumentNullException.ThrowIfNull(typeInfo);
 
-        int capacity = 4096;
-        if (records is System.Collections.ICollection collection)
-        {
-            capacity = collection.Count * 128;
-        }
-        else if (records is IReadOnlyCollection<T> readOnlyCollection)
-        {
-            capacity = readOnlyCollection.Count * 128;
-        }
-
-        using var stream = new MemoryStream(capacity);
-        using (var writer = new JsonlStreamWriter(stream, options, leaveOpen: true))
-        {
-            foreach (T record in records)
-                writer.WriteRecord(record, typeInfo);
-            writer.Flush();
-        }
-        return Encoding.UTF8.GetString(stream.GetBuffer(), 0, (int)stream.Length);
+        using var writer = new JsonlStreamWriter(Stream.Null, options, leaveOpen: true) { KeepsOutput = true };
+        foreach (T record in records)
+            writer.WriteRecord(record, typeInfo);
+        writer.Flush();
+        return writer.GetText();
     }
 
     /// <summary>
@@ -90,8 +63,8 @@ public static partial class Jsonl
     {
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(records);
-        using var stream = new CompressedFile(path).OpenWrite();
-        using var writer = new JsonlStreamWriter(stream, options, leaveOpen: false);
+        using var stream = OpenRecordFile(path, FileOptions.None);
+        using var writer = new JsonlStreamWriter(stream, options, leaveOpen: false) { CombinesWrites = true };
         foreach (T record in records)
             writer.WriteRecord(record);
         writer.Flush();
@@ -105,8 +78,8 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(records);
         ArgumentNullException.ThrowIfNull(typeInfo);
-        using var stream = new CompressedFile(path).OpenWrite();
-        using var writer = new JsonlStreamWriter(stream, options, leaveOpen: false);
+        using var stream = OpenRecordFile(path, FileOptions.None);
+        using var writer = new JsonlStreamWriter(stream, options, leaveOpen: false) { CombinesWrites = true };
         foreach (T record in records)
             writer.WriteRecord(record, typeInfo);
         writer.Flush();
@@ -121,7 +94,7 @@ public static partial class Jsonl
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
-        using var writer = new JsonlStreamWriter(stream, options, leaveOpen);
+        using var writer = new JsonlStreamWriter(stream, options, leaveOpen) { CombinesWrites = JsonlStreamWriter.AreInMemory(records) };
         foreach (T record in records)
             writer.WriteRecord(record);
         writer.Flush();
@@ -135,7 +108,7 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
         ArgumentNullException.ThrowIfNull(typeInfo);
-        using var writer = new JsonlStreamWriter(stream, options, leaveOpen);
+        using var writer = new JsonlStreamWriter(stream, options, leaveOpen) { CombinesWrites = JsonlStreamWriter.AreInMemory(records) };
         foreach (T record in records)
             writer.WriteRecord(record, typeInfo);
         writer.Flush();
@@ -155,9 +128,9 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(records);
         cancellationToken.ThrowIfCancellationRequested();
-        var stream = new CompressedFile(path).OpenWrite(bufferSize: 4096, FileOptions.Asynchronous);
+        var stream = OpenRecordFile(path, FileOptions.Asynchronous);
         await using var streamDisposal = stream.ConfigureAwait(false);
-        var writer = new JsonlStreamWriter(stream, options, leaveOpen: true);
+        var writer = new JsonlStreamWriter(stream, options, leaveOpen: true) { CombinesWrites = true };
         await using var writerDisposal = writer.ConfigureAwait(false);
         foreach (T record in records)
         {
@@ -181,9 +154,9 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(records);
         ArgumentNullException.ThrowIfNull(typeInfo);
         cancellationToken.ThrowIfCancellationRequested();
-        var stream = new CompressedFile(path).OpenWrite(bufferSize: 4096, FileOptions.Asynchronous);
+        var stream = OpenRecordFile(path, FileOptions.Asynchronous);
         await using var streamDisposal = stream.ConfigureAwait(false);
-        var writer = new JsonlStreamWriter(stream, options, leaveOpen: true);
+        var writer = new JsonlStreamWriter(stream, options, leaveOpen: true) { CombinesWrites = true };
         await using var writerDisposal = writer.ConfigureAwait(false);
         foreach (T record in records)
         {
@@ -207,9 +180,9 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(path);
         ArgumentNullException.ThrowIfNull(records);
         cancellationToken.ThrowIfCancellationRequested();
-        var stream = new CompressedFile(path).OpenWrite(bufferSize: 4096, FileOptions.Asynchronous);
+        var stream = OpenRecordFile(path, FileOptions.Asynchronous);
         await using var streamDisposal = stream.ConfigureAwait(false);
-        var writer = new JsonlStreamWriter(stream, options, leaveOpen: true);
+        var writer = new JsonlStreamWriter(stream, options, leaveOpen: true) { CombinesWrites = true };
         await using var writerDisposal = writer.ConfigureAwait(false);
         await foreach (T record in records.WithCancellation(cancellationToken).ConfigureAwait(false))
             await writer.WriteRecordAsync(record, cancellationToken).ConfigureAwait(false);
@@ -230,9 +203,9 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(records);
         ArgumentNullException.ThrowIfNull(typeInfo);
         cancellationToken.ThrowIfCancellationRequested();
-        var stream = new CompressedFile(path).OpenWrite(bufferSize: 4096, FileOptions.Asynchronous);
+        var stream = OpenRecordFile(path, FileOptions.Asynchronous);
         await using var streamDisposal = stream.ConfigureAwait(false);
-        var writer = new JsonlStreamWriter(stream, options, leaveOpen: true);
+        var writer = new JsonlStreamWriter(stream, options, leaveOpen: true) { CombinesWrites = true };
         await using var writerDisposal = writer.ConfigureAwait(false);
         await foreach (T record in records.WithCancellation(cancellationToken).ConfigureAwait(false))
             await writer.WriteRecordAsync(record, typeInfo, cancellationToken).ConfigureAwait(false);
@@ -253,7 +226,7 @@ public static partial class Jsonl
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
-        var writer = new JsonlStreamWriter(stream, options, leaveOpen);
+        var writer = new JsonlStreamWriter(stream, options, leaveOpen) { CombinesWrites = JsonlStreamWriter.AreInMemory(records) };
         await using var writerDisposal = writer.ConfigureAwait(false);
         foreach (T record in records)
         {
@@ -277,7 +250,7 @@ public static partial class Jsonl
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(records);
         ArgumentNullException.ThrowIfNull(typeInfo);
-        var writer = new JsonlStreamWriter(stream, options, leaveOpen);
+        var writer = new JsonlStreamWriter(stream, options, leaveOpen) { CombinesWrites = JsonlStreamWriter.AreInMemory(records) };
         await using var writerDisposal = writer.ConfigureAwait(false);
         foreach (T record in records)
         {
@@ -327,5 +300,12 @@ public static partial class Jsonl
         await foreach (T record in records.WithCancellation(cancellationToken).ConfigureAwait(false))
             await writer.WriteRecordAsync(record, typeInfo, cancellationToken).ConfigureAwait(false);
         await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Opens a file for records, which arrive in large blocks and need no second buffer.</summary>
+    private static Stream OpenRecordFile(string path, FileOptions options)
+    {
+        var file = new CompressedFile(path);
+        return file.IsCompressed ? file.OpenWrite(options: options) : file.OpenWrite(bufferSize: 0, options);
     }
 }

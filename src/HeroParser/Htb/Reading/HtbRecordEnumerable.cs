@@ -17,7 +17,13 @@ internal sealed class HtbRecordEnumerable<T>(HtbRecordReaderBuilder<T> builder, 
     private int enumeratorTaken;
     private bool finished;
 
-    public T Current => reader is null ? default! : reader.CurrentRecord!;
+    // Records read together, for types with only fixed-size values. Empty for all others.
+    private const int BATCH_SIZE = 64;
+    private T[]? batch;
+    private int batchCount;
+    private int batchPosition;
+
+    public T Current => batchCount > 0 ? batch![batchPosition] : reader is null ? default! : reader.CurrentRecord!;
 
     object? IEnumerator.Current => Current;
 
@@ -31,12 +37,21 @@ internal sealed class HtbRecordEnumerable<T>(HtbRecordReaderBuilder<T> builder, 
 
     public bool MoveNext()
     {
+        if (batchPosition + 1 < batchCount)
+        {
+            batchPosition++;
+            return true;
+        }
+
         if (finished)
             return false;
 
         try
         {
             reader ??= OpenReader();
+            if (TryStartBatch(reader))
+                return true;
+
             while (reader.Advance())
             {
                 if (reader.CurrentRecord is not null)
@@ -58,8 +73,17 @@ internal sealed class HtbRecordEnumerable<T>(HtbRecordReaderBuilder<T> builder, 
     public void Dispose()
     {
         finished = true;
+        batch = null;
+        batchCount = 0;
         reader?.Dispose();
         reader = null;
+    }
+
+    private bool TryStartBatch(HtbRecordReader<T> source)
+    {
+        batchPosition = 0;
+        batchCount = source.MayReadBatch() ? source.ReadBatch(batch ??= new T[BATCH_SIZE]) : 0;
+        return batchCount > 0;
     }
 
     private HtbRecordReader<T> OpenReader()

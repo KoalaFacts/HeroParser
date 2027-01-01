@@ -1,7 +1,4 @@
 using System.IO.Pipelines;
-using System.Runtime.CompilerServices;
-using System.Text;
-using System.Text.Json;
 using System.Text.Json.Serialization.Metadata;
 using HeroParser.Internal;
 using HeroParser.Validation;
@@ -126,8 +123,7 @@ public sealed class JsonlAotRecordReaderBuilder<T>
     public JsonlRecordReader<T> FromText(string jsonl)
     {
         ArgumentNullException.ThrowIfNull(jsonl);
-        byte[] utf8 = Encoding.UTF8.GetBytes(jsonl);
-        return CreateReader(new MemoryStream(utf8, writable: false), leaveOpen: false);
+        return CreateReader(new Utf8TextStream(jsonl), leaveOpen: false);
     }
 
     /// <summary>
@@ -161,91 +157,21 @@ public sealed class JsonlAotRecordReaderBuilder<T>
     /// <summary>
     /// Asynchronously reads records from a JSONL file without loading the entire file into memory.
     /// </summary>
-    public async IAsyncEnumerable<T> FromFileAsync(
-        string path,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public IAsyncEnumerable<T> FromFileAsync(string path, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(path);
-
-        Stream stream = new CompressedFile(path).OpenRead(
-            bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await using var streamDisposal = stream.ConfigureAwait(false);
-
-        PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: JsonlPipeLineReader.STREAM_READ_SIZE));
-        bool bodyFaulted = false;
-        try
-        {
-            var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
-            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
-            while (true)
-            {
-                bool hasNext;
-                try
-                {
-                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    bodyFaulted = true;
-                    throw;
-                }
-
-                if (!hasNext)
-                {
-                    break;
-                }
-
-                yield return enumerator.Current;
-            }
-        }
-        finally
-        {
-            await PipeAbandonedReadRegistry.CompletePipeSafelyAsync(pipe, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
-        }
+        // As before, a missing path is reported when enumeration starts.
+        return EnumerateStreamAsync(
+            () => new CompressedFile(path ?? throw new ArgumentNullException(nameof(path))).OpenAsyncSequentialRead(),
+            leaveOpen: false,
+            cancellationToken);
     }
 
     /// <summary>
     /// Asynchronously reads records from a stream without loading the entire stream into memory.
     /// </summary>
-    public async IAsyncEnumerable<T> FromStreamAsync(
-        Stream stream,
-        bool leaveOpen = true,
-        [EnumeratorCancellation] CancellationToken cancellationToken = default)
+    public IAsyncEnumerable<T> FromStreamAsync(Stream stream, bool leaveOpen = true, CancellationToken cancellationToken = default)
     {
-        ArgumentNullException.ThrowIfNull(stream);
-
-        PipeReader pipe = PipeReader.Create(stream, new StreamPipeReaderOptions(bufferSize: JsonlPipeLineReader.STREAM_READ_SIZE, leaveOpen: leaveOpen));
-        bool bodyFaulted = false;
-        try
-        {
-            var enumerator = EnumeratePipeAsync(pipe, cancellationToken).GetAsyncEnumerator(cancellationToken);
-            await using var enumeratorDisposal = enumerator.ConfigureAwait(false);
-            while (true)
-            {
-                bool hasNext;
-                try
-                {
-                    hasNext = await enumerator.MoveNextAsync().ConfigureAwait(false);
-                }
-                catch
-                {
-                    bodyFaulted = true;
-                    throw;
-                }
-
-                if (!hasNext)
-                {
-                    break;
-                }
-
-                yield return enumerator.Current;
-            }
-        }
-        finally
-        {
-            await PipeAbandonedReadRegistry.CompletePipeSafelyAsync(pipe, suppressCleanupFailure: bodyFaulted).ConfigureAwait(false);
-        }
+        return EnumerateStreamAsync(() => stream ?? throw new ArgumentNullException(nameof(stream)), leaveOpen, cancellationToken);
     }
 
     /// <summary>
@@ -275,31 +201,16 @@ public sealed class JsonlAotRecordReaderBuilder<T>
     private IAsyncEnumerable<T> EnumeratePipeAsync(PipeReader reader, CancellationToken cancellationToken)
     {
         JsonlReadOptions options = BuildOptions();
-        Binders.JsonlRecordBinderFactory.TryGetValidator<T>(out var validator);
-        return new JsonlPipeRecordEnumerator<T>(
-            reader,
-            options,
-            (bytes, lineNumber) => DeserializeAotLine(bytes, lineNumber, validator, options.ValidationMode))
-            .EnumerateAsync(cancellationToken);
+        return new JsonlPipeRecordEnumerator<T>(reader, options, new JsonlLineDeserializer<T>(typeInfo, options)).EnumerateAsync(cancellationToken);
     }
 
-    private T? DeserializeAotLine(
-        ReadOnlySpan<byte> utf8,
-        long lineNumber,
-        Binders.IJsonlRecordValidator<T>? validator,
-        ValidationMode mode)
+    private IAsyncEnumerable<T> EnumerateStreamAsync(Func<Stream> openStream, bool leaveOpen, CancellationToken cancellationToken)
     {
-        T? value = JsonSerializer.Deserialize(utf8, typeInfo);
-        if (value is not null)
+        // The settings of the builder count when enumeration starts.
+        return new JsonlStreamRecordEnumerator<T>(openStream, leaveOpen, () =>
         {
-            JsonlReadContractValidator.Instance.ValidateDeserialized(
-                value,
-                utf8,
-                typeInfo,
-                validator,
-                (int)Math.Min(lineNumber, int.MaxValue),
-                mode);
-        }
-        return value;
+            JsonlReadOptions options = BuildOptions();
+            return (options, new JsonlLineDeserializer<T>(typeInfo, options));
+        }).EnumerateAsync(cancellationToken);
     }
 }

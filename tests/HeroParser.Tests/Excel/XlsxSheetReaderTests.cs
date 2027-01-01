@@ -375,6 +375,26 @@ public class XlsxSheetReaderTests
             Assert.Equal("", row[i]);
     }
 
+    [Theory]
+    [InlineData("""<c r="C1"><v>3</v></c><c r="A1"><v>1</v></c>""", new[] { "1", "", "3" })]
+    [InlineData("""<c r="B1"><v>2</v></c><c r="B1"><v>9</v></c><c r="D1"><v>4</v></c>""", new[] { "", "9", "", "4" })]
+    [InlineData("""<c r="A1"/><c r="C1" t="inlineStr"><is><r><t>x</t></r><r><t> y</t></r></is></c>""", new[] { "", "", "x y" })]
+    [InlineData("""<c><v>1</v></c><c><v>2</v></c>""", new[] { "1", "2" })]
+    [InlineData("""<c r="A1" t="str"><v><![CDATA[a<b]]></v></c>""", new[] { "a<b" })]
+    public void ReadNextRow_UnusualCellLayout_PlacesEveryCell(string cells, string[] expected)
+    {
+        string xml = $"<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData><row r=\"1\">{cells}</row></sheetData></worksheet>";
+        using var strings = new XlsxSheetReader(CreateStream(xml), CreateSharedStrings([]), XlsxStylesheet.Parse(null));
+        using var bytes = new XlsxSheetReader(CreateStream(xml), CreateSharedStrings([]), XlsxStylesheet.Parse(null));
+
+        Assert.Equal(expected, strings.ReadNextRow());
+        Assert.True(bytes.MoveToNextRow(forBinding: true));
+        var row = bytes.CurrentRow(1);
+        Assert.Equal(expected.Length, row.ColumnCount);
+        for (int i = 0; i < expected.Length; i++)
+            Assert.Equal(expected[i], row[i].ToString());
+    }
+
     private static XlsxSharedStrings CreateSharedStrings(string[] values)
     {
         var siElements = string.Join("\n", values.Select((v, _) => $"<si><t>{System.Security.SecurityElement.Escape(v)}</t></si>"));

@@ -71,6 +71,7 @@ public class JsonlGeneratorEmittersTests
             IsValueType: false,
             CanGenerateBinder: true,
             CanRegisterValidator: true,
+            CanGenerateWriter: true,
             Members: [member],
             Diagnostics: []);
 

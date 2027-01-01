@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Globalization;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -23,6 +24,7 @@ public sealed class BigIntegerJsonConverter : JsonConverter<BigInteger>
     /// </summary>
     public static BigIntegerJsonConverter Instance { get; } = new();
 
+    private static readonly ConditionalWeakTable<JsonSerializerOptions, JsonSerializerOptions> extendedOptions = [];
     private static readonly JsonSerializerOptions defaultOptions = CreateDefaultOptions();
 
     private static JsonSerializerOptions CreateDefaultOptions()
@@ -43,6 +45,12 @@ public sealed class BigIntegerJsonConverter : JsonConverter<BigInteger>
                 return userOptions;
         }
 
+        // Options that can still change must be copied again next time.
+        return userOptions.IsReadOnly ? extendedOptions.GetValue(userOptions, AddConverter) : AddConverter(userOptions);
+    }
+
+    private static JsonSerializerOptions AddConverter(JsonSerializerOptions userOptions)
+    {
         var clone = new JsonSerializerOptions(userOptions);
         clone.Converters.Add(Instance);
         return clone;

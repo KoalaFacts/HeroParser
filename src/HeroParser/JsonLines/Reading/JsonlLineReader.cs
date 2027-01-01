@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 
 namespace HeroParser.JsonLines.Reading;
 
@@ -25,7 +26,7 @@ internal sealed class JsonlLineReader : IDisposable
     private bool eof;
     private bool disposed;
 
-    internal JsonlLineReader(Stream stream, JsonlReadOptions options, bool leaveOpen = true)
+    internal JsonlLineReader(Stream stream, JsonlReadOptions options, bool leaveOpen = true, int initialBufferSize = INITIAL_BUFFER_SIZE)
     {
         ArgumentNullException.ThrowIfNull(stream);
         ArgumentNullException.ThrowIfNull(options);
@@ -33,7 +34,7 @@ internal sealed class JsonlLineReader : IDisposable
         this.stream = stream;
         this.leaveOpen = leaveOpen;
         maxLineSizeBytes = options.MaxLineSizeBytes;
-        buffer = ArrayPool<byte>.Shared.Rent(INITIAL_BUFFER_SIZE);
+        buffer = ArrayPool<byte>.Shared.Rent(initialBufferSize);
     }
 
     internal long BytesRead { get; private set; }
@@ -83,6 +84,33 @@ internal sealed class JsonlLineReader : IDisposable
         }
     }
 
+    /// <summary>Reads the next line that is already in the buffer, without touching the stream.</summary>
+    internal bool TryReadBufferedLine(out ReadOnlyMemory<byte> line, out long lineNumberOut)
+        => TryExtractBufferedLine(out line, out lineNumberOut);
+
+    /// <summary>Reads more of the stream. Call it only when no buffered line is left.</summary>
+    /// <returns><see langword="false"/> when the stream has ended and every line was returned.</returns>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
+    internal async ValueTask<bool> TryFillBufferAsync(CancellationToken cancellationToken)
+    {
+        if (eof)
+            return false;
+        // The start of a line that is already too long fails now, without waiting for the stream.
+        if (bufferLen > maxLineSizeBytes + 1L)
+            throw CreateLineTooLongException();
+        // Checked only when more data is needed, because the file may have grown since the last read.
+        if (IsAtEndOfFile())
+            eof = true;
+        else
+            await FillBufferAsync(cancellationToken).ConfigureAwait(false);
+        return true;
+    }
+
+    /// <summary>Whether a file is read completely, which saves the asynchronous read that would only report its end.</summary>
+    private bool IsAtEndOfFile()
+        // Special files, such as those in /proc, report a length of 0 although they have content.
+        => stream is FileStream { CanSeek: true } file && file.Length > 0 && file.Position == file.Length;
+
     private bool TryExtractBufferedLine(out ReadOnlyMemory<byte> line, out long lineNumberOut)
     {
         ReadOnlySpan<byte> span = buffer.AsSpan(bufferStart, bufferLen);
@@ -93,12 +121,7 @@ internal sealed class JsonlLineReader : IDisposable
             if (lineEnd > 0 && span[lineEnd - 1] == CR)
                 lineEnd--;
             if (lineEnd > maxLineSizeBytes)
-            {
-                throw new JsonlException(
-                    JsonlErrorCode.LineTooLong,
-                    string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {maxLineSizeBytes:N0} bytes."),
-                    lineNumber + 1);
-            }
+                throw CreateLineTooLongException();
 
             line = (lineNumber == 0 && lineEnd >= 3 &&
                     buffer[bufferStart] == 0xEF && buffer[bufferStart + 1] == 0xBB && buffer[bufferStart + 2] == 0xBF)
@@ -115,12 +138,7 @@ internal sealed class JsonlLineReader : IDisposable
         if (eof && bufferLen > 0)
         {
             if (bufferLen > maxLineSizeBytes)
-            {
-                throw new JsonlException(
-                    JsonlErrorCode.LineTooLong,
-                    string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {maxLineSizeBytes:N0} bytes."),
-                    lineNumber + 1);
-            }
+                throw CreateLineTooLongException();
 
             line = (lineNumber == 0 && bufferLen >= 3 &&
                     buffer[bufferStart] == 0xEF && buffer[bufferStart + 1] == 0xBB && buffer[bufferStart + 2] == 0xBF)
@@ -139,6 +157,11 @@ internal sealed class JsonlLineReader : IDisposable
         return false;
     }
 
+    private JsonlException CreateLineTooLongException() => new(
+        JsonlErrorCode.LineTooLong,
+        string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {maxLineSizeBytes:N0} bytes."),
+        lineNumber + 1);
+
     private (int Offset, int Count) PrepareBufferForRead()
     {
         if (bufferStart > 0)
@@ -149,16 +172,11 @@ internal sealed class JsonlLineReader : IDisposable
 
         if (bufferLen == buffer.Length)
         {
-            int newSize = buffer.Length * 2;
-            if (buffer.Length >= maxLineSizeBytes)
-            {
-                throw new JsonlException(
-                    JsonlErrorCode.LineTooLong,
-                    string.Create(CultureInfo.InvariantCulture, $"A single line exceeds the configured MaxLineSizeBytes of {maxLineSizeBytes:N0} bytes."),
-                    lineNumber + 1);
-            }
-            if (newSize > maxLineSizeBytes)
-                newSize = maxLineSizeBytes;
+            // A line of the maximum length still needs room for its CR and LF.
+            long largest = maxLineSizeBytes + 2L;
+            if (buffer.Length >= largest)
+                throw CreateLineTooLongException();
+            int newSize = (int)Math.Min(Math.Min(buffer.Length * 2L, largest), Array.MaxLength);
             byte[] newBuffer = ArrayPool<byte>.Shared.Rent(newSize);
             Buffer.BlockCopy(buffer, 0, newBuffer, 0, bufferLen);
             ArrayPool<byte>.Shared.Return(buffer);
@@ -182,6 +200,7 @@ internal sealed class JsonlLineReader : IDisposable
         BytesRead += read;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask FillBufferAsync(CancellationToken cancellationToken)
     {
         var (offset, count) = PrepareBufferForRead();

@@ -1,6 +1,9 @@
+using System.Buffers.Text;
 using System.Globalization;
+using System.Text;
 using System.Xml;
 using HeroParser.Excels.Core;
+using HeroParser.SeparatedValues.Reading.Rows;
 
 namespace HeroParser.Excels.Xlsx;
 
@@ -9,10 +12,13 @@ namespace HeroParser.Excels.Xlsx;
 /// </summary>
 internal sealed class XlsxSheetReader : IDisposable
 {
-    private readonly XmlReader reader;
+    private readonly XlsxXmlReader reader;
     private readonly XlsxSharedStrings sharedStrings;
     private readonly XlsxStylesheet stylesheet;
-    private readonly List<(int ColumnIndex, string Value)> cellBuffer = [];
+    private readonly XlsxRowBuffer row = new();
+    private readonly XlsxByteBuffer sharedIndexText = new(16);
+    private byte[]? decimalSeparator;
+    private bool forBinding;
     private bool inSheetData;
     private bool finished;
 
@@ -21,7 +27,15 @@ internal sealed class XlsxSheetReader : IDisposable
     /// </summary>
     public XlsxSheetReader(Stream sheetStream, XlsxSharedStrings sharedStrings, XlsxStylesheet stylesheet)
     {
-        reader = XmlReader.Create(sheetStream, new XlsxXml().CreateWorksheetReaderSettings());
+        try
+        {
+            reader = new XlsxXmlReader(sheetStream, XlsxXml.MAX_WORKSHEET_CHARACTERS_IN_DOCUMENT);
+        }
+        catch (XmlException ex)
+        {
+            throw ReadError(ex);
+        }
+
         this.sharedStrings = sharedStrings;
         this.stylesheet = stylesheet;
     }
@@ -35,281 +49,281 @@ internal sealed class XlsxSheetReader : IDisposable
     /// with a culture whose separators differ (de-DE reads "1234.5" as 12345), numeric cells are re-formatted in that
     /// culture so the binder reads the stored value. Text cells are never changed.
     /// </summary>
-    public CultureInfo? NumericCellCulture { get; set; }
-
-    /// <summary>Reads the next row. Returns null when no more rows.</summary>
-    public string[]? ReadNextRow()
+    public CultureInfo? NumericCellCulture
     {
-        if (finished)
-            return null;
-
-        try
+        get;
+        set
         {
-            // Navigate to sheetData if not already there
-            if (!inSheetData)
-            {
-                if (!AdvanceToSheetData())
-                {
-                    finished = true;
-                    return null;
-                }
-                inSheetData = true;
-            }
-
-            // Find the next <row> element
-            while (reader.Read())
-            {
-                if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "sheetData")
-                {
-                    finished = true;
-                    return null;
-                }
-
-                if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "row")
-                {
-                    var rowNumStr = reader.GetAttribute("r");
-                    if (rowNumStr is not null && int.TryParse(rowNumStr, out int rowNum))
-                        CurrentRowNumber = rowNum;
-                    else
-                        CurrentRowNumber++;
-
-                    return ReadRowCells();
-                }
-            }
-
-            finished = true;
-            return null;
-        }
-        catch (XmlException ex)
-        {
-            throw new ExcelException("Failed to read Excel worksheet XML; it may be malformed or exceed the document-size limit.", ex);
+            field = value;
+            // Stored numbers use only digits, '.', '-', '+' and 'E'. Replacing the decimal point keeps every stored digit
+            // (no round trip through decimal or double); the ASCII minus stays because every binder accepts it.
+            decimalSeparator = value is null || value.Name.Length == 0 || value.NumberFormat.NumberDecimalSeparator == "."
+                ? null
+                : Encoding.UTF8.GetBytes(value.NumberFormat.NumberDecimalSeparator);
         }
     }
+
+    /// <summary>Reads the next row. Returns null when no more rows.</summary>
+    public string[]? ReadNextRow() => MoveToNextRow(forBinding: false) ? row.ToStrings(sharedStrings) : null;
+
+    /// <summary>
+    /// The current row as UTF-8 text, after <see cref="MoveToNextRow"/> for binding. Valid until the next read.
+    /// </summary>
+    public CsvRow<byte> CurrentRow(int rowNumber) => row.ToCsvRow(rowNumber, sharedStrings);
 
     /// <inheritdoc />
     public void Dispose()
     {
         reader.Dispose();
+        row.Dispose();
+        sharedIndexText.Dispose();
     }
+
+    /// <summary>Moves to the next row. Returns false when no more rows.</summary>
+    /// <param name="forBinding">
+    /// Whether to prepare the row for <see cref="CurrentRow"/>, which holds a copy of the shared strings and integers
+    /// without the white space around them. Otherwise the row only refers to shared strings.
+    /// </param>
+    public bool MoveToNextRow(bool forBinding)
+    {
+        this.forBinding = forBinding;
+        if (finished)
+            return false;
+
+        try
+        {
+            if (!inSheetData)
+                inSheetData = AdvanceToSheetData();
+
+            while (inSheetData && reader.ReadTag())
+            {
+                if (!reader.IsStart)
+                {
+                    if (reader.LocalName.SequenceEqual("sheetData"u8))
+                        break;
+                }
+                else if (reader.LocalName.SequenceEqual("row"u8))
+                {
+                    CurrentRowNumber = reader.TryGetAttribute("r"u8, out var number) && TryParseInt(number, out int rowNumber)
+                        ? rowNumber
+                        : CurrentRowNumber + 1;
+                    ReadRowCells();
+                    return true;
+                }
+            }
+
+            finished = true;
+            return false;
+        }
+        catch (XmlException ex)
+        {
+            throw ReadError(ex);
+        }
+    }
+
+    private static ExcelException ReadError(XmlException ex)
+        => new("Failed to read Excel worksheet XML; it may be malformed or exceed the document-size limit.", ex);
 
     private bool AdvanceToSheetData()
     {
-        while (reader.Read())
+        while (reader.ReadTag())
         {
-            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "sheetData")
-            {
+            if (reader.IsStart && reader.LocalName.SequenceEqual("sheetData"u8))
                 return !reader.IsEmptyElement;
-            }
         }
+
         return false;
     }
 
-    private string[] ReadRowCells()
+    private void ReadRowCells()
     {
+        row.Clear();
         if (reader.IsEmptyElement)
-            return [];
+            return;
 
-        cellBuffer.Clear();
-        int maxColumnIndex = -1;
-        int rowDepth = reader.Depth;
-
-        while (reader.Read())
+        int depth = reader.Depth;
+        while (reader.ReadTag() && reader.Depth >= depth)
         {
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == rowDepth && reader.LocalName == "row")
-                break;
-
-            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "c")
-            {
-                var cellRef = reader.GetAttribute("r");
-                var typeAttr = reader.GetAttribute("t");
-                var styleAttr = reader.GetAttribute("s");
-
-                int columnIndex = cellRef is not null ? ParseColumnIndex(cellRef) : cellBuffer.Count;
-                if (columnIndex < 0)
-                {
-                    throw new ExcelException($"Invalid column index '{columnIndex}' in cell reference '{cellRef}'.");
-                }
-                var cellType = ParseCellType(typeAttr);
-                int styleIndex = styleAttr is not null && int.TryParse(styleAttr, out int si) ? si : -1;
-
-                var value = ReadCellValue(cellType, styleIndex);
-
-                cellBuffer.Add((columnIndex, value));
-                if (columnIndex > maxColumnIndex)
-                    maxColumnIndex = columnIndex;
-            }
-        }
-
-        if (cellBuffer.Count == 0)
-            return [];
-
-        // Build the result array, filling sparse gaps with empty strings
-        var result = new string[maxColumnIndex + 1];
-        Array.Fill(result, "");
-
-        foreach (var (columnIndex, value) in cellBuffer)
-        {
-            result[columnIndex] = value;
-        }
-
-        return result;
-    }
-
-    private string ReadCellValue(XlsxCellType cellType, int styleIndex)
-    {
-        if (reader.IsEmptyElement)
-            return "";
-
-        string? rawValue = null;
-        string? inlineText = null;
-        int cellDepth = reader.Depth;
-
-        while (reader.Read())
-        {
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == cellDepth && reader.LocalName == "c")
-                break;
-
-            if (reader.NodeType != XmlNodeType.Element)
+            if (!reader.IsStart || !reader.LocalName.SequenceEqual("c"u8))
                 continue;
 
-            if (reader.LocalName == "v")
+            int columnIndex = reader.TryGetAttribute("r"u8, out var reference) ? ParseColumnIndex(reference) : row.CellCount;
+            var cellType = reader.TryGetAttribute("t"u8, out var type) ? ParseCellType(type) : XlsxCellType.Number;
+            bool isDate = cellType == XlsxCellType.Number && reader.TryGetAttribute("s"u8, out var style)
+                && TryParseInt(style, out int styleIndex) && styleIndex >= 0 && stylesheet.IsDateFormat(styleIndex);
+
+            row.StartCell(columnIndex);
+            if (!reader.IsEmptyElement)
+                ReadCell(cellType, isDate);
+            if (forBinding)
+                row.TrimInteger();
+            row.EndCell();
+        }
+
+        row.Complete();
+    }
+
+    private void ReadCell(XlsxCellType cellType, bool isDate)
+    {
+        // A shared string cell's text is an index, which is resolved below and not part of the row.
+        var target = cellType == XlsxCellType.SharedString ? sharedIndexText : row.Text;
+        if (cellType == XlsxCellType.SharedString)
+            sharedIndexText.Truncate(0);
+
+        int start = target.Length;
+        bool hasValue = false;
+        int depth = reader.Depth;
+        while (reader.ReadTag() && reader.Depth >= depth)
+        {
+            if (!reader.IsStart)
+                continue;
+
+            if (reader.LocalName.SequenceEqual("v"u8))
             {
-                rawValue = "";
+                if (cellType == XlsxCellType.InlineString)
+                    continue;
+                hasValue = true;
+                target.Truncate(start);
                 if (!reader.IsEmptyElement)
-                {
-                    while (reader.Read())
-                    {
-                        if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "v")
-                            break;
-                        if (reader.NodeType == XmlNodeType.Text || reader.NodeType == XmlNodeType.SignificantWhitespace)
-                        {
-                            rawValue += reader.Value;
-                        }
-                    }
-                }
+                    reader.ReadText(target);
             }
-            else if (reader.LocalName == "is")
+            else if (cellType == XlsxCellType.InlineString && reader.LocalName.SequenceEqual("is"u8))
             {
-                inlineText = ReadInlineString();
+                target.Truncate(start);
+                if (!reader.IsEmptyElement)
+                    ReadInlineString(target);
             }
         }
 
-        return cellType switch
+        if (!hasValue)
+            return;
+
+        switch (cellType)
         {
-            XlsxCellType.SharedString => ResolveSharedString(rawValue),
-            XlsxCellType.InlineString => inlineText ?? "",
-            XlsxCellType.Boolean => rawValue is null ? "" : (rawValue == "1" || string.Equals(rawValue, "true", StringComparison.OrdinalIgnoreCase) ? "TRUE" : "FALSE"),
-            XlsxCellType.Error => "",
-            XlsxCellType.String => rawValue ?? "",
-            XlsxCellType.Number => ConvertNumber(rawValue, styleIndex),
-            _ => rawValue ?? ""
-        };
-    }
-
-    private string ReadInlineString()
-    {
-        // <is><t>text</t></is>
-        if (reader.IsEmptyElement)
-            return "";
-
-        int isDepth = reader.Depth;
-        string result = "";
-
-        while (reader.Read())
-        {
-            if (reader.NodeType == XmlNodeType.EndElement && reader.Depth == isDepth && reader.LocalName == "is")
+            case XlsxCellType.SharedString:
+                if (TryParseInt(sharedIndexText.Written, out int index) && index >= 0 && index < sharedStrings.Count)
+                {
+                    if (forBinding)
+                        row.Text.Append(sharedStrings.GetUtf8(index));
+                    row.SetSharedString(index);
+                }
                 break;
-
-            if (reader.NodeType == XmlNodeType.Element && reader.LocalName == "t")
-            {
-                if (!reader.IsEmptyElement)
-                {
-                    while (reader.Read())
-                    {
-                        if (reader.NodeType == XmlNodeType.EndElement && reader.LocalName == "t")
-                            break;
-                        if (reader.NodeType == XmlNodeType.Text || reader.NodeType == XmlNodeType.SignificantWhitespace)
-                        {
-                            result += reader.Value;
-                        }
-                    }
-                }
-            }
+            case XlsxCellType.Boolean:
+                var value = target.Written[start..];
+                bool isTrue = value.SequenceEqual("1"u8) || Ascii.EqualsIgnoreCase(value, "true"u8);
+                target.Truncate(start);
+                target.Append(isTrue ? "TRUE"u8 : "FALSE"u8);
+                break;
+            case XlsxCellType.Error:
+                target.Truncate(start);
+                break;
+            case XlsxCellType.Number:
+                ConvertNumber(target, start, isDate);
+                break;
+            case XlsxCellType.InlineString:
+            case XlsxCellType.String:
+            default:
+                break;
         }
-
-        return result;
     }
 
-    private string ResolveSharedString(string? rawValue)
+    private void ReadInlineString(XlsxByteBuffer target)
     {
-        if (rawValue is null)
-            return "";
-
-        if (int.TryParse(rawValue, out int index) && index >= 0 && index < sharedStrings.Count)
-            return sharedStrings[index];
-
-        return "";
-    }
-
-    private string ConvertNumber(string? rawValue, int styleIndex)
-    {
-        if (rawValue is null)
-            return "";
-
-        // Check if this is a date-formatted cell
-        if (styleIndex >= 0 && stylesheet.IsDateFormat(styleIndex))
+        // <is><t>text</t></is>, or one <t> per rich text run.
+        int depth = reader.Depth;
+        while (reader.ReadTag() && reader.Depth >= depth)
         {
-            if (double.TryParse(rawValue, NumberStyles.Float, CultureInfo.InvariantCulture, out double oleDate))
-            {
-                return ConvertOleDate(oleDate);
-            }
+            if (reader.IsStart && !reader.IsEmptyElement && reader.LocalName.SequenceEqual("t"u8))
+                reader.ReadText(target);
+        }
+    }
+
+    private void ConvertNumber(XlsxByteBuffer target, int start, bool isDate)
+    {
+        var number = target.Written[start..];
+        if (isDate && double.TryParse(number, NumberStyles.Float, CultureInfo.InvariantCulture, out double oleDate))
+        {
+            target.Truncate(start);
+            AppendOleDate(target, oleDate);
+            return;
         }
 
-        return FormatForCulture(rawValue, NumericCellCulture);
+        if (decimalSeparator is null || !number.Contains((byte)'.'))
+            return;
+
+        byte[] stored = number.ToArray();
+        target.Truncate(start);
+        foreach (byte value in stored)
+        {
+            if (value == '.')
+                target.Append(decimalSeparator);
+            else
+                target.Append(value);
+        }
     }
 
-    private static string FormatForCulture(string rawValue, CultureInfo? culture)
+    private static void AppendOleDate(XlsxByteBuffer target, double oleDate)
     {
-        if (culture is null || culture.Name.Length == 0)
-            return rawValue;
-
-        // Stored numbers use only digits, '.', '-', '+' and 'E'. Replacing the decimal point keeps every stored digit
-        // (no round trip through decimal or double); the ASCII minus stays because every binder accepts it.
-        var separator = culture.NumberFormat.NumberDecimalSeparator;
-        return separator == "." ? rawValue : rawValue.Replace(".", separator, StringComparison.Ordinal);
-    }
-
-    private static string ConvertOleDate(double oleDate)
-    {
+        var span = target.GetSpan(64);
+        int written;
         if (double.IsNaN(oleDate) || double.IsInfinity(oleDate) || oleDate < -657435.0 || oleDate >= 2958466.0)
         {
             // OLE Automation Date limits: -657435.0 (Jan 1, 0100) to 2958465.9999884 (Dec 31, 9999)
             // Degrade gracefully by returning the raw float string in invariant culture
-            return oleDate.ToString(CultureInfo.InvariantCulture);
+            oleDate.TryFormat(span, out written, provider: CultureInfo.InvariantCulture);
         }
-
-        // Time-only values (< 1.0) are converted to TimeSpan string
-        if (oleDate < 1.0 && oleDate >= 0.0)
+        else if (oleDate < 1.0 && oleDate >= 0.0)
         {
-            var timeSpan = TimeSpan.FromDays(oleDate);
-            return timeSpan.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+            // Time-only values (< 1.0) are converted to TimeSpan string
+            TimeSpan.FromDays(oleDate).TryFormat(span, out written, @"hh\:mm\:ss", CultureInfo.InvariantCulture);
+        }
+        else
+        {
+            DateTime.FromOADate(oleDate).TryFormat(span, out written, "s", CultureInfo.InvariantCulture);
         }
 
-        var dateTime = DateTime.FromOADate(oleDate);
-        return dateTime.ToString("s", CultureInfo.InvariantCulture);
+        target.Advance(written);
     }
 
-    private static XlsxCellType ParseCellType(string? typeAttr)
+    private static bool TryParseInt(ReadOnlySpan<byte> text, out int value)
+        => (Utf8Parser.TryParse(text, out value, out int consumed) && consumed == text.Length)
+            // Also accepts surrounding white space, as XML integers allow.
+            || int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+
+    private static XlsxCellType ParseCellType(ReadOnlySpan<byte> type)
     {
-        return typeAttr switch
+        if (type.Length == 1)
         {
-            "s" => XlsxCellType.SharedString,
-            "inlineStr" => XlsxCellType.InlineString,
-            "b" => XlsxCellType.Boolean,
-            "e" => XlsxCellType.Error,
-            "str" => XlsxCellType.String,
-            _ => XlsxCellType.Number // default (no t attr or t="n")
-        };
+            return type[0] switch
+            {
+                (byte)'s' => XlsxCellType.SharedString,
+                (byte)'b' => XlsxCellType.Boolean,
+                (byte)'e' => XlsxCellType.Error,
+                _ => XlsxCellType.Number // t="n"
+            };
+        }
+
+        return type.SequenceEqual("inlineStr"u8) ? XlsxCellType.InlineString
+            : type.SequenceEqual("str"u8) ? XlsxCellType.String
+            : XlsxCellType.Number;
+    }
+
+    private static int ParseColumnIndex(ReadOnlySpan<byte> cellRef)
+    {
+        // One to three capital letters followed by a digit cover every reference Excel writes; XFD is the last.
+        int index = 0;
+        for (int i = 0; i < cellRef.Length && i < 4; i++)
+        {
+            int letter = cellRef[i] - 'A';
+            if ((uint)letter < 26 && i < 3)
+                index = index * 26 + letter + 1;
+            else if (i > 0 && (uint)(cellRef[i] - '0') <= 9 && index <= XlsxWriter.SheetWriter.MAX_COLUMNS)
+                return index - 1;
+            else
+                break;
+        }
+
+        return ParseColumnIndex(Encoding.UTF8.GetString(cellRef));
     }
 
     /// <summary>

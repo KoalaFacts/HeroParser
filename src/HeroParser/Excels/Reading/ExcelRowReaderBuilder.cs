@@ -102,18 +102,18 @@ public sealed class ExcelRowReaderBuilder
         // Skip configured rows
         for (int i = 0; i < skipRows; i++)
         {
-            if (sheetReader.ReadNextRow() is null)
+            if (!sheetReader.MoveToNextRow(forBinding: false))
                 return [];
         }
 
         // Skip header row if configured
         if (hasHeaderRow)
         {
-            if (sheetReader.ReadNextRow() is null)
+            if (!sheetReader.MoveToNextRow(forBinding: false))
                 return [];
         }
 
-        var results = new List<string[]>();
+        using var results = new ExcelRecordList<string[]>();
 
         while (true)
         {
@@ -124,7 +124,7 @@ public sealed class ExcelRowReaderBuilder
             results.Add(cells);
         }
 
-        return results;
+        return results.ToList();
     }
 
     private XlsxWorkbook.SheetInfo ResolveSheet(XlsxWorkbook workbook)

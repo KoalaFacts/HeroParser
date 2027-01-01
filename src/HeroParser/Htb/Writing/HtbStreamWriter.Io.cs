@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.ComponentModel;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -12,6 +13,9 @@ public partial class HtbStreamWriter
 {
     // Keeps what one writer borrows from the shared pool bounded; larger output is flushed in pieces of this size.
     private const int MAX_GROWN_BUFFER_BYTES = 1024 * 1024;
+
+    // Fits every buffer, so Reserve always finds room after a flush.
+    private const uint MAX_FIXED_BYTES = 256;
 
     internal void WriteLengthPrefixedBytes(ReadOnlySpan<byte> bytes)
     {
@@ -135,6 +139,20 @@ public partial class HtbStreamWriter
         int start = bufferPos;
         bufferPos = start + count;
         return MemoryMarshal.CreateSpan(ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(buffer), start), count);
+    }
+
+    /// <summary>
+    /// Gets the next <paramref name="count"/> bytes of the output to fill. For source-generated binders, which write
+    /// neighboring fixed-size values together; application code does not need it.
+    /// </summary>
+    /// <param name="count">The number of bytes, at most 256.</param>
+    /// <returns>The bytes, all of which the caller must set before the next write.</returns>
+    [EditorBrowsable(EditorBrowsableState.Never)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public Span<byte> GetFixedBytes(int count)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan((uint)count, MAX_FIXED_BYTES, nameof(count));
+        return Reserve(count);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]

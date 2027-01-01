@@ -124,6 +124,22 @@ public class XlsxWorkbookTests
         Assert.Equal("xl/worksheets/sheet3.xml", workbook.Sheets[2].Path);
     }
 
+    [Theory]
+    [InlineData("xmlns:rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships'", "", "rel:id")]
+    [InlineData("xmlns:r='http://purl.oclc.org/ooxml/officeDocument/relationships'", "", "r:id")]
+    [InlineData("", "xmlns:x='http://schemas.openxmlformats.org/officeDocument/2006/relationships'", "x:id")]
+    public void Parse_AnyRelationshipPrefix_FindsTheSheet(string onWorkbook, string onSheet, string attribute)
+    {
+        using var archive = CreateArchive(
+            workbookXml: $"""<m:workbook xmlns:m="urn:m" {onWorkbook}><m:sheets><m:sheet id="wrong" name="A &amp; B" {onSheet} {attribute}="rId7"/></m:sheets></m:workbook>""",
+            relsXml: """<Relationships><Relationship Id="rId7" Type="http://purl.oclc.org/ooxml/officeDocument/relationships/worksheet" Target="/xl/a.xml"/></Relationships>""");
+
+        var sheet = Assert.Single(XlsxWorkbook.Parse(archive).Sheets);
+
+        Assert.Equal("A & B", sheet.Name);
+        Assert.Equal("xl/a.xml", sheet.Path);
+    }
+
     [Fact]
     public void Parse_ExcludesChartSheetsAndPreservesWorksheetOrder()
     {

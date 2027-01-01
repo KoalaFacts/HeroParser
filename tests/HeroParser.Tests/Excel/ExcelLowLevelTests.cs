@@ -2,6 +2,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Text;
 using System.Xml;
+using System.Xml.Linq;
 using HeroParser.Excels.Core;
 using HeroParser.Excels.Xlsx;
 using Xunit;
@@ -32,8 +33,9 @@ public class ExcelLowLevelTests
         using var reader = new StreamReader(entryStream, Encoding.UTF8);
         var xml = reader.ReadToEnd();
 
-        // Should contain outlineLevel="3"
-        Assert.Contains("outlineLevel=\"3\"", xml);
+        var row = Assert.Single(XDocument.Parse(xml).Descendants(), e => e.Name.LocalName == "row");
+        Assert.Equal("1", (string?)row.Attribute("r"));
+        Assert.Equal("3", (string?)row.Attribute("outlineLevel"));
     }
 
     [Fact]

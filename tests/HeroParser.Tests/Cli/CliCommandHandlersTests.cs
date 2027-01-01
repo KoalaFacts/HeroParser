@@ -1,10 +1,12 @@
 using System.IO;
 using HeroParser.Cli;
 using HeroParser.Excels.Xlsx;
+using HeroParser.Tests.ConsoleUi;
 using Xunit;
 
 namespace HeroParser.Tests.Cli;
 
+[Collection(AnsiConsoleCurrentCollection.NAME)]
 [Trait("Category", "Unit")]
 public class CliCommandHandlersTests
 {

@@ -151,7 +151,20 @@ public ref partial struct JsonlLineWriter
 
     /// <summary>Writes an ISO 8601 date.</summary>
     /// <param name="value">The value.</param>
-    public void WriteDateOnly(DateOnly value) => WriteEncoded(value, "O");
+    public void WriteDateOnly(DateOnly value)
+    {
+        if (!usesDefaultEncoder)
+        {
+            WriteEncoded(value, "O");
+            return;
+        }
+        value.Deconstruct(out int year, out int month, out int day);
+        Span<byte> target = ReserveDate();
+        target[0] = (byte)'"';
+        WriteDate(target, year, month, day);
+        target[11] = (byte)'"';
+        written += 12;
+    }
 
     /// <summary>Writes a time of day.</summary>
     /// <param name="value">The value.</param>
@@ -200,12 +213,7 @@ public ref partial struct JsonlLineWriter
         int fraction = (int)(ticks % TimeSpan.TicksPerSecond);
 
         target[0] = (byte)'"';
-        WriteTwoDigits(target, 1, year / 100);
-        WriteTwoDigits(target, 3, year % 100);
-        target[5] = (byte)'-';
-        WriteTwoDigits(target, 6, month);
-        target[8] = (byte)'-';
-        WriteTwoDigits(target, 9, day);
+        WriteDate(target, year, month, day);
         target[11] = (byte)'T';
         WriteTwoDigits(target, 12, seconds / 3600);
         target[14] = (byte)':';
@@ -228,6 +236,17 @@ public ref partial struct JsonlLineWriter
             fraction /= 10;
         }
         return 21 + decimals;
+    }
+
+    /// <summary>Formats <c>yyyy-MM-dd</c> after the opening quote.</summary>
+    private static void WriteDate(Span<byte> target, int year, int month, int day)
+    {
+        WriteTwoDigits(target, 1, year / 100);
+        WriteTwoDigits(target, 3, year % 100);
+        target[5] = (byte)'-';
+        WriteTwoDigits(target, 6, month);
+        target[8] = (byte)'-';
+        WriteTwoDigits(target, 9, day);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

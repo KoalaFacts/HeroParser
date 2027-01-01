@@ -32,20 +32,31 @@ internal static class Measurement
             var times = contenders.Select(_ => new double[ROUNDS]).ToArray();
             long[] allocated = new long[contenders.Count];
 
-            for (int round = 0; round < ROUNDS; round++)
-                for (int turn = 0; turn < contenders.Count; turn++)
-                {
-                    int i = round % 2 == 0 ? turn : contenders.Count - 1 - turn;
-                    var run = contenders[i].Run;
-                    // Nobody pays for collecting the previous library's garbage.
-                    GC.Collect();
-                    long before = GC.GetTotalAllocatedBytes(precise: true);
-                    long start = Stopwatch.GetTimestamp();
-                    for (int n = 0; n < repeats[i]; n++)
-                        run();
-                    times[i][round] = Stopwatch.GetElapsedTime(start).TotalMicroseconds / repeats[i];
-                    allocated[i] = (GC.GetTotalAllocatedBytes(precise: true) - before) / repeats[i];
-                }
+            // The garbage collector adapts to what ran before, and with large outputs that made the next library up to 60%
+            // slower. So reads and writes don't alternate, every library follows different ones, and each first runs
+            // as long as it will be timed.
+            foreach (var operation in Enumerable.Range(0, contenders.Count).GroupBy(i => contenders[i].Operation))
+            {
+                int[] group = [.. operation];
+                for (int round = 0; round < ROUNDS; round++)
+                    for (int turn = 0; turn < group.Length; turn++)
+                    {
+                        int step = round % 2 == 0 ? turn : group.Length - 1 - turn;
+                        int i = group[(round + step) % group.Length];
+                        var run = contenders[i].Run;
+                        // Nobody pays for collecting the previous library's garbage.
+                        GC.Collect();
+                        for (int n = 0; n < repeats[i]; n++)
+                            run();
+
+                        long before = GC.GetTotalAllocatedBytes(precise: true);
+                        long start = Stopwatch.GetTimestamp();
+                        for (int n = 0; n < repeats[i]; n++)
+                            run();
+                        times[i][round] = Stopwatch.GetElapsedTime(start).TotalMicroseconds / repeats[i];
+                        allocated[i] = (GC.GetTotalAllocatedBytes(precise: true) - before) / repeats[i];
+                    }
+            }
 
             for (int i = 0; i < contenders.Count; i++)
             {

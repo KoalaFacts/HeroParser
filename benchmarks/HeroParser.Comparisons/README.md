@@ -36,6 +36,7 @@ Each format is measured with a mixed record of six columns (100, 1,000 and 10,00
 - Each pair of format and record runs in its own process, so the JIT's profile of one record type doesn't affect another.
 - A library is timed once the JIT has compiled nothing new for a while. On a single core that isn't reliable, so use at least two; `results.tsv` has the time of every round.
 - The libraries take turns, 15 rounds each, so a change in the machine's speed affects all of them alike. The result is the median.
+- In its turn a library first runs untimed for as long as it is timed, because what ran before it affects the garbage collector. Reads and writes are measured separately for the same reason.
 - Before timing, every library's output is read back and compared with the source records.
 - Hosted runners get different CPUs from run to run. Compare the ratios within one report, not times between reports.
 - Differences under 5% count as level.
